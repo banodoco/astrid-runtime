@@ -505,6 +505,10 @@ def _run_foreground(paths: RuntimePaths, config: BootstrapConfig, *, json_mode: 
     logs.mkdir(parents=True, exist_ok=True)
     platform.owner_only(logs)
     log_path = logs / "runtime.log"
+    # Output is redirected into the log below; say where it went first, on the
+    # real stderr, or a foreground run looks silent.
+    original_stderr = sys.stderr
+    print(f"Astrid Runtime log: {log_path}", file=original_stderr, flush=True)
     boundary = ForegroundRuntimeBoundary()
     boundary._log_directory = logs
     stopped = threading.Event()
@@ -526,6 +530,8 @@ def _run_foreground(paths: RuntimePaths, config: BootstrapConfig, *, json_mode: 
                         startup_ready = True
                         cancellation.check()
                         _emit_ready(result, json_mode=json_mode)
+                        if result.door_origin:
+                            print(f"Astrid Runtime ready: {result.door_origin}", file=original_stderr, flush=True)
                     while not stopped.wait(0.2):
                         boundary.check_running()
                 except Exception as exc:
