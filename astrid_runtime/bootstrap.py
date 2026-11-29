@@ -895,7 +895,7 @@ def _reattest_aborted_launch_stop(
         binding = _pinokio_stop_binding(paths, realm)
         if binding is None or dict(marker["completed_stop"]["binding"]) != binding:
             return False
-        with interruption_fence(realm_root) as report:
+        with interruption_fence(realm_root, support_root=paths.runtime_support) as report:
             if not report.get("safe", False):
                 return False
             if (_read_support_json(paths.discovery_path) is not None
@@ -1007,13 +1007,25 @@ def _validated_matching_owner_identity(
     requested_identity: Mapping[str, Any],
     paths: RuntimePaths,
 ) -> dict[str, Any]:
+    def refusal():
+        details = {'code': 'identity_mismatch'}
+        try:
+            _, root = _selected_stop_realm(paths)
+            report = inspect_interruption_state(root, support_root=paths.runtime_support)
+            stuck = {row['task_id']: row['stuck'] for row in report['blockers'] if row.get('stuck')}
+            if stuck:
+                details['stuck_tasks'] = stuck
+        except Exception:
+            pass
+        return BootstrapError(identity_refusal_message(paths.app_support), details=details)
+
     try:
         observed = validate_live_owner_identity(owner_health, instance_id=instance_id)
         requested = normalize_startup_identity(requested_identity)
     except (StartupIdentityError, OSError, RuntimeError, TypeError, ValueError):
-        raise BootstrapError(identity_refusal_message(paths.app_support), details={"code": "identity_mismatch"}) from None
+        raise refusal() from None
     if observed != requested:
-        raise BootstrapError(identity_refusal_message(paths.app_support), details={"code": "identity_mismatch"})
+        raise refusal()
     return observed
 
 
@@ -1885,7 +1897,7 @@ def _fenced_stop_and_manager(
     """Stop an admitted owner and its manager while the caller holds the mutex."""
     try:
         fence = (nullcontext({"safe": True, "realm_absent": True})
-                 if allow_missing_realm else interruption_fence(realm_root))
+                 if allow_missing_realm else interruption_fence(realm_root, support_root=paths.runtime_support))
         with fence as final_report:
             if owner is None and not allow_missing_realm and _realm_owner_present(realm_root):
                 raise BootstrapError(
@@ -2668,7 +2680,7 @@ def preflight_stop(
     else:
         _realm, realm_root = _selected_stop_realm(paths)
     try:
-        report = inspect_interruption_state(realm_root)
+        report = inspect_interruption_state(realm_root, support_root=paths.runtime_support)
         if not report.get("safe", False):
             message, details = refusal_from(BootstrapError(
                 "Runtime interruption refused while work is active or unreconciled.",

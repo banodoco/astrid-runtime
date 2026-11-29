@@ -8248,6 +8248,10 @@ class RuntimeService:
             binding = self.store.execution_binding(task["id"])
         if binding is not None:
             resource["execution_binding"] = binding
+        from .stuck_task import stuck_local_task
+        marker = stuck_local_task(self.store.conn, task['id'], support_root=self.support_root)
+        if marker:
+            resource['stuck'] = marker
         if generation_intent is not None:
             resource["generation_intent"] = generation_intent
         if task.get("expected_effect") is not None:

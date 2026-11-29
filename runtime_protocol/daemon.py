@@ -175,6 +175,10 @@ class RuntimeDaemon:
     def _provision_credentials(self, *, rotate=False):
         self.credentials = CredentialStore(_authority_path(self.support_root / "credentials", "credential root"))
         self._local_worker_deferred = False
+        machine_ids = {getattr(profile, 'machine_id', None) for profile in self.local_worker_profiles.values()}
+        machine_ids = sorted(value for value in machine_ids if isinstance(value, str) and value)
+        if machine_ids:
+            atomic_json_write(self.support_root / 'local-worker-identity.json', {'machine_ids': machine_ids})
         owner_scopes = ["admin", "handshake", "projects:read", "projects:write", "objects:read", "objects:write", "tasks:read", "tasks:write", "worker:execute", "worker:register", "credentials:provision"]
         self.token, self.credential_path = self.credentials.provision("owner", owner_scopes, rotate=rotate)
         # Prepared children have distinct generations, never the local parent's
@@ -897,6 +901,61 @@ class RuntimeDaemon:
                 self._local_worker_deferred = False
             return {"state": "relinquished", "executor_incarnation": executor_incarnation}
 
+    def confirm_task_stopped(self, task_id, body, *, identity):
+        """Durably bind an explicit owner assertion to one captured attempt.
+
+        No credential generation is retired: it may already have disappeared
+        or belong to a newer host. Replay consumes the original capture only.
+        """
+        from .stuck_task import stuck_local_task, confirmation_identity
+        from .util import now, canonical_json
+        if (not isinstance(body, dict) or set(body) != {'expected', 'cli_identity'}
+                or not isinstance(body['expected'], dict)
+                or not isinstance(body['cli_identity'], dict) or not body['cli_identity']):
+            raise ProtocolError('expected attempt and CLI identity are required')
+        with self._worker_actor_lock, self.service.store._mutex:
+            self.service._assert_mutation_admitted()
+            if self.service._require_placement_recovery_owner(identity) != 'owner':
+                raise ConflictError('stop confirmation requires the Runtime owner')
+            store = self.service.store
+            expected = body['expected']
+            events = store.conn.execute(
+                "SELECT payload_json FROM events WHERE task_id=? AND kind='task.owner_stop_confirmed' ORDER BY id DESC",
+                (task_id,)).fetchall()
+            saved = next((value for row in events if (value := json.loads(row[0]))['expected'] == expected), None)
+            if saved is None:
+                marker = stuck_local_task(store.conn, task_id, support_root=self.support_root)
+                if not marker or confirmation_identity(marker) != expected:
+                    raise ConflictError('stuck task attempt or custody generation changed')
+                task = store.get_task(task_id)['task']
+                if task['status'] != 'cancel_requested':
+                    raise ConflictError('request canonical cancellation before confirming stop')
+                binding = store.execution_binding(task_id)
+                placement = {'actual': binding['actual_target'], 'verification': binding['verification'],
+                             'executor_incarnation': binding['executor_incarnation']}
+                captured = store._capture_owned_local_cancellations(
+                    WORKER_ACTOR, placement, owner_confirmed=True, task_ids=[task_id])
+                assertion = {**expected, 'confirmed_at': now(), 'actor': 'owner',
+                             'cli_identity': body['cli_identity']}
+                receipt = {'execution_mode': 'host_only_cpu',
+                           'executor_incarnation': expected['executor_incarnation'],
+                           'evidence_digest': expected['evidence_digest']}
+                proof = {'kind': 'owner_confirmed_stopped', 'assertions': {task_id: assertion},
+                         'cancellation_digest': 'sha256:' + hashlib.sha256(canonical_json(captured).encode()).hexdigest()}
+                saved = {'expected': expected, 'captured': captured, 'receipt': receipt, 'proof': proof}
+                # A separate committed transaction makes the assertion durable
+                # before the stop authority can consume it or settle anything.
+                with store._transaction():
+                    store._append_event(task['run_id'], task_id, 'task.owner_stop_confirmed', saved)
+            store._validate_owned_local_cancellations(saved['captured'], saved['proof'])
+            from .local_worker_composition import CrossProcessWorkerPreparer
+            # This explicit branch of the existing stop authority needs no
+            # retained process handle and performs no process signalling.
+            CrossProcessWorkerPreparer.stop_owned(
+                None, saved['receipt'], owner_assertions=saved['proof']['assertions'])
+            store._finalize_owned_local_cancellations(saved['captured'], saved['proof'])
+            return self.task_settlement(task_id, identity=identity)
+
     def task_settlement(self, task_id, *, identity):
         """Observe exact-id settlement through the same authority used by down.
 
@@ -910,11 +969,19 @@ class RuntimeDaemon:
                 raise ConflictError("task settlement requires the Runtime owner")
             value = self.service.store.get_task(task_id)
             state = value["task"]["status"]
-            blockers = [row for row in _interruption_report(self.service.store.conn)["blockers"]
+            blockers = [row for row in _interruption_report(self.service.store.conn, support_root=self.support_root)["blockers"]
                         if row["task_id"] == task_id]
             result = {"task_id": task_id, "state": "succeeded" if state == "completed" else state,
                     "settled": state in {"completed", "failed", "cancelled"} and not blockers,
                     "blockers": blockers, "task": self.service._task_resource(value)}
+            if not result['settled']:
+                row = self.service.store.conn.execute(
+                    "SELECT payload_json FROM events WHERE task_id=? AND kind='task.owner_stop_confirmed' ORDER BY id DESC LIMIT 1",
+                    (task_id,)).fetchone()
+                if row:
+                    expected = json.loads(row[0])['expected']
+                    if expected.get('attempt_id') == value['task']['attempt_id']:
+                        result['pending_stop_confirmation'] = expected
             # Worker result bodies are arbitrary data. Only the current durable
             # owner decision can identify lost; retry ends that disposition even
             # if a later worker result uses the same words.

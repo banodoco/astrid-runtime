@@ -6568,19 +6568,23 @@ class RealmStore:
         )
         return {row["task_id"] for query in queries for row in self.conn.execute(query, (executor_id,))}
 
-    def _capture_owned_local_cancellations(self, executor_id, placement):
-        """Capture live cancellation authority before the owner fences claims.
+    def _capture_owned_local_cancellations(self, executor_id, placement, *, owner_confirmed=False, task_ids=None):
+        """Capture exact cancellation authority before the owner fences claims.
 
-        Only the daemon's retained host-only relinquish consumes this private
-        snapshot. It supplies no stop proof and performs no state mutation.
+        Normal relinquish requires a live lease. The explicit owner-confirmed
+        branch permits an expired, older-epoch attempt only after the daemon
+        rechecks its stuck observation against the exact attempt and binding.
+        Neither branch supplies stop proof or mutates task state.
         """
         epoch = self._current_runtime_epoch()
         entries = []
-        for task_id in sorted(self._owned_cancellation_rows(executor_id)):
+        for task_id in sorted(task_ids if task_ids is not None else self._owned_cancellation_rows(executor_id)):
             row = self.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
             if not row:
                 raise ConflictError("owned cancellation task disappeared")
             task = dict(row)
+            if owner_confirmed:
+                epoch = int(task["runtime_epoch"])
             attempt = self.conn.execute("SELECT * FROM attempts WHERE id=?", (task["attempt_id"],)).fetchone()
             binding = self.execution_binding(task_id)
             if (task["status"] != "cancel_requested" or task["waiting_reason"] != "provider_state_unknown"
@@ -6602,7 +6606,7 @@ class RealmStore:
                     live = deadline and datetime.fromisoformat(deadline) > datetime.now(timezone.utc)
                 except (ValueError, TypeError):
                     live = False
-                if not live:
+                if not live and not owner_confirmed:
                     raise ConflictError("owned cancellation lease was not live at capture")
             reservations = [dict(row) for row in self.conn.execute(
                 "SELECT * FROM reservations WHERE task_id=? AND released_at IS NULL ORDER BY resource_key", (task_id,))]
@@ -6624,7 +6628,8 @@ class RealmStore:
                 "reservations": [{key: value for key, value in row.items() if key not in {"released_at", "lease_expires_at"}}
                                  for row in reservations]})
         return {"realm_id": self.realm["id"], "executor_id": executor_id,
-                "runtime_epoch": epoch, "placement": copy.deepcopy(placement), "entries": entries}
+                "runtime_epoch": epoch, "placement": copy.deepcopy(placement), "entries": entries,
+                **({'task_ids': sorted(task_ids)} if task_ids is not None else {})}
 
     def _validate_owned_local_cancellations(self, captured, stop_proof):
         """Check captured identity without recapturing or extending lease authority.
@@ -6637,7 +6642,9 @@ class RealmStore:
             raise ConflictError("owned cancellation realm differs")
         entries = captured["entries"]
         ids = {entry["task"]["id"] for entry in entries}
-        if len(ids) != len(entries) or self._owned_cancellation_rows(captured["executor_id"]) - ids:
+        if (len(ids) != len(entries)
+                or (set(captured['task_ids']) != ids if 'task_ids' in captured
+                    else self._owned_cancellation_rows(captured["executor_id"]) - ids)):
             raise ConflictError("owned cancellation set has additional work")
         phases = []
         for entry in entries:
@@ -6657,6 +6664,9 @@ class RealmStore:
             expected_task = dict(saved)
             if replay:
                 expected_task.update(executor_id=None, attempt_id=None, lease_token=None)
+                if stop_proof.get('kind') == 'owner_confirmed_stopped':
+                    expected_task['result_json'] = canonical_json({**json.loads(saved['result_json'] or '{}'),
+                        'error': {'code': 'cancelled'}, 'owner_stop_assertion': stop_proof['assertions'][saved['id']]})
             if (any(task[key] != value for key, value in expected_task.items())
                     or any(attempt[key] != value for key, value in entry["attempt"].items())
                     or {key: value for key, value in binding.items() if key not in {"status", "updated_at"}} != entry["binding"]
@@ -6713,6 +6723,10 @@ class RealmStore:
                 if updated.rowcount != 1:
                     raise ConflictError("owned cancellation placement changed")
                 self.conn.execute("UPDATE tasks SET status='cancelled', lease_token=NULL, executor_id=NULL, attempt_id=NULL, lease_expires_at=NULL, waiting_reason=NULL, updated_at=? WHERE id=?", (timestamp, task["id"]))
+                if stop_proof.get('kind') == 'owner_confirmed_stopped':
+                    self.conn.execute("UPDATE tasks SET result_json=? WHERE id=?", (canonical_json({
+                        **json.loads(task['result_json'] or '{}'),
+                        'error': {'code': 'cancelled'}, 'owner_stop_assertion': stop_proof['assertions'][task['id']]}), task['id']))
                 self.conn.execute("UPDATE runs SET status='cancelled', updated_at=? WHERE id=?", (timestamp, task["run_id"]))
                 self._append_event(task["run_id"], task["id"], "task.cancelled",
                                    {"attempt_id": task["attempt_id"], "owned_local_stop_proof": proof_digest})
