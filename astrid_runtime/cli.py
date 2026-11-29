@@ -92,6 +92,7 @@ def parser() -> argparse.ArgumentParser:
     tasks = sub.add_parser("tasks", help="manage named Runtime tasks")
     tasks_sub = tasks.add_subparsers(dest="tasks_command", required=True)
     clear = tasks_sub.add_parser("clear", help="cancel and settle exact named task ids")
+    clear.add_argument("--confirm-stopped", action="store_true", help="assert that the named local executor and all its children stopped")
     clear.add_argument("task_ids", nargs="+", help="exact task ids to clear")
     _read_args(clear)
 
@@ -616,7 +617,7 @@ def main(argv: list[str] | None = None, *, managed_launch: dict | None = None) -
         from .task_clear import clear_tasks
 
         result = clear_tasks(
-            paths, args.task_ids,
+            paths, args.task_ids, confirm_stopped=args.confirm_stopped,
             credential_reader=lambda current: _credential(current, advise_start=False),
             client_factory=_client,
         )

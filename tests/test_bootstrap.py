@@ -1501,7 +1501,7 @@ class BootstrapTests(unittest.TestCase):
         manager_calls = []
 
         @contextmanager
-        def refusing_fence(_realm_root):
+        def refusing_fence(_realm_root, **kwargs):
             raise BootstrapError("busy at final fence")
             yield  # pragma: no cover
 
@@ -1516,8 +1516,8 @@ class BootstrapTests(unittest.TestCase):
         real_fence = bootstrap_module.interruption_fence
 
         @contextmanager
-        def publishing_fence(realm_root):
-            with real_fence(realm_root) as report:
+        def publishing_fence(realm_root, **kwargs):
+            with real_fence(realm_root, **kwargs) as report:
                 self.paths.discovery_path.write_text(json.dumps({"pid": 123456789}))
                 yield report
 
@@ -1889,8 +1889,8 @@ class BootstrapTests(unittest.TestCase):
         real_fence = bootstrap_module.interruption_fence
 
         @contextmanager
-        def reused_during_fence(realm_root):
-            with real_fence(realm_root) as report:
+        def reused_during_fence(realm_root, **kwargs):
+            with real_fence(realm_root, **kwargs) as report:
                 state["fenced"] = True
                 yield report
 
@@ -2287,9 +2287,9 @@ class BootstrapTests(unittest.TestCase):
         self.boundary.process_birth_identity = identity
 
         @contextmanager
-        def fence(realm_root):
+        def fence(realm_root, **kwargs):
             nonlocal fenced
-            with real_fence(realm_root) as report:
+            with real_fence(realm_root, **kwargs) as report:
                 fenced = True
                 yield report
 
@@ -2415,10 +2415,10 @@ class BootstrapTests(unittest.TestCase):
             committed_before = tuple(owner_connection.iterdump())
             for force_collection in (False, True):
                 with self.subTest(force_collection=force_collection):
-                    def observe(root):
+                    def observe(root, **kwargs):
                         if force_collection:
                             gc.collect()
-                        return inspect_interruption_state(root)
+                        return inspect_interruption_state(root, **kwargs)
 
                     with patch("astrid_runtime.bootstrap.inspect_interruption_state", side_effect=observe):
                         with self.assertRaisesRegex(BootstrapError, "Astrid is busy") as caught:
@@ -3140,8 +3140,8 @@ class StaleOwnerTests(unittest.TestCase):
         original_fence = bootstrap_module.interruption_fence
 
         @contextmanager
-        def changing_fence(root):
-            with original_fence(root) as report:
+        def changing_fence(root, **kwargs):
+            with original_fence(root, **kwargs) as report:
                 self.boundary.process_birth_identity = lambda pid: expected
                 yield report
 

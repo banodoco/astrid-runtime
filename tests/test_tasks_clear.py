@@ -799,6 +799,53 @@ def test_real_host_only_worker_task_is_cancelled_acknowledged_and_settled(tmp_pa
         daemon.stop()
 
 
+def test_dead_host_clear_keeps_expired_local_attempt_without_stop_proof(tmp_path, monkeypatch, capsys):
+    """Characterize the open requirement, without inventing a shutdown ACK.
+
+    Admission/control use the existing host-only fixture. A real retained
+    child models host death. Expired-lease capture refuses even before the
+    production stop authority. This is not an installed pack-host E2E test.
+    """
+    import subprocess
+    import sys
+    from runtime_protocol.local_execution_supervisor import RetainedProcess
+    from tests.test_local_worker_handover import _daemon as worker_daemon, _launch, _owned_cancel_claim
+
+    daemon, preparer, _proxy, workspace_uuid = worker_daemon(tmp_path / "worker", host_only=True)
+    host = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"])
+    retained = RetainedProcess(host)
+    try:
+        _launch(daemon, workspace_uuid)
+        task_id, attempt = _owned_cancel_claim(daemon, key="dead-host-clear", cancel=False)
+        host.kill()
+        retained.wait(5)
+        conn = daemon.service.store.conn
+        conn.execute("UPDATE attempts SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?",
+                     (attempt["attempt_id"],))
+        conn.execute("UPDATE tasks SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?", (task_id,))
+        daemon.service.reap_task_lifetimes()
+        daemon.service.cancel_task_canonical(task_id, {}, idempotency_key="dead-host-cancel")
+        _cli_paths_for_daemon(tmp_path, monkeypatch, daemon)
+        exit_code = cli.main(["tasks", "clear", task_id, "--json"])
+        result = json.loads(capsys.readouterr().out)
+        row = result["outcomes"][0]
+        assert exit_code == 1 and row["outcome"] == "unresolved"
+        assert "lease was not live at capture" in row["worker_handoff_error"]
+        assert "stop_owned" not in preparer.events
+        assert row["state"] == "cancel_requested"
+        assert conn.execute("SELECT settled FROM attempts WHERE id=?",
+                            (attempt["attempt_id"],)).fetchone()[0] == 0
+        from runtime_protocol.lifecycle import _interruption_report
+        blockers = _interruption_report(conn)["blockers"]
+        assert {item["blocker_kind"] for item in blockers if item["task_id"] == task_id} >= {
+            "cancel_requested_task", "unsettled_attempt", "unreleased_reservation"}
+    finally:
+        if retained.exit_code is None:
+            host.kill()
+            retained.wait(5)
+        daemon.stop()
+
+
 def test_real_worker_handoff_refuses_unnamed_worker_task_and_keeps_it_running(tmp_path, monkeypatch, capsys):
     from tests.test_local_worker_handover import _daemon as worker_daemon, _launch, _owned_cancel_claim
     daemon, preparer, _proxy, workspace_uuid = worker_daemon(tmp_path / "worker", host_only=True)
@@ -884,5 +931,282 @@ def test_stopped_after_settlement_retry_replays_same_worker_task_set(tmp_path, m
         assert daemon._local_relinquish_state()["state"] == "complete"
         assert preparer.events.count("stop_owned") == stop_calls
         _assert_owned_cancel_finalized(daemon, task_id, attempt)
+    finally:
+        daemon.stop()
+
+
+def test_owner_confirm_expired_local_attempt_and_hints(tmp_path, monkeypatch, capsys):
+    from tests.test_local_worker_handover import (
+        _daemon as worker_daemon, _launch, _owned_cancel_claim, _assert_owned_cancel_finalized,
+    )
+    import subprocess
+    import sys
+    import copy
+    from dataclasses import replace
+    from runtime_protocol import platform
+    from runtime_protocol.lifecycle import inspect_interruption_state
+    daemon, preparer, _, workspace_uuid = worker_daemon(tmp_path / 'worker', host_only=True)
+    host = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)'], start_new_session=True)
+    try:
+        identity = platform.process_identity(host.pid)
+        observation = preparer.observation
+        custody = copy.deepcopy(observation.custody_capabilities)
+        custody['host']['target'].update(pid=host.pid, birth_id=identity['birth_id'])
+        observation = replace(observation, host=replace(observation.host,
+            pid=host.pid, birth_id=identity['birth_id'], process_group=host.pid, session_id=host.pid), custody_capabilities=custody)
+        preparer.observation = daemon.local_worker_inspector.observation = observation
+        _launch(daemon, workspace_uuid)
+        task_id, attempt = _owned_cancel_claim(daemon, cancel=False)
+        _cli_paths_for_daemon(tmp_path, monkeypatch, daemon)
+        conn = daemon.service.store.conn
+        assert not _settlement(daemon, task_id)['task'].get('stuck')
+        host.kill()
+        host.wait(timeout=5)
+        conn.execute("UPDATE attempts SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?", (attempt['attempt_id'],))
+        conn.execute("UPDATE tasks SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?", (task_id,))
+        conn.execute("UPDATE reservations SET lease_expires_at='2000-01-01T00:00:00Z' WHERE task_id=?", (task_id,))
+        daemon.service.reap_task_lifetimes()
+        daemon.service.cancel_task_canonical(task_id, {}, idempotency_key='dead-host-owner-cancel')
+        report = inspect_interruption_state(daemon.root, support_root=daemon.support_root)
+        assert '--confirm-stopped ' + task_id in report['message']
+        stuck = _settlement(daemon, task_id)['task']['stuck']
+        assert stuck['attempt_id'] == attempt['attempt_id']
+        assert cli.main(['tasks', 'clear', task_id, '--json']) == 1
+        unresolved = json.loads(capsys.readouterr().out)['outcomes'][0]
+        assert '--confirm-stopped ' + task_id in unresolved['stuck']['hint']
+        assert unresolved['stuck']['attempt_id'] == stuck['attempt_id']
+        assert 'cannot prove' in unresolved['stop_explanation']
+        from astrid_runtime.bootstrap import restart, BootstrapConfig, BootstrapError
+        from tests.test_bootstrap import FakeBoundary, PROFILE
+        restart_paths = RuntimePaths.sandbox(tmp_path / 'restart-home')
+        restart_paths.ensure_support_dirs()
+        restart_paths.catalog_path.write_text(json.dumps({'version': 1, 'selected_realm_id': workspace_uuid,
+            'realms': [{'realm_id': workspace_uuid, 'display_name': 'Fixture', 'data_root': str(daemon.root)}],
+            'source_profiles': {}}))
+        boundary = FakeBoundary()
+        config = BootstrapConfig(source_profile=PROFILE)
+        with pytest.raises(BootstrapError, match='busy'):
+            restart(restart_paths, boundary, config)
+        assert cli.main(['tasks', 'clear', '--confirm-stopped', task_id, '--json']) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result['ok']
+        _assert_owned_cancel_finalized(daemon, task_id, attempt)
+        assertion = _settlement(daemon, task_id)['task']['result']['owner_stop_assertion']
+        assert assertion['attempt_id'] == attempt['attempt_id']
+        assert assertion['cli_identity'] and assertion['confirmed_at']
+        assert inspect_interruption_state(daemon.root, support_root=daemon.support_root)['safe']
+        assert cli.main(['tasks', 'clear', '--confirm-stopped', task_id, '--json']) == 0
+        capsys.readouterr()
+        assert 'stop_owned' not in preparer.events
+        daemon.stop()
+        monkeypatch.setenv('ASTRID_INSTALL_RELEASE', '0')
+        monkeypatch.setenv('ASTRID_INSTALL_MANAGED_BY', '')
+        assert restart(restart_paths, boundary, config).status == 'restarted'
+    finally:
+        if host.poll() is None:
+            host.kill()
+            host.wait(timeout=5)
+        daemon.stop()
+
+
+@pytest.mark.parametrize('condition', ['live_lease', 'grace', 'alive', 'unobservable', 'remote', 'external'])
+def test_confirm_stopped_refuses_ineligible_tasks_without_hint(tmp_path, monkeypatch, capsys, condition):
+    from datetime import datetime, timezone, timedelta
+    from tests.test_local_worker_handover import _daemon as worker_daemon, _launch, _owned_cancel_claim
+    from runtime_protocol import platform
+    from runtime_protocol.lifecycle import inspect_interruption_state
+    daemon, _, _, workspace_uuid = worker_daemon(tmp_path / 'worker', host_only=True)
+    try:
+        _launch(daemon, workspace_uuid)
+        task_id, attempt = _owned_cancel_claim(daemon, cancel=False)
+        _cli_paths_for_daemon(tmp_path, monkeypatch, daemon)
+        receipt = daemon.credentials.actor_metadata('astrid-pack-host')['local_launch_receipt']
+        conn = daemon.service.store.conn
+        seconds = 60 if condition == 'live_lease' else -60 if condition == 'grace' else -600
+        deadline = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+        conn.execute('UPDATE tasks SET lease_expires_at=? WHERE id=?', (deadline, task_id))
+        conn.execute('UPDATE attempts SET lease_expires_at=? WHERE id=?', (deadline, attempt['attempt_id']))
+        conn.execute('UPDATE reservations SET lease_expires_at=? WHERE task_id=?', (deadline, task_id))
+        monkeypatch.setattr(platform, 'process_identity', lambda pid: None)
+        if condition == 'alive':
+            monkeypatch.setattr(platform, 'process_identity', lambda pid: receipt['host'])
+        if condition == 'unobservable':
+            def unknown(pid):
+                raise PermissionError('cannot inspect')
+            monkeypatch.setattr(platform, 'process_identity', unknown)
+        if condition in {'remote', 'external'}:
+            binding = json.loads(conn.execute('SELECT resolved_target_json FROM execution_bindings WHERE task_id=?', (task_id,)).fetchone()[0])
+            if condition == 'remote':
+                binding['actual'] = {'kind': 'pod', 'id': 'remote-pod'}
+                conn.execute('UPDATE execution_bindings SET resolved_target_json=? WHERE task_id=?', (json.dumps(binding), task_id))
+            else:
+                conn.execute("UPDATE tasks SET executor_id='external' WHERE id=?", (task_id,))
+        assert not _settlement(daemon, task_id)['task'].get('stuck')
+        assert '--confirm-stopped' not in inspect_interruption_state(daemon.root, support_root=daemon.support_root)['message']
+        assert cli.main(['tasks', 'clear', '--confirm-stopped', task_id, '--json']) == 1
+        result = json.loads(capsys.readouterr().out)['outcomes'][0]
+        assert result['outcome'] == 'failed'
+        assert 'stuck' not in result
+        assert conn.execute('SELECT settled FROM attempts WHERE id=?', (attempt['attempt_id'],)).fetchone()[0] == 0
+        assert not daemon._local_relinquish_state()
+    finally:
+        daemon.stop()
+
+
+@pytest.mark.parametrize('changed', ['fence', 'attempt_id', 'executor_incarnation'])
+def test_confirm_capture_rejects_changed_observation(tmp_path, monkeypatch, changed):
+    from tests.test_local_worker_handover import _daemon as worker_daemon, _launch, _owned_cancel_claim, OWNER
+    from runtime_protocol import platform
+    from runtime_protocol.errors import ConflictError
+    daemon, _, _, workspace_uuid = worker_daemon(tmp_path / 'worker', host_only=True)
+    try:
+        _launch(daemon, workspace_uuid)
+        task_id, attempt = _owned_cancel_claim(daemon)
+        conn = daemon.service.store.conn
+        conn.execute("UPDATE attempts SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?", (attempt['attempt_id'],))
+        conn.execute("UPDATE tasks SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?", (task_id,))
+        conn.execute("UPDATE reservations SET lease_expires_at='2000-01-01T00:00:00Z' WHERE task_id=?", (task_id,))
+        monkeypatch.setattr(platform, 'process_identity', lambda pid: None)
+        marker = _settlement(daemon, task_id)['task']['stuck']
+        observed = {k: v for k, v in marker.items() if k not in {'hint', 'expired_seconds'}}
+        observed[changed] = 'changed' if changed != 'fence' else observed['fence'] + 1
+        with pytest.raises(ConflictError, match='changed'):
+            daemon.confirm_task_stopped(task_id, {'expected': observed, 'cli_identity': {'command': 'test'}}, identity=OWNER)
+        assert not daemon._local_relinquish_state()
+        assert conn.execute('SELECT settled FROM attempts WHERE id=?', (attempt['attempt_id'],)).fetchone()[0] == 0
+    finally:
+        daemon.stop()
+
+
+@pytest.mark.parametrize('failure_phase', ['before_settlement', 'after_settlement'])
+def test_confirm_assertion_is_durable_and_replays_after_interruption(tmp_path, monkeypatch, capsys, failure_phase):
+    from tests.test_local_worker_handover import _daemon as worker_daemon, _launch, _owned_cancel_claim, _assert_owned_cancel_finalized
+    from runtime_protocol import platform
+    daemon, _, _, workspace_uuid = worker_daemon(tmp_path / 'worker', host_only=True)
+    try:
+        _launch(daemon, workspace_uuid)
+        task_id, attempt = _owned_cancel_claim(daemon)
+        store = daemon.service.store
+        for table, key, value in [('tasks', 'id', task_id), ('attempts', 'id', attempt['attempt_id']), ('reservations', 'task_id', task_id)]:
+            store.conn.execute(f"UPDATE {table} SET lease_expires_at='2000-01-01T00:00:00Z' WHERE {key}=?", (value,))
+        monkeypatch.setattr(platform, 'process_identity', lambda pid: None)
+        _cli_paths_for_daemon(tmp_path, monkeypatch, daemon)
+        original = store._finalize_owned_local_cancellations
+        def interrupted(captured, proof):
+            if failure_phase == 'after_settlement':
+                original(captured, proof)
+            raise OSError('simulated response loss')
+        monkeypatch.setattr(store, '_finalize_owned_local_cancellations', interrupted)
+        assert cli.main(['tasks', 'clear', '--confirm-stopped', task_id, '--json']) == 1
+        capsys.readouterr()
+        event = store.conn.execute("SELECT payload_json FROM events WHERE task_id=? AND kind='task.owner_stop_confirmed'", (task_id,)).fetchone()
+        assertion = json.loads(event[0])['proof']['assertions'][task_id]
+        assert assertion['attempt_id'] == attempt['attempt_id']
+        monkeypatch.setattr(store, '_finalize_owned_local_cancellations', original)
+        if failure_phase == 'before_settlement':
+            daemon.stop()
+            daemon, _, _, _ = worker_daemon(tmp_path / 'worker', host_only=True)
+            store = daemon.service.store
+            _cli_paths_for_daemon(tmp_path, monkeypatch, daemon)
+            assert _settlement(daemon, task_id)['settled'] is False
+        assert cli.main(['tasks', 'clear', '--confirm-stopped', task_id, '--json']) == 0
+        capsys.readouterr()
+        _assert_owned_cancel_finalized(daemon, task_id, attempt)
+        assert _settlement(daemon, task_id)['task']['result']['owner_stop_assertion'] == assertion
+        assert store.conn.execute("SELECT COUNT(*) FROM events WHERE task_id=? AND kind='task.owner_stop_confirmed'", (task_id,)).fetchone()[0] == 1
+    finally:
+        daemon.stop()
+
+
+def test_identity_refusal_payload_exposes_only_runtime_stuck_judgement(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from tests.test_local_worker_handover import _daemon as worker_daemon, _launch, _owned_cancel_claim
+    from astrid_runtime.bootstrap import _validated_matching_owner_identity, BootstrapError
+    from runtime_protocol import platform
+    daemon, _, _, workspace_uuid = worker_daemon(tmp_path / 'worker', host_only=True)
+    try:
+        _launch(daemon, workspace_uuid)
+        task_id, attempt = _owned_cancel_claim(daemon)
+        paths = _cli_paths_for_daemon(tmp_path, monkeypatch, daemon)
+        paths = replace(paths, runtime_support=daemon.support_root)
+        paths.catalog_path.write_text(json.dumps({'version': 1, 'selected_realm_id': workspace_uuid,
+            'realms': [{'realm_id': workspace_uuid, 'display_name': 'Fixture', 'data_root': str(daemon.root)}],
+            'source_profiles': {}}))
+        def refusal():
+            with pytest.raises(BootstrapError) as caught:
+                _validated_matching_owner_identity({'runtime_instance_id': 'instance',
+                    'identity': {'release': 1, 'managed_by': None}}, instance_id='instance',
+                    requested_identity={'release': 2, 'managed_by': None}, paths=paths)
+            return caught.value.details
+        assert 'stuck_tasks' not in refusal()
+        conn = daemon.service.store.conn
+        conn.execute("UPDATE tasks SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?", (task_id,))
+        conn.execute("UPDATE attempts SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?", (attempt['attempt_id'],))
+        conn.execute("UPDATE reservations SET lease_expires_at='2000-01-01T00:00:00Z' WHERE task_id=?", (task_id,))
+        conn.execute("UPDATE reservations SET lease_expires_at='2000-01-01T00:00:00Z' WHERE task_id=?", (task_id,))
+        monkeypatch.setattr(platform, 'process_identity', lambda pid: None)
+        marker = refusal()['stuck_tasks'][task_id]
+        assert '--confirm-stopped ' + task_id in marker['hint']
+        assert marker['attempt_id'] == _settlement(daemon, task_id)['task']['stuck']['attempt_id']
+    finally:
+        daemon.stop()
+
+
+@pytest.mark.parametrize('previous_stop_unknown', [False, True])
+def test_expired_owner_confirmation_survives_runtime_boot(tmp_path, monkeypatch, capsys, previous_stop_unknown):
+    from tests.test_local_worker_handover import _daemon as worker_daemon, _launch, _owned_cancel_claim, _assert_owned_cancel_finalized
+    from runtime_protocol import platform
+    daemon, preparer, _, workspace_uuid = worker_daemon(tmp_path / 'worker', host_only=True)
+    try:
+        _launch(daemon, workspace_uuid)
+        task_id, attempt = _owned_cancel_claim(daemon)
+        _cli_paths_for_daemon(tmp_path, monkeypatch, daemon)
+        if previous_stop_unknown:
+            preparer.fail_stop = True
+            assert cli.main(['tasks', 'clear', task_id, '--json']) == 1
+            capsys.readouterr()
+            assert daemon._local_relinquish_state()['state'] == 'stop_unknown'
+            preparer.fail_stop = False
+        conn = daemon.service.store.conn
+        for table in ['tasks', 'attempts', 'reservations']:
+            key, value = ('id', attempt['attempt_id']) if table == 'attempts' else ('id', task_id) if table == 'tasks' else ('task_id', task_id)
+            conn.execute(f"UPDATE {table} SET lease_expires_at='2000-01-01T00:00:00Z' WHERE {key}=?", (value,))
+        daemon.stop()
+        daemon, _, _, _ = worker_daemon(tmp_path / 'worker', host_only=True)
+        assert daemon.service.store._current_runtime_epoch() > attempt['runtime_epoch']
+        assert _settlement(daemon, task_id)['settled'] is False
+        _cli_paths_for_daemon(tmp_path, monkeypatch, daemon)
+        monkeypatch.setattr(platform, 'process_identity', lambda pid: None)
+        assert cli.main(['tasks', 'clear', '--confirm-stopped', task_id, '--json']) == 0
+        capsys.readouterr()
+        _assert_owned_cancel_finalized(daemon, task_id, attempt)
+    finally:
+        daemon.stop()
+
+
+def test_owner_confirmation_keeps_newer_worker_and_unnamed_attempt(tmp_path, monkeypatch, capsys):
+    from tests.test_local_worker_handover import _daemon as worker_daemon, _launch, _owned_cancel_claim, _assert_owned_cancel_finalized
+    from runtime_protocol import platform
+    daemon, _, _, workspace_uuid = worker_daemon(tmp_path / 'worker', host_only=True)
+    try:
+        _launch(daemon, workspace_uuid)
+        named, attempt = _owned_cancel_claim(daemon)
+        other, other_attempt = _owned_cancel_claim(daemon, key='unlisted', resource_key='cpu2', cancel=False)
+        conn = daemon.service.store.conn
+        for table, key, value in [('tasks', 'id', named), ('attempts', 'id', attempt['attempt_id']), ('reservations', 'task_id', named)]:
+            conn.execute(f"UPDATE {table} SET lease_expires_at='2000-01-01T00:00:00Z' WHERE {key}=?", (value,))
+        # The current credential can belong to a newer host. Confirmation of
+        # this exact old generation must neither fence nor revoke that actor.
+        binding = json.loads(conn.execute('SELECT resolved_target_json FROM execution_bindings WHERE task_id=?', (named,)).fetchone()[0])
+        binding['executor_incarnation'] = 'departed-host'
+        conn.execute('UPDATE execution_bindings SET resolved_target_json=? WHERE task_id=?', (json.dumps(binding), named))
+        credential_files = {path: path.read_bytes() for path in daemon.credentials._paths('astrid-pack-host')}
+        _cli_paths_for_daemon(tmp_path, monkeypatch, daemon)
+        assert cli.main(['tasks', 'clear', '--confirm-stopped', named, '--json']) == 0
+        capsys.readouterr()
+        _assert_owned_cancel_finalized(daemon, named, attempt)
+        assert daemon.service.store.get_task(other)['task']['status'] == 'running'
+        assert conn.execute('SELECT settled FROM attempts WHERE id=?', (other_attempt['attempt_id'],)).fetchone()[0] == 0
+        assert credential_files == {path: path.read_bytes() for path in credential_files}
     finally:
         daemon.stop()
