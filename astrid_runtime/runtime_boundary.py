@@ -886,6 +886,8 @@ class LocalRuntimeBoundary:
                 # The original waitable Popen still anchors its group. This
                 # existing primitive drains descendants and then reaps it.
                 platform.stop_tree(process, grace=0)
+                if process.returncode is None:
+                    raise CustodyError("Runtime child reap ownership is uncertain")
                 return True
 
             try:
