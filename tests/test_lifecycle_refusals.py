@@ -93,6 +93,11 @@ def test_blocker_report_normalizes_all_categories_and_keeps_structured_arrays(tm
         "cancel [cancel_requested_task; rendering.render; cancel_requested; age unknown]",
         "reservation [unreleased_reservation; rendering.render; queued; age 60s]",
         "running [running_task; rendering.render; running; age 60s]",
+        "To request settlement: python -m astrid_runtime tasks clear attempt",
+        "To request settlement: python -m astrid_runtime tasks clear binding",
+        "To request settlement: python -m astrid_runtime tasks clear cancel",
+        "To request settlement: python -m astrid_runtime tasks clear reservation",
+        "To request settlement: python -m astrid_runtime tasks clear running",
     ])
     assert json.loads(json.dumps(report, sort_keys=True))["blockers"] == report["blockers"]
     assert len(report["active_tasks"]) == 2

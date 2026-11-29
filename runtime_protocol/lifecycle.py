@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import shlex
 import stat
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -75,6 +76,8 @@ def _blocker_text(blockers: list[dict[str, object]], *, task_count: int) -> tupl
             f"{blocker['task_id']} [{blocker['blocker_kind']}; "
             f"{blocker['kind']}; {blocker['state']}; {age_text}]"
         )
+    for task_id in sorted({str(blocker["task_id"]) for blocker in blockers}):
+        details.append(f"To request settlement: python -m astrid_runtime tasks clear {shlex.quote(task_id)}")
     return headline, "\n".join([headline, *details])
 
 
