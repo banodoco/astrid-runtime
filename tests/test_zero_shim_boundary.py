@@ -134,10 +134,12 @@ def test_start_does_not_inject_checkout_into_child(monkeypatch, tmp_path, host, 
     if host == "linux":
         class FakeAuthority:
             closed = False
+            identity = None
 
             def verify(self, expected):
                 assert not self.closed
-                assert expected == fake_identity(captured["process"].pid)
+                assert self.identity is not None
+                assert expected == self.identity
                 return {"words": [expected["pid"]]}
 
             def close(self):
@@ -150,6 +152,7 @@ def test_start_does_not_inject_checkout_into_child(monkeypatch, tmp_path, host, 
             assert child is captured["process"]
             assert reap_guard is child._runtime_native_reap_guard
             assert child._runtime_boundary_sole_reaper
+            native.identity = fake_identity(child.pid)
             return native
 
         monkeypatch.setattr(module.process_binding, "retain_child", retain_child)
