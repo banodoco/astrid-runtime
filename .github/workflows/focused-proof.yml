@@ -1,0 +1,109 @@
+# Selectors: pytest node ids under tests/, e.g. tests/test_example.py::test_case.
+# Focused proof: one final commit trailer, `Proof: <selector> [<selector> ...]`.
+# Separate selectors with spaces; no commands, options, quoting, or shell syntax.
+# Dispatch: choose the workflow ref, optionally supply ref (refs/heads/...) and
+# selectors; nonempty selectors override the selected commit's trailer.
+# Each selector runs separately; a missing match or zero executed cases fails.
+name: Focused proof
+on:
+  push:
+    branches: ["task/**"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Optional branch ref (refs/heads/...); default is the selected workflow ref"
+        required: false
+        type: string
+      selectors:
+        description: "Space-separated test selectors; default is the head commit Proof trailer"
+        required: false
+        type: string
+permissions:
+  contents: read
+jobs:
+  proof:
+    if: github.repository == 'banodoco/astrid-runtime'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      ASTRID_CHECKOUT: ${{ github.workspace }}/../astrid-agent
+    steps:
+      - name: Validate requested ref
+        id: ref
+        env:
+          REQUESTED_REF: ${{ inputs.ref }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          if [ -n "$REQUESTED_REF" ]; then
+            case "$REQUESTED_REF" in refs/heads/*) ;; *) exit 1 ;; esac
+            git check-ref-format "$REQUESTED_REF"
+            echo "ref=$REQUESTED_REF" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=$EVENT_SHA" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ref.outputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Select pinned Agent revision
+        id: astrid-pin
+        env:
+          AGENT_OVERRIDE: ""
+        shell: bash
+        run: |
+          sha="${AGENT_OVERRIDE:-$(cat tests/astrid-agent.pin)}"
+          if [[ ! "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "Agent revision must be a full 40-character commit SHA" >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Checkout pinned Agent
+        shell: bash
+        env:
+          AGENT_SHA: ${{ steps.astrid-pin.outputs.sha }}
+        run: |
+          git init --quiet "$ASTRID_CHECKOUT"
+          git -C "$ASTRID_CHECKOUT" remote add origin https://github.com/banodoco/astrid-agent
+          git -C "$ASTRID_CHECKOUT" fetch --no-tags origin "$AGENT_SHA"
+          git -C "$ASTRID_CHECKOUT" checkout --detach --quiet "$AGENT_SHA"
+          test "$(git -C "$ASTRID_CHECKOUT" rev-parse HEAD)" = "$AGENT_SHA"
+      - name: Record effective Runtime and Agent checkouts
+        shell: bash
+        run: |
+          runtime_sha=$(git rev-parse HEAD)
+          agent_sha=$(git -C "$ASTRID_CHECKOUT" rev-parse HEAD)
+          echo "Runtime: $runtime_sha"
+          echo "Agent: $agent_sha"
+          printf 'Runtime: `%s`\nAgent: `%s`\n' "$runtime_sha" "$agent_sha" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+        working-directory: packages/typescript
+      - name: Add locked TypeScript compiler to PATH
+        run: echo "$GITHUB_WORKSPACE/packages/typescript/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Install system media tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+        shell: bash
+      - name: Install system media tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - run: python -m pip install -e '.[test]'
+      - run: python -m pip install -e "$ASTRID_CHECKOUT"
+      - name: Run focused proof
+        env:
+          PROOF_SELECTORS: ${{ inputs.selectors }}
+          REPORT_DIR: ${{ runner.temp }}/focused-proof
+        run: python3 .github/focused-proof.py
+      - name: Upload per-test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: focused-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/focused-proof/*.xml
+          if-no-files-found: warn
