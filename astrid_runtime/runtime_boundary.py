@@ -7,11 +7,14 @@ real loopback daemon process and a generated-client-shaped connection.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import errno
 import json
+import threading
 import uuid
+import weakref
 from runtime_protocol.dirfd import filesystem as os
-from runtime_protocol import platform
+from runtime_protocol import platform, process_binding
 from runtime_protocol import cancellation
 from pathlib import Path
 import stat
@@ -413,6 +416,10 @@ class LocalRuntimeBoundary:
         # daemon, even when inherited from an older launcher environment.
         environment.pop("ASTRID_INSTALLER_OPERATION_ID", None)
         if sys.platform != "darwin":
+            if sys.platform == "linux" and not process_binding.supported():
+                # Do not create a child when native owner custody is known
+                # unavailable. The sandbox cannot grant a PID-only fallback.
+                raise BootstrapError("Linux pidfd custody is unavailable")
             if sys.platform == "win32":
                 from runtime_protocol.windows_handoff import python_executable
 
@@ -429,6 +436,23 @@ class LocalRuntimeBoundary:
             process._runtime_stop_grace = SERVICE_OWNER_STOP_GRACE_SECONDS if "--service-declaration" in argv else 5.0
             process._runtime_boundary_sole_reaper = True
             self._process = process
+            if sys.platform == "linux":
+                # This is our original direct child, before readiness or
+                # publication. No durable metadata can recreate this authority.
+                guard = threading.RLock()
+                process._runtime_native_reap_guard = guard
+                try:
+                    native = process_binding.retain_child(process, reap_guard=guard)
+                except process_binding.ProcessBindingError as exc:
+                    with guard:
+                        if platform.tree_exited(process):
+                            # Preserve the existing early-exit diagnostic path.
+                            return process, None
+                    raise BootstrapError(f"Runtime child native authority unavailable: {exc}") from exc
+                process._runtime_native_authority = native
+                # An explicit stop closes this reference. Also release it if
+                # the launch controller is discarded after durable release.
+                weakref.finalize(process, native.close)
             return process, None
         run_id = uuid.uuid4().hex
         ledger_root = support_root / "runtime-custody" / run_id
@@ -470,8 +494,16 @@ class LocalRuntimeBoundary:
         return process, broker
 
     def start(self, *, realm_id: str, realm_root: Path, owner_lock: Path, source_profile: SourceProfile) -> Mapping[str, Any]:
-        if self._process and self._process.poll() is None:
-            raise BootstrapError("runtime boundary already owns a live daemon")
+        if self._process is not None:
+            previous = self._process
+            guard = getattr(previous, "_runtime_native_reap_guard", None)
+            if guard is not None:
+                with guard:
+                    if not platform.tree_exited(previous):
+                        raise BootstrapError("runtime boundary already owns a live daemon")
+                    self._terminate(previous)
+            elif previous.poll() is None:
+                raise BootstrapError("runtime boundary already owns a live daemon")
         realm_root = self._validate_path(Path(realm_root), "realm root")
         owner_lock = self._validate_path(Path(owner_lock), "owner lock")
         support_root = self._validate_path(owner_lock.parent, "runtime support root")
@@ -512,7 +544,12 @@ class LocalRuntimeBoundary:
             if platform.process_birth_matches(str(discovery.get("process_birth_id") or ""), str(identity.get("birth_id") or "")) is not True:
                 raise BootstrapError("Ready Runtime birth identity differs from discovery.")
             if broker is None:
-                custody = NativeProcessCustody(support_root, identity)
+                native = getattr(self._process, "_runtime_native_authority", None)
+                if sys.platform == "linux":
+                    if native is None:
+                        raise CustodyError("native Linux Runtime launch lacks retained child authority")
+                    native.verify(identity)
+                custody = NativeProcessCustody(support_root, identity, authority=native)
                 custody.publish()
                 self._process._runtime_native_custody = custody
             else:
@@ -612,7 +649,13 @@ class LocalRuntimeBoundary:
         deadline = time.monotonic() + self.wait_seconds
         while time.monotonic() < deadline:
             cancellation.check()
-            if process.poll() is not None:
+            guard = getattr(process, "_runtime_native_reap_guard", None)
+            if guard is not None:
+                with guard:
+                    exited = platform.tree_exited(process)
+            else:
+                exited = process.poll() is not None
+            if exited:
                 cause = self._startup_failure(self._log_path(support_root), self._log_offset)
                 raise BootstrapError(
                     f"Runtime daemon exited during startup: {cause} (see {self._log_path(support_root)})." if cause
@@ -829,11 +872,61 @@ class LocalRuntimeBoundary:
             return True
 
     @staticmethod
+    def _terminate_linux_owner(process: subprocess.Popen[str], grace: float):
+        """Use retained owner signals, then drain descendants before reaping."""
+        native = getattr(process, "_runtime_native_authority", None)
+        guard = getattr(process, "_runtime_native_reap_guard", None)
+        if guard is None or not getattr(process, "_runtime_boundary_sole_reaper", False):
+            raise CustodyError("Runtime child lacks retained sole-reaper authority")
+        custody = getattr(process, "_runtime_native_custody", None)
+        with guard:
+            def finish_if_exited():
+                if not platform.tree_exited(process):
+                    return False
+                # The original waitable Popen still anchors its group. This
+                # existing primitive drains descendants and then reaps it.
+                platform.stop_tree(process, grace=0)
+                return True
+
+            try:
+                for signum, timeout in ((platform.TERM, grace), (platform.KILL, 2.0)):
+                    if finish_if_exited():
+                        return
+                    if native is None:
+                        raise CustodyError("native Linux cleanup requires retained authority from the owned child")
+                    try:
+                        if custody is not None:
+                            custody.signal(signum)
+                        else:
+                            # Before publication only the original retained
+                            # launch authority can clean up failed admission.
+                            native.signal(signum)
+                    except (CustodyError, process_binding.ProcessBindingError):
+                        if finish_if_exited():
+                            return
+                        raise
+                    deadline = time.monotonic() + timeout
+                    while time.monotonic() < deadline:
+                        if finish_if_exited():
+                            return
+                        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+                if not finish_if_exited():
+                    raise CustodyError("Runtime child remains alive after bounded native custody cleanup")
+            finally:
+                # On uncertainty preserve the live reference for explicit
+                # retry. A reaped child cannot need it again.
+                if native is not None and process.returncode is not None:
+                    native.close()
+
+    @staticmethod
     def _terminate(process: subprocess.Popen[str]):
         primary = sys.exc_info()[1]
         broker = getattr(process, "_runtime_custody_broker", None)
         grace = getattr(process, "_runtime_stop_grace", 5.0)
         try:
+            if sys.platform == "linux":
+                LocalRuntimeBoundary._terminate_linux_owner(process, grace)
+                return
             if sys.platform != "darwin":
                 platform.stop_tree(process, grace=grace)
                 return
@@ -867,7 +960,7 @@ class LocalRuntimeBoundary:
                 except subprocess.TimeoutExpired:
                     continue
             raise CustodyError("Runtime child remains alive after bounded kernel-custody cleanup")
-        except (CustodyError, OSError) as exc:
+        except (CustodyError, process_binding.ProcessBindingError, OSError) as exc:
             failure = BootstrapError(f"Runtime cleanup remains uncertain: {exc}")
             process._runtime_cleanup_error = failure
             if primary is not None:
@@ -951,9 +1044,9 @@ class LocalRuntimeBoundary:
 
         ``astrid-runtime up`` intentionally leaves the daemon in its own
         process group, so a later CLI invocation has no ``Popen`` handle.  The
-        support lock/discovery record is the only durable hand-off; adopting
-        it here lets restart terminate exactly that owner and relaunch the
-        same realm without opening its database in the launcher.
+        support lock/discovery record selects the candidate only. On Linux,
+        a detached controller must also retain the original daemon peer before
+        it can terminate that owner or relaunch the realm.
         """
         self._source = source_profile
         self._realm_id = str(realm_id)
@@ -1098,18 +1191,26 @@ class LocalRuntimeBoundary:
             validate_before_signal(require_health=require_health)
             identity = {"pid": detached, "birth_id": expected_birth, "uid": platform.current_user()}
             if native_owner:
-                custody = NativeProcessCustody(support, identity)
-                custody.signal(platform.TERM, validate=lambda: validate_before_signal(require_health=require_health))
-                deadline = time.monotonic() + shutdown_grace
-                while self.is_pid_alive(detached) and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                if self.is_pid_alive(detached):
-                    custody.signal(platform.KILL, validate=validate_escalation_target)
-                deadline = time.monotonic() + 2.0
-                while self.is_pid_alive(detached) and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                if self.is_pid_alive(detached):
-                    raise BootstrapError("Runtime native cleanup remains uncertain after bounded wait.")
+                try:
+                    with ExitStack() as retained:
+                        native = None
+                        if sys.platform == "linux":
+                            from runtime_protocol.native_owner_peer import retain_owner_peer
+                            native = retained.enter_context(retain_owner_peer(expected_instance, expected=identity))
+                        custody = NativeProcessCustody(support, identity, authority=native)
+                        custody.signal(platform.TERM, validate=lambda: validate_before_signal(require_health=require_health))
+                        deadline = time.monotonic() + shutdown_grace
+                        while self.is_pid_alive(detached) and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                        if self.is_pid_alive(detached):
+                            custody.signal(platform.KILL, validate=validate_escalation_target)
+                        deadline = time.monotonic() + 2.0
+                        while self.is_pid_alive(detached) and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                        if self.is_pid_alive(detached):
+                            raise BootstrapError("Runtime native cleanup remains uncertain after bounded wait.")
+                except process_binding.ProcessBindingError as exc:
+                    raise BootstrapError(f"Runtime native cleanup refused: {exc}") from exc
                 self._detached_pid = None
                 if not start_after_stop:
                     return {"state": "stopped", "realm_id": realm_id}
