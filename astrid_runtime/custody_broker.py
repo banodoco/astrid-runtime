@@ -2045,7 +2045,7 @@ class NativeProcessCustody:
                     native.verify(self.identity)
                 except linux_process_binding.LinuxBindingError as exc:
                     if native.identity != self.identity:
-                        raise CustodyError("native Runtime incarnation changed") from exc
+                        raise CustodyError(f"native Runtime incarnation changed: {exc}") from exc
                     raise CustodyError(str(exc)) from exc
             record["controller"], record["state"] = actor, "owned"
             _atomic_owner_json(self.path, record)
