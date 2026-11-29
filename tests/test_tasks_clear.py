@@ -799,6 +799,53 @@ def test_real_host_only_worker_task_is_cancelled_acknowledged_and_settled(tmp_pa
         daemon.stop()
 
 
+def test_dead_host_clear_keeps_expired_local_attempt_without_stop_proof(tmp_path, monkeypatch, capsys):
+    """Characterize the open requirement, without inventing a shutdown ACK.
+
+    Admission/control use the existing host-only fixture. A real retained
+    child models host death. Expired-lease capture refuses even before the
+    production stop authority. This is not an installed pack-host E2E test.
+    """
+    import subprocess
+    import sys
+    from runtime_protocol.local_execution_supervisor import RetainedProcess
+    from tests.test_local_worker_handover import _daemon as worker_daemon, _launch, _owned_cancel_claim
+
+    daemon, preparer, _proxy, workspace_uuid = worker_daemon(tmp_path / "worker", host_only=True)
+    host = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"])
+    retained = RetainedProcess(host)
+    try:
+        _launch(daemon, workspace_uuid)
+        task_id, attempt = _owned_cancel_claim(daemon, key="dead-host-clear", cancel=False)
+        host.kill()
+        retained.wait(5)
+        conn = daemon.service.store.conn
+        conn.execute("UPDATE attempts SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?",
+                     (attempt["attempt_id"],))
+        conn.execute("UPDATE tasks SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?", (task_id,))
+        daemon.service.reap_task_lifetimes()
+        daemon.service.cancel_task_canonical(task_id, {}, idempotency_key="dead-host-cancel")
+        _cli_paths_for_daemon(tmp_path, monkeypatch, daemon)
+        exit_code = cli.main(["tasks", "clear", task_id, "--json"])
+        result = json.loads(capsys.readouterr().out)
+        row = result["outcomes"][0]
+        assert exit_code == 1 and row["outcome"] == "unresolved"
+        assert "lease was not live at capture" in row["worker_handoff_error"]
+        assert "stop_owned" not in preparer.events
+        assert row["state"] == "cancel_requested"
+        assert conn.execute("SELECT settled FROM attempts WHERE id=?",
+                            (attempt["attempt_id"],)).fetchone()[0] == 0
+        from runtime_protocol.lifecycle import _interruption_report
+        blockers = _interruption_report(conn)["blockers"]
+        assert {item["blocker_kind"] for item in blockers if item["task_id"] == task_id} >= {
+            "cancel_requested_task", "unsettled_attempt", "unreleased_reservation"}
+    finally:
+        if retained.exit_code is None:
+            host.kill()
+            retained.wait(5)
+        daemon.stop()
+
+
 def test_real_worker_handoff_refuses_unnamed_worker_task_and_keeps_it_running(tmp_path, monkeypatch, capsys):
     from tests.test_local_worker_handover import _daemon as worker_daemon, _launch, _owned_cancel_claim
     daemon, preparer, _proxy, workspace_uuid = worker_daemon(tmp_path / "worker", host_only=True)
