@@ -93,6 +93,7 @@ def test_remote_qualification_is_ineligible_even_with_local_machine_selector(tmp
 
 
 def test_recovered_unbound_render_can_be_cleared_by_cancelling_its_run(tmp_path):
+    from runtime_protocol.lifecycle import inspect_interruption_state
     from runtime_protocol.service import RuntimeService
     from runtime_protocol.store import RealmStore
 
@@ -120,14 +121,15 @@ def test_recovered_unbound_render_can_be_cleared_by_cancelling_its_run(tmp_path)
         _expire_leases(store.conn, task_id, attempt)
         store.begin_runtime_session("next-boot")
 
-        assert store.get_task(task_id)["task"]["status"] == "cancel_requested"
+        assert store.get_task(task_id)["task"]["status"] == "cancelled"
+        assert store.get_task(task_id)["run"]["status"] == "cancelled"
         assert store.execution_binding(task_id) is None
         assert store.conn.execute("SELECT settled FROM attempts WHERE id=?", (attempt["attempt_id"],)).fetchone()[0]
         assert store.conn.execute("SELECT released_at FROM reservations WHERE task_id=?", (task_id,)).fetchone()[0]
         assert stuck_local_task(store.conn, task_id, support_root=tmp_path) is None
-
-        service.cancel_run(task["run_id"], {}, idempotency_key="cancel-run")
-        result = store.get_task(task_id)
-        assert result["task"]["status"] == result["run"]["status"] == "cancelled"
+        recovery = [event for event in service.events(task["run_id"])
+                    if event["kind"] == "task.runtime_recovered"][-1]
+        assert recovery["payload"]["recovery"] == "cancelled"
+        assert inspect_interruption_state(root, support_root=tmp_path)["safe"] is True
     finally:
         service.close()
