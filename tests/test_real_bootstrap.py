@@ -245,7 +245,43 @@ def test_linux_loopback_identity_refusal_and_idle_dirty_restart(tmp_path, monkey
             support_root=paths.runtime_support,
             pid=int(original_discovery["pid"]),
         )
-        restarted = restart(paths, restart_boundary, config)
+        if sys.platform == "linux":
+            from runtime_protocol import native_owner_peer, platform
+            from runtime_protocol.linux_process_binding import LinuxBindingError
+            handles, signals = [], []
+            retain = native_owner_peer.retain_owner_peer
+            send = platform.pidfd_send_signal
+
+            def capture(instance_id, *, expected):
+                assert restart_boundary._process is None
+                authority = retain(instance_id, expected=expected)
+                handles.append(authority)
+                return authority
+
+            def witness(fd, signum):
+                if signum:
+                    info = Path(f"/proc/self/fdinfo/{fd}").read_text()
+                    pid = int(next(line.split()[1] for line in info.splitlines() if line.startswith("Pid:")))
+                    signals.append((fd, pid, signum))
+                return send(fd, signum)
+
+            with monkeypatch.context() as observe:
+                observe.setattr(native_owner_peer, "retain_owner_peer", capture)
+                observe.setattr(platform, "pidfd_send_signal", witness)
+                restarted = restart(paths, restart_boundary, config)
+            assert len(handles) == 1
+            assert handles[0].identity == {
+                "pid": int(original_discovery["pid"]),
+                "uid": platform.current_user(),
+                "birth_id": original_discovery["process_birth_id"],
+            }
+            assert signals and signals[0][1:] == (int(original_discovery["pid"]), platform.TERM)
+            assert all(fd == signals[0][0] and pid == int(original_discovery["pid"])
+                       for fd, pid, _ in signals)
+            with pytest.raises(LinuxBindingError, match="closed"):
+                handles[0].verify()
+        else:
+            restarted = restart(paths, restart_boundary, config)
         assert restarted.status == "restarted"
         assert restarted.runtime_instance_id != first.runtime_instance_id
         updated = json.loads(paths.discovery_path.read_text(encoding="utf-8"))
