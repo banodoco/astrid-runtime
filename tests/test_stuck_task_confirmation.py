@@ -8,9 +8,9 @@ from tests.test_local_worker_handover import _daemon, _launch, _owned_cancel_cla
 from tests.http_helpers import Api
 
 
-def _expired(daemon, task_id, attempt):
+def _expire_leases(connection, task_id, attempt):
     for table, key, value in [('tasks', 'id', task_id), ('attempts', 'id', attempt['attempt_id']), ('reservations', 'task_id', task_id)]:
-        daemon.service.store.conn.execute(f"UPDATE {table} SET lease_expires_at='2000-01-01T00:00:00Z' WHERE {key}=?", (value,))
+        connection.execute(f"UPDATE {table} SET lease_expires_at='2000-01-01T00:00:00Z' WHERE {key}=?", (value,))
 
 
 def test_grace_uses_latest_renewed_lease_and_has_exact_boundary(tmp_path, monkeypatch):
@@ -18,7 +18,7 @@ def test_grace_uses_latest_renewed_lease_and_has_exact_boundary(tmp_path, monkey
     try:
         _launch(daemon, workspace)
         task_id, attempt = _owned_cancel_claim(daemon)
-        _expired(daemon, task_id, attempt)
+        _expire_leases(daemon.service.store.conn, task_id, attempt)
         monkeypatch.setattr(platform, 'process_identity', lambda pid: None)
         instant = datetime.now(timezone.utc)
         deadline = instant - timedelta(seconds=STUCK_LOCAL_TASK_GRACE_SECONDS)
@@ -34,7 +34,7 @@ def test_finalizer_refuses_identity_change_after_assertion_is_committed(tmp_path
     try:
         _launch(daemon, workspace)
         task_id, attempt = _owned_cancel_claim(daemon)
-        _expired(daemon, task_id, attempt)
+        _expire_leases(daemon.service.store.conn, task_id, attempt)
         monkeypatch.setattr(platform, 'process_identity', lambda pid: None)
         store = daemon.service.store
         expected = confirmation_identity(stuck_local_task(store.conn, task_id, support_root=daemon.support_root))
@@ -74,7 +74,7 @@ def test_remote_qualification_is_ineligible_even_with_local_machine_selector(tmp
     try:
         _launch(daemon, workspace)
         task_id, attempt = _owned_cancel_claim(daemon)
-        _expired(daemon, task_id, attempt)
+        _expire_leases(daemon.service.store.conn, task_id, attempt)
         monkeypatch.setattr(platform, 'process_identity', lambda pid: None)
         store = daemon.service.store
         marker = stuck_local_task(store.conn, task_id, support_root=daemon.support_root)
@@ -90,3 +90,44 @@ def test_remote_qualification_is_ineligible_even_with_local_machine_selector(tmp
         assert stuck_local_task(store.conn, task_id, support_root=daemon.support_root)
     finally:
         daemon.stop()
+
+
+def test_recovered_unbound_render_can_be_cleared_by_cancelling_its_run(tmp_path):
+    from runtime_protocol.service import RuntimeService
+    from runtime_protocol.store import RealmStore
+
+    root = tmp_path / "realm"
+    RealmStore.initialize(root).close()
+    service = RuntimeService(root)
+    try:
+        epoch = service.health()["runtime_epoch"]
+        executor = "astrid-pack-host"
+        capability = "rendering.render"
+        digest = "sha256:" + "1" * 64
+        service.register_capability({"capability_id": capability, "definition_digest": digest,
+                                     "required_resource_keys": ["render"]})
+        service.register_executor({"executor_id": executor, "capabilities": [capability],
+                                   "resource_keys": ["render"], "max_concurrency": 1,
+                                   "runtime_epoch": epoch}, idempotency_key="register")
+        task = service.create_task({"capability_id": capability, "capability_digest": digest,
+                                    "input_object_ids": [], "spec": {}, "idempotency_key": "create"})["task"]
+        task_id = task["id"]
+        attempt = service.claim_next({"executor_id": executor, "capability_ids": [capability],
+                                      "runtime_epoch": epoch}, idempotency_key="claim")
+        store = service.store
+        store.cancel_task(task_id, attempt_id=attempt["attempt_id"], lease_id=attempt["lease_id"],
+                          fence=attempt["fence"], runtime_epoch=epoch, stop_observed=False)
+        _expire_leases(store.conn, task_id, attempt)
+        store.begin_runtime_session("next-boot")
+
+        assert store.get_task(task_id)["task"]["status"] == "cancel_requested"
+        assert store.execution_binding(task_id) is None
+        assert store.conn.execute("SELECT settled FROM attempts WHERE id=?", (attempt["attempt_id"],)).fetchone()[0]
+        assert store.conn.execute("SELECT released_at FROM reservations WHERE task_id=?", (task_id,)).fetchone()[0]
+        assert stuck_local_task(store.conn, task_id, support_root=tmp_path) is None
+
+        service.cancel_run(task["run_id"], {}, idempotency_key="cancel-run")
+        result = store.get_task(task_id)
+        assert result["task"]["status"] == result["run"]["status"] == "cancelled"
+    finally:
+        service.close()
