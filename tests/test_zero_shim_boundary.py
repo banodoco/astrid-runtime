@@ -76,7 +76,7 @@ def test_connect_uses_installed_client_without_mutating_import_path(monkeypatch)
 
 
 @pytest.mark.parametrize("host", ["darwin", "linux"])
-def test_start_does_not_inject_checkout_into_child(monkeypatch, tmp_path, host):
+def test_start_does_not_inject_checkout_into_child(monkeypatch, tmp_path, host, request):
     from astrid_runtime import custody_broker as custody
     from astrid_runtime import runtime_boundary as module
     captured = {}
@@ -89,8 +89,9 @@ def test_start_does_not_inject_checkout_into_child(monkeypatch, tmp_path, host):
             return self.returncode
 
     def fake_popen(argv, **kwargs):
-        captured.update(argv=argv, kwargs=kwargs)
-        return FakeProcess()
+        process = FakeProcess()
+        captured.update(argv=argv, kwargs=kwargs, process=process)
+        return process
 
     def fake_spawn_tree(argv, *, detached, **kwargs):
         assert detached
@@ -123,13 +124,43 @@ def test_start_does_not_inject_checkout_into_child(monkeypatch, tmp_path, host):
     monkeypatch.setattr("astrid_runtime.runtime_boundary.RoleBoundCustodyBroker", FakeBroker)
     fake_identity = lambda pid: {"pid": pid, "uid": module.platform.current_user(), "birth_id": "birth"}
     monkeypatch.setattr("astrid_runtime.runtime_boundary.default_process_identity", fake_identity)
-    # The native (no-broker) path publishes NativeProcessCustody, which on a real
-    # Linux kernel re-observes the target and pins a pidfd token (ae36d68). The
-    # fake child (pid 123) is not a live process, so give custody the same fake
-    # incarnation the boundary saw; this test is about argv/env, not custody.
+    # The native path now retains the spawned child before readiness, then
+    # verifies that same authority before publishing custody. The fake child
+    # has no kernel pidfd; supply only the provider observation and retained
+    # handle, leaving actual boundary admission and custody publication intact.
     monkeypatch.setattr(custody, "default_process_identity", fake_identity)
     monkeypatch.setattr(custody.process_binding, "supported", lambda: True)
     monkeypatch.setattr(custody.linux_process_binding, "token", lambda pid: {"words": [pid]})
+    if host == "linux":
+        class FakeAuthority:
+            closed = False
+
+            def verify(self, expected):
+                assert not self.closed
+                assert expected == fake_identity(captured["process"].pid)
+                return {"words": [expected["pid"]]}
+
+            def close(self):
+                self.closed = True
+
+        native = FakeAuthority()
+        request.addfinalizer(native.close)
+
+        def retain_child(child, *, reap_guard):
+            assert child is captured["process"]
+            assert reap_guard is child._runtime_native_reap_guard
+            assert child._runtime_boundary_sole_reaper
+            return native
+
+        monkeypatch.setattr(module.process_binding, "retain_child", retain_child)
+        publish = custody.NativeProcessCustody.publish
+
+        def publish_with_retained_child(record):
+            assert record._authority is native
+            assert not native.closed
+            return publish(record)
+
+        monkeypatch.setattr(custody.NativeProcessCustody, "publish", publish_with_retained_child)
     monkeypatch.setattr("astrid_runtime.runtime_boundary.publish_active_capability", lambda *_a, **_k: None)
     monkeypatch.setattr("astrid_runtime.runtime_boundary.subprocess.Popen", fake_popen)
     monkeypatch.setattr(boundary, "_wait_endpoint", lambda _support, _process: "http://127.0.0.1:1")
