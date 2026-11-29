@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import sys
 import pytest
+from astrid_runtime.identity import identity_refusal_message
 import subprocess
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "packages" / "python"))
@@ -227,7 +228,7 @@ def test_linux_loopback_identity_refusal_and_idle_dirty_restart(tmp_path, monkey
                 with pytest.raises(BootstrapError) as caught:
                     entrypoint(paths, LocalRuntimeBoundary(), config)
                 assert str(caught.value) == (
-                    "An older Astrid is still running. Restart it after its running tasks finish."
+                    identity_refusal_message(paths.app_support)
                 )
                 assert authority_before == {path: path.read_bytes() for path in _authority_files(paths)}
                 assert first_boundary._process is not None and first_boundary._process.poll() is None

@@ -32,7 +32,7 @@ from .paths import INSTALL_RECORD_OWNER, RuntimePaths, _install_record_path
 from .refusal import refusal_from
 from runtime_protocol.lifecycle import interruption_fence, inspect_interruption_state
 from .identity import (
-    IDENTITY_REFUSAL_MESSAGE,
+    identity_refusal_message,
     StartupIdentityError,
     normalize_startup_identity,
     requested_startup_identity,
@@ -1005,14 +1005,15 @@ def _validated_matching_owner_identity(
     *,
     instance_id: str,
     requested_identity: Mapping[str, Any],
+    paths: RuntimePaths,
 ) -> dict[str, Any]:
     try:
         observed = validate_live_owner_identity(owner_health, instance_id=instance_id)
         requested = normalize_startup_identity(requested_identity)
     except (StartupIdentityError, OSError, RuntimeError, TypeError, ValueError):
-        raise BootstrapError(IDENTITY_REFUSAL_MESSAGE, details={"code": "identity_mismatch"}) from None
+        raise BootstrapError(identity_refusal_message(paths.app_support), details={"code": "identity_mismatch"}) from None
     if observed != requested:
-        raise BootstrapError(IDENTITY_REFUSAL_MESSAGE, details={"code": "identity_mismatch"})
+        raise BootstrapError(identity_refusal_message(paths.app_support), details={"code": "identity_mismatch"})
     return observed
 
 
@@ -1067,7 +1068,7 @@ def _bootstrap_locked(paths: RuntimePaths, boundary: RuntimeBoundary, config: Bo
                 raise DuplicateOwnerError("Runtime discovery recovery refused: live owner identity is unverified.")
             _validated_matching_owner_identity(
                 boundary.owner_startup_identity(endpoint=endpoint, instance_id=instance_id),
-                instance_id=instance_id, requested_identity=requested_identity,
+                instance_id=instance_id, requested_identity=requested_identity, paths=paths,
             )
             _validate_stop_endpoint(
                 paths, boundary, owner=(pid, birth, instance_id, endpoint),
@@ -1113,7 +1114,7 @@ def _bootstrap_locked(paths: RuntimePaths, boundary: RuntimeBoundary, config: Bo
                 raise BootstrapError("The selected runtime owner is unhealthy; next action: " + RECONFIGURE_NEXT_ACTION)
             _validated_matching_owner_identity(
                 boundary.owner_startup_identity(endpoint=endpoint, instance_id=instance_id),
-                instance_id=instance_id, requested_identity=requested_identity,
+                instance_id=instance_id, requested_identity=requested_identity, paths=paths,
             )
             if realm is None or str(realm.get("realm_id")) != str(discovery["active_realm"]):
                 raise BootstrapError("Discovery does not match the selected catalog realm; run astrid-runtime doctor.")
@@ -1226,7 +1227,7 @@ def _bootstrap_locked(paths: RuntimePaths, boundary: RuntimeBoundary, config: Bo
     try:
         owner_identity = _validated_matching_owner_identity(
             boundary.owner_startup_identity(endpoint=endpoint, instance_id=instance_id),
-            instance_id=instance_id, requested_identity=requested_identity,
+            instance_id=instance_id, requested_identity=requested_identity, paths=paths,
         )
     except BootstrapError:
         rollback_failed(realm_root=realm_root, new_realm=new_realm, credential_before=credential_before, catalog_before=catalog_before, source_before=source_before, source_profile=source.profile, candidate_pid=pid)
@@ -1324,7 +1325,7 @@ def connect(paths: RuntimePaths, boundary: RuntimeBoundary, config: BootstrapCon
         raise BootstrapError("The selected runtime is unhealthy; run astrid-runtime restart --profile astrid.")
     _validated_matching_owner_identity(
         boundary.owner_startup_identity(endpoint=endpoint, instance_id=instance_id),
-        instance_id=instance_id, requested_identity=requested_identity,
+        instance_id=instance_id, requested_identity=requested_identity, paths=paths,
     )
     if str(realm.get("realm_id")) != str(discovery.get("active_realm")):
         raise BootstrapError("Discovery does not match the selected catalog realm; run astrid-runtime doctor.")
