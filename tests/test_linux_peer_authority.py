@@ -268,7 +268,36 @@ time.sleep(30)
         _reap(child)
 
 
-@pytest.mark.parametrize("failure", [errno.ENOPROTOOPT, errno.EINVAL, errno.EOPNOTSUPP])
+@pytest.mark.parametrize("failure", [errno.EINVAL, errno.ESRCH])
+def test_reaped_peer_pidfd_error_refuses_replayed_observation(monkeypatch, failure):
+    """Kernel versions can refuse a reaped peer instead of returning a stale fd."""
+    with _child() as child:
+        saved = linux._observe(child.pid)
+        expected = platform.process_identity(child.pid)
+        child.kill()
+        child.wait(timeout=5)
+        connection = FakeConnection(child.pid, os.getuid(), failure=failure)
+        observations = []
+
+        def replay(pid):
+            observations.append(pid)
+            return dict(saved)
+
+        monkeypatch.setattr(linux, "_observe", replay)
+        monkeypatch.setattr(platform, "pidfd_open", lambda *a: pytest.fail("cached PID reopened"))
+        monkeypatch.setattr(platform, "pidfd_send_signal", lambda *a: pytest.fail("refused peer signalled"))
+        before = len(os.listdir("/proc/self/fd"))
+        with pytest.raises(linux.LinuxBindingError, match="pidfd is unavailable") as refusal:
+            with linux.retain_peer(connection, expected=expected):
+                pass
+        assert isinstance(refusal.value.__cause__, OSError)
+        assert refusal.value.__cause__.errno == failure
+        assert observations == []
+        assert connection.reads == 1 and connection.issued == []
+        assert len(os.listdir("/proc/self/fd")) == before
+
+
+@pytest.mark.parametrize("failure", [errno.ENOPROTOOPT, errno.EOPNOTSUPP])
 def test_peercred_fallback_is_observation_only_and_cannot_be_promoted(monkeypatch, failure):
     with _child() as child:
         connection = FakeConnection(child.pid, os.getuid(), failure=failure)

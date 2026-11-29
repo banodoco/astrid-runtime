@@ -258,7 +258,13 @@ def retain_peer(connection, *, expected=None) -> PeerHandle:
             os.set_inheritable(fd, False)
             _check_pidfd(fd, pid)
         except OSError as exc:
-            if fd is not None or exc.errno not in (errno.ENOPROTOOPT, errno.EINVAL, errno.EOPNOTSUPP):
+            # Some kernels return EINVAL for an already-reaped socket creator.
+            # It cannot justify falling back to a possibly replayed observation.
+            if fd is None and exc.errno in (errno.EINVAL, errno.ESRCH):
+                raise LinuxBindingError(
+                    "linux peer pidfd is unavailable (original peer may be absent or exited)"
+                ) from exc
+            if fd is not None or exc.errno not in (errno.ENOPROTOOPT, errno.EOPNOTSUPP):
                 raise LinuxBindingError("linux peer pidfd is unavailable") from exc
         observed = _observe(pid)
         raw_after = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
