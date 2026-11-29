@@ -1,4 +1,5 @@
 from __future__ import annotations
+from astrid_runtime.identity import identity_refusal_message
 
 import json
 import gc
@@ -993,7 +994,7 @@ class BootstrapTests(unittest.TestCase):
                 bootstrap(self.paths, self.boundary, self.config)
         self.assertEqual(
             str(caught.exception),
-            "An older Astrid is still running. Restart it after its running tasks finish.",
+            identity_refusal_message(self.paths.app_support),
         )
         self.assertEqual(caught.exception.details, {"code": "identity_mismatch"})
         self.assertEqual(before, {file: file.read_bytes() for file in files})
