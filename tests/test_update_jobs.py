@@ -1306,9 +1306,10 @@ def test_update_request_makes_temporary_folder_owner_only_not_validate_only(tmp_
         world.stop()
 
 OBSERVED_OPERATION_ID = "3" * 32
-# Generated from the versioned contract. Update status sits outside the contract, so
-# observed_job must leave this schema digest exactly as it was.
-BASE_SCHEMA_DIGEST = "sha256:2c6a76e17b4441398ab91e3e9d6283a719fd5b08807447db9dbf2ecc5e1339a2"
+# Generated from the versioned contract after I18 added the stuck-task and
+# stop-confirmation schemas. Update status sits outside the contract, so
+# observed_job must leave this schema digest unchanged.
+BASE_SCHEMA_DIGEST = "sha256:b5c178e460975878651bbacd35813e0338dab26599d8c2c964b2a27ca30c3e61"
 
 
 def _observed(state="failed", **fields):

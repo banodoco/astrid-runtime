@@ -19,7 +19,7 @@ import pytest
 if os.name != "nt":
     import fcntl
 
-from tests.lanes import requires_posix_uid_metadata
+from tests.lanes import requires_linux_tree_custody, requires_posix_uid_metadata
 
 from runtime_protocol.errors import ConflictError
 from runtime_protocol import platform as runtime_platform
@@ -804,7 +804,7 @@ def _terminal_cleanup_launcher(preparer):
     return launcher
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux process-group counterexample")
+@requires_linux_tree_custody
 def test_dead_host_empty_group_does_not_prove_its_children_stopped(tmp_path):
     """A detached child survives both the host wait and an empty host group.
 
