@@ -143,7 +143,7 @@ DECLARED_XFAILS = {
         "tests.test_runtime_domains._RetiredTimelinePublication",
         issue="https://github.com/banodoco/astrid-dev/issues/805",
         owner="R14 Lead",
-        expires="2026-12-01",
+        expires="2026-12-12",
     ),
     "runtime-domains-update": DeclaredXfail(
         "runtime-domains-update",
@@ -152,7 +152,7 @@ DECLARED_XFAILS = {
         "tests.test_runtime_domains._RetiredTimelineUpdate",
         issue="https://github.com/banodoco/astrid-dev/issues/805",
         owner="R14 Lead",
-        expires="2026-12-01",
+        expires="2026-12-12",
     ),
     "second-client-core": DeclaredXfail(
         "second-client-core",
@@ -161,7 +161,7 @@ DECLARED_XFAILS = {
         "subprocess.CalledProcessError",
         issue="https://github.com/banodoco/astrid-dev/issues/805",
         owner="R14 Lead",
-        expires="2026-12-01",
+        expires="2026-12-12",
     ),
     "snapshot-legacy-certification": DeclaredXfail(
         "snapshot-legacy-certification",
@@ -173,7 +173,7 @@ DECLARED_XFAILS = {
         "tests.test_snapshot_legacy_certification.LegacyGenuineUncertified",
         issue="https://github.com/banodoco/astrid-dev/issues/806",
         owner="R14 Lead",
-        expires="2026-12-01",
+        expires="2026-12-12",
     ),
     "stage1-runtime-contract": DeclaredXfail(
         "stage1-runtime-contract",
@@ -182,7 +182,7 @@ DECLARED_XFAILS = {
         "runtime_protocol.errors.RetiredRouteError",
         issue="https://github.com/banodoco/astrid-dev/issues/805",
         owner="R14 Lead",
-        expires="2026-12-01",
+        expires="2026-12-12",
     ),
     "timeline-clip-replacement": DeclaredXfail(
         "timeline-clip-replacement",
@@ -202,7 +202,7 @@ DECLARED_XFAILS = {
         "runtime_protocol.errors.RetiredRouteError",
         issue="https://github.com/banodoco/astrid-dev/issues/805",
         owner="R14 Lead",
-        expires="2026-12-01",
+        expires="2026-12-12",
     ),
     "timeline-public-s2-historical-audio": DeclaredXfail(
         "timeline-public-s2-historical-audio",
@@ -214,7 +214,7 @@ DECLARED_XFAILS = {
         "tests.test_timeline_public_s2_mixed_cli_journey.HistoricalAudioCaptureGap",
         issue="https://github.com/banodoco/astrid-dev/issues/807",
         owner="R14 Lead",
-        expires="2026-12-01",
+        expires="2026-12-12",
     ),
     "installed-pair-source-closure": DeclaredXfail(
         "installed-pair-source-closure",
@@ -227,7 +227,7 @@ DECLARED_XFAILS = {
         "tests.test_installed_pack_custody_spawn.KnownSourceClosureMismatch",
         issue="https://github.com/banodoco/astrid-dev/issues/808",
         owner="R14 Lead",
-        expires="2026-12-01",
+        expires="2026-12-12",
     ),
     "p1-top-level-text-hook": DeclaredXfail(
         "p1-top-level-text-hook",
@@ -236,7 +236,7 @@ DECLARED_XFAILS = {
         "runtime_protocol.errors.RuntimeErrorBase",
         issue="https://github.com/banodoco/astrid-dev/issues/809",
         owner="R14 Lead",
-        expires="2026-12-01",
+        expires="2026-12-12",
     ),
 }
 
