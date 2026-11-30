@@ -1788,6 +1788,44 @@ class RealmStore:
                     reconciled_attempt_id = self._reconcile_runtime_attempt(
                         task["id"], task["attempt_id"]
                     )
+                    if latest["status"] == "cancel_requested":
+                        # A cancellation already requested by the owner is
+                        # terminal once recovery has safely reconciled its
+                        # attempt. Keep this in the boot transaction so the
+                        # task cannot be stranded after custody is released.
+                        self.conn.execute(
+                            "UPDATE tasks SET status='cancelled', executor_id=NULL, lease_token=NULL, lease_expires_at=NULL, attempt_id=NULL, waiting_reason=NULL, updated_at=? WHERE id=? AND status='cancel_requested'",
+                            (started_at, task["id"]),
+                        )
+                        self.conn.execute(
+                            "UPDATE runs SET status='cancelled', updated_at=? WHERE id=?",
+                            (started_at, task["run_id"]),
+                        )
+                        self._release_reservations(task["id"], task["lease_token"])
+                        self._append_event(
+                            task["run_id"], task["id"], "task.runtime_recovered",
+                            {
+                                "previous_runtime_epoch": previous_epoch or None,
+                                "runtime_epoch": epoch,
+                                "previous_boot_id": previous_boot,
+                                "boot_id": boot_id,
+                                "stale_fence": int(task["lease_fence"] or 0),
+                                "attempt": int(task["attempt"] or 0),
+                                "attempt_id": reconciled_attempt_id,
+                                "recovery": "cancelled",
+                                "recovery_disposition": "runtime_owned_attempt_reconciled",
+                            },
+                        )
+                        self._append_event(
+                            task["run_id"], task["id"], "task.cancelled",
+                            {"reason": "runtime_recovery"},
+                        )
+                        self._append_event(
+                            task["run_id"], None, "run.cancelled",
+                            {"task_ids": [task["id"]], "cancel_requested_task_ids": []},
+                        )
+                        self._refresh_continuations_for_predecessor(task["id"])
+                        continue
                     self.conn.execute(
                         "UPDATE tasks SET status='queued', executor_id=NULL, lease_token=NULL, lease_expires_at=NULL, attempt_id=NULL, waiting_reason='runtime_recovery', updated_at=? WHERE id=? AND status='running'",
                         (started_at, task["id"]),
