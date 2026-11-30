@@ -396,6 +396,9 @@ class LinuxCensus:
         self.exited: dict[int, str] = {}
         self.unknown: dict[int, str] = {}
         self.unverified_parents: tuple[int, ...] = ()
+        # Optional visible-mount topology, never canonical identity or custody.
+        self.topology: dict[int, dict] = {}
+        self.topology_scope: dict | None = None
         self.status = "unavailable"
         self.failure: str | None = None
 
@@ -452,6 +455,10 @@ def _parse_census_uid(lines) -> int:
     return values[1]  # real, effective, saved-set, filesystem
 
 
+class _CensusIdentityUnavailable(OSError):
+    """Identity detail unavailable, distinct from contradictory topology."""
+
+
 def _read_census_uid(directory: int) -> int:
     import os
     try:
@@ -459,7 +466,7 @@ def _read_census_uid(directory: int) -> int:
             return _parse_census_uid(stream)
     except (FileNotFoundError, ProcessLookupError, PermissionError) as exc:
         # A missing/denied status is not evidence that this incarnation exited.
-        raise OSError("Linux effective UID observation unavailable") from exc
+        raise _CensusIdentityUnavailable("Linux effective UID observation unavailable") from exc
 
 
 def _read_census_record(root, pid: int, boot: str | None):
@@ -485,7 +492,7 @@ def _read_census_record(root, pid: int, boot: str | None):
                 try:
                     namespace = os.stat("ns/pid", dir_fd=directory).st_ino
                 except OSError as exc:
-                    raise OSError("Linux PID namespace observation unavailable") from exc
+                    raise _CensusIdentityUnavailable("Linux PID namespace observation unavailable") from exc
                 if namespace <= 0:
                     raise OSError("Linux PID namespace observation malformed")
             second_uid = _read_census_uid(directory)
@@ -508,12 +515,48 @@ def _census_pids(root) -> set[int]:
             if path.name.isascii() and path.name.isdigit() and int(path.name) > 0}
 
 
-def census() -> LinuxCensus:
+def _census_topology_scope(root, boot):
+    """Verify that proc's PID coordinates are the observer's PID namespace."""
+    import os
+    pid = os.getpid()
+    if os.readlink(root / "self") != str(pid):
+        raise OSError("Linux proc mount uses different PID coordinates")
+    rows = [line.split() for line in (root / "self/status").read_bytes().splitlines()
+            if line.startswith(b"NSpid:")]
+    if rows != [[b"NSpid:", str(pid).encode("ascii")]]:
+        raise OSError("Linux proc mount PID namespace is unverified")
+    namespace = (root / "self/ns/pid").stat().st_ino
+    if namespace <= 0:
+        raise OSError("Linux proc mount PID namespace is malformed")
+    return {"boot_id": boot, "pidns_inode": namespace}
+
+
+def _read_census_topology(root, pid):
+    """Read topology only, bracketed on one proc dirfd; never read UID."""
+    import os
+    directory = os.open(root / str(pid), os.O_RDONLY | os.O_DIRECTORY
+                        | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        first = _read_census_stat(directory, pid)
+        second = _read_census_stat(directory, pid)
+        if first != second or second[4] == "dying":
+            raise OSError("Linux process topology unavailable or changed")
+        return second
+    finally:
+        os.close(directory)
+
+
+def census(*, include_topology=False) -> LinuxCensus:
     """Return live identities and separate positive Z witnesses.
 
     Status is relative to the visible proc mount, not proof of global process
     absence. In particular permission-denied namespaces are explicit unknown
-    rows (ordinary unprivileged hosts may have such rows).
+    rows (ordinary unprivileged hosts may have such rows). Opt-in topology
+    is additional negative evidence for a caller's bounded scope, not a
+    relaxation of global completeness. PID coordinates refer to the visible
+    proc mount; start_ticks is not a canonical birth or a row namespace.
+    Missing topology, churn and unknown potentially owned rows still block
+    exclusion. Current ancestry cannot certify complete descendant history.
     """
     result = LinuxCensus()
     root = _proc_root()
@@ -526,8 +569,21 @@ def census() -> LinuxCensus:
         result.failure = f"Linux proc census unavailable: {exc}"
         return result
 
+    topology_first = {}
+    if include_topology:
+        try:
+            result.topology_scope = _census_topology_scope(root, boot)
+        except (OSError, ValueError, UnicodeError):
+            pass  # No scoped topology claim; the normal census is unchanged.
+
     records = {}
+    identity_unavailable = set()
     for pid in sorted(pids):
+        if result.topology_scope is not None:
+            try:
+                topology_first[pid] = _read_census_topology(root, pid)
+            except (OSError, ValueError, UnicodeError):
+                pass
         try:
             record = _read_census_record(root, pid, boot)
             if record is None:
@@ -535,6 +591,9 @@ def census() -> LinuxCensus:
             if record[1] == "dying":
                 raise OSError("dying process is not a zombie witness")
             records[pid] = record
+        except _CensusIdentityUnavailable as exc:
+            identity_unavailable.add(pid)
+            result.unknown[pid] = str(exc)
         except (OSError, ValueError, UnicodeError) as exc:
             result.unknown[pid] = str(exc)
 
@@ -553,6 +612,32 @@ def census() -> LinuxCensus:
         except (OSError, ValueError, UnicodeError) as exc:
             result.unknown[pid] = str(exc)
 
+    # Recheck topology after the full-record second pass, including rows
+    # whose UID or per-process namespace could not be observed.
+    if result.topology_scope is not None:
+        for pid, first in topology_first.items():
+            if pid not in records and pid not in identity_unavailable:
+                continue  # A contradictory, vanished or dying row stays opaque.
+            try:
+                second = _read_census_topology(root, pid)
+                if second != first:
+                    continue
+                ticks, parent, group, session, kind = second
+                if pid in records:
+                    # Do not provide topology when a formerly full row failed
+                    # revalidation, or when its full observation disagrees.
+                    row, record_kind, record_ticks = records[pid]
+                    if (pid in result.unknown or
+                            (record_ticks, row["parent_pid"], row["process_group"],
+                             row["session_id"], record_kind) != second):
+                        continue
+                result.topology[pid] = {
+                    "pid": pid, "parent_pid": parent, "process_group": group,
+                    "session_id": session, "start_ticks": ticks, "kind": kind,
+                }
+            except (OSError, ValueError, UnicodeError):
+                pass
+
     try:
         final_pids = _census_pids(root)
         if _census_boot(root) != boot:
@@ -560,11 +645,21 @@ def census() -> LinuxCensus:
     except (OSError, ValueError, UnicodeError) as exc:
         result.live.clear()
         result.exited.clear()
+        result.topology.clear()
+        result.topology_scope = None
         result.failure = f"Linux proc census unavailable: {exc}"
         return result
+    if result.topology_scope is not None:
+        try:
+            if _census_topology_scope(root, boot) != result.topology_scope:
+                raise OSError("Linux proc mount PID namespace changed")
+        except (OSError, ValueError, UnicodeError):
+            result.topology.clear()
+            result.topology_scope = None
     for pid in final_pids - pids:
         result.unknown[pid] = "process appeared during census"
     for pid in pids - final_pids:
+        result.topology.pop(pid, None)
         result.live.pop(pid, None)
         # A scoped Z observation remains a positive witness for that birth,
         # not for a replacement. Absence itself is never an exit witness.
