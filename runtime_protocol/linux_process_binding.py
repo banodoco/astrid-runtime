@@ -399,6 +399,8 @@ class LinuxCensus:
         # Optional visible-mount topology, never canonical identity or custody.
         self.topology: dict[int, dict] = {}
         self.topology_scope: dict | None = None
+        # Required for age comparisons, independently of PID coordinates.
+        self.topology_clock: dict | None = None
         self.status = "unavailable"
         self.failure: str | None = None
 
@@ -456,7 +458,11 @@ def _parse_census_uid(lines) -> int:
 
 
 class _CensusIdentityUnavailable(OSError):
-    """Identity detail unavailable, distinct from contradictory topology."""
+    """Identity detail unavailable, retaining any stat evidence already read."""
+
+    def __init__(self, message, *, stat_observations=()):
+        super().__init__(message)
+        self.stat_observations = stat_observations
 
 
 def _read_census_uid(directory: int) -> int:
@@ -497,6 +503,11 @@ def _read_census_record(root, pid: int, boot: str | None):
                     raise OSError("Linux PID namespace observation malformed")
             second_uid = _read_census_uid(directory)
             second = _read_census_stat(directory, pid)
+        except _CensusIdentityUnavailable as exc:
+            # Even an incomplete identity read may have observed a different
+            # group/session/incarnation between the two topology samples.
+            exc.stat_observations = (first,)
+            raise
         except (FileNotFoundError, ProcessLookupError):
             return None
         if first != second or second_uid != uid:
@@ -531,6 +542,74 @@ def _census_topology_scope(root, boot):
     return {"boot_id": boot, "pidns_inode": namespace}
 
 
+def _read_observation_clock(root):
+    """Read the stat reader's time namespace and exact boottime offset."""
+    import os
+
+    def sample():
+        # Kernel proc_timens_show_offsets reads time_ns_for_children, not
+        # necessarily the active reader namespace. timens_offsets is exposed
+        # on the process entry, not the thread entry. Require all four
+        # namespace references to agree before interpreting that file.
+        def namespace_identity(path):
+            info = (root / path).stat()
+            if info.st_ino <= 0:
+                raise OSError("Linux reader time namespace is malformed")
+            return info.st_dev, info.st_ino
+
+        namespace = namespace_identity("thread-self/ns/time")
+        other_paths = ("thread-self/ns/time_for_children", "self/ns/time",
+                       "self/ns/time_for_children")
+        if any(namespace_identity(path) != namespace for path in other_paths):
+            raise OSError("Linux reader and child time namespaces differ")
+        rows = [line.split() for line in
+                (root / "self/timens_offsets").read_bytes().splitlines()
+                if line.split()[:1] == [b"boottime"]]
+        if (namespace_identity("thread-self/ns/time") != namespace or
+                any(namespace_identity(path) != namespace for path in other_paths)):
+            raise OSError("Linux reader time namespace changed during observation")
+        if len(rows) != 1 or len(rows[0]) != 3:
+            raise OSError("Linux reader boottime offset is unavailable")
+        seconds, nanos = rows[0][1:]
+        if not seconds.removeprefix(b"-").isdigit() or not nanos.isdigit():
+            raise OSError("Linux reader boottime offset is malformed")
+        seconds, nanos = int(seconds), int(nanos)
+        if not 0 <= nanos < 1_000_000_000:
+            raise OSError("Linux reader boottime offset is malformed")
+        rate = os.sysconf("SC_CLK_TCK")
+        if type(rate) is not int or rate <= 0:
+            raise OSError("Linux reader clock tick rate is unavailable")
+        return {"time_ns_inode": namespace[1],
+                "boottime_offset_ns": seconds * 1_000_000_000 + nanos,
+                "clock_ticks_per_second": rate}
+
+    first = sample()
+    if sample() != first:
+        raise OSError("Linux reader clock changed during observation")
+    return first
+
+
+def observation_clock():
+    """Return verified clock provenance or None, never custody.
+
+    Capture before and after the original bound birth read and retain only
+    equal nonmissing provenance matching that birth's boot/PID scope.
+    Never attach a fresh clock to an already recorded birth.
+    """
+    root = _proc_root()
+    try:
+        boot = _census_boot(root)
+        scope = _census_topology_scope(root, boot)
+        clock = _read_observation_clock(root)
+        if (_census_boot(root) != boot or
+                _census_topology_scope(root, boot) != scope or
+                _read_observation_clock(root) != clock):
+            return None
+        return {**scope, **clock}
+    except (OSError, ValueError, UnicodeError, AttributeError):
+        return None
+
+
 def _read_census_topology(root, pid):
     """Read topology only, bracketed on one proc dirfd; never read UID."""
     import os
@@ -556,7 +635,10 @@ def census(*, include_topology=False) -> LinuxCensus:
     relaxation of global completeness. PID coordinates refer to the visible
     proc mount; start_ticks is not a canonical birth or a row namespace.
     Missing topology, churn and unknown potentially owned rows still block
-    exclusion. Current ancestry cannot certify complete descendant history.
+    exclusion. For age comparisons, topology_clock must be nonmissing and
+    equal to clock provenance retained at each original bound birth read.
+    Boot/PID scope alone does not establish a common reader clock. Current
+    ancestry cannot certify complete descendant history.
     """
     result = LinuxCensus()
     root = _proc_root()
@@ -570,14 +652,20 @@ def census(*, include_topology=False) -> LinuxCensus:
         return result
 
     topology_first = {}
+    clock_first = None
     if include_topology:
         try:
             result.topology_scope = _census_topology_scope(root, boot)
         except (OSError, ValueError, UnicodeError):
             pass  # No scoped topology claim; the normal census is unchanged.
+        if result.topology_scope is not None:
+            try:
+                clock_first = _read_observation_clock(root)
+            except (OSError, ValueError, UnicodeError, AttributeError):
+                pass  # Descriptive topology only; no age eligibility.
 
     records = {}
-    identity_unavailable = set()
+    identity_unavailable = {}
     for pid in sorted(pids):
         if result.topology_scope is not None:
             try:
@@ -592,7 +680,7 @@ def census(*, include_topology=False) -> LinuxCensus:
                 raise OSError("dying process is not a zombie witness")
             records[pid] = record
         except _CensusIdentityUnavailable as exc:
-            identity_unavailable.add(pid)
+            identity_unavailable[pid] = exc.stat_observations
             result.unknown[pid] = str(exc)
         except (OSError, ValueError, UnicodeError) as exc:
             result.unknown[pid] = str(exc)
@@ -622,6 +710,10 @@ def census(*, include_topology=False) -> LinuxCensus:
                 second = _read_census_topology(root, pid)
                 if second != first:
                     continue
+                if pid in identity_unavailable:
+                    intervening = identity_unavailable[pid]
+                    if not intervening or any(stat != second for stat in intervening):
+                        continue
                 ticks, parent, group, session, kind = second
                 if pid in records:
                     # Do not provide topology when a formerly full row failed
@@ -647,6 +739,7 @@ def census(*, include_topology=False) -> LinuxCensus:
         result.exited.clear()
         result.topology.clear()
         result.topology_scope = None
+        result.topology_clock = None
         result.failure = f"Linux proc census unavailable: {exc}"
         return result
     if result.topology_scope is not None:
@@ -656,6 +749,12 @@ def census(*, include_topology=False) -> LinuxCensus:
         except (OSError, ValueError, UnicodeError):
             result.topology.clear()
             result.topology_scope = None
+        if result.topology_scope is not None and clock_first is not None:
+            try:
+                if _read_observation_clock(root) == clock_first:
+                    result.topology_clock = {**result.topology_scope, **clock_first}
+            except (OSError, ValueError, UnicodeError, AttributeError):
+                pass
     for pid in final_pids - pids:
         result.unknown[pid] = "process appeared during census"
     for pid in pids - final_pids:

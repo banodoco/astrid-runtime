@@ -315,11 +315,12 @@ def _topology_fixture(monkeypatch, observations, scopes=None):
 
 def test_scoped_topology_keeps_denied_identity_unknown(monkeypatch):
     full = _record(20, 0, 100)
-    _census_fixture(monkeypatch, {20: [full, full], 21: [linux._CensusIdentityUnavailable("namespace denied")],
-                                 22: [linux._CensusIdentityUnavailable("uid denied")]})
     parent = ("100", 0, 20, 20, "live")
     older = ("90", 1, 1, 1, "live")
     child = ("101", 20, 20, 20, "live")
+    _census_fixture(monkeypatch, {20: [full, full],
+                                 21: [linux._CensusIdentityUnavailable("namespace denied", stat_observations=(older,))],
+                                 22: [linux._CensusIdentityUnavailable("uid denied", stat_observations=(child,))]})
     _topology_fixture(monkeypatch, {20: [parent, parent], 21: [older, older], 22: [child, child]})
     result = process_binding.census(include_topology=True)
     assert result.status == "partial" and result.failure
@@ -337,14 +338,15 @@ def test_scoped_topology_rejects_churn_denied_stat_and_disagreement(monkeypatch)
     full = _record(20, 0, 100)
     changed = _record(24, 20, 110)
     replaced = _record(24, 20, 111)
-    _census_fixture(monkeypatch, {20: [full, full], 21: [linux._CensusIdentityUnavailable("namespace denied")],
-                                 22: [linux._CensusIdentityUnavailable("uid denied")], 23: [None],
-                                 24: [changed, replaced], 26: [None],
-                                 27: [OSError("topology changed")]},
-                    final_pids={20, 21, 22, 24, 25, 26, 27})
     first = ("100", 1, 20, 20, "live")  # disagrees with full row
     child = ("101", 20, 20, 20, "live")
     moved = ("101", 1, 20, 20, "live")
+    _census_fixture(monkeypatch, {20: [full, full],
+                                 21: [linux._CensusIdentityUnavailable("namespace denied", stat_observations=(child,))],
+                                 22: [linux._CensusIdentityUnavailable("uid denied", stat_observations=(child,))], 23: [None],
+                                 24: [changed, replaced], 26: [None],
+                                 27: [OSError("topology changed")]},
+                    final_pids={20, 21, 22, 24, 25, 26, 27})
     _topology_fixture(monkeypatch, {20: [first, first], 21: [child, moved],
                                   22: [PermissionError("stat denied")],
                                   23: [child, child], 24: [child, child],
@@ -357,8 +359,8 @@ def test_scoped_topology_rejects_churn_denied_stat_and_disagreement(monkeypatch)
 
 
 def test_scoped_topology_discards_rows_when_mount_scope_changes(monkeypatch):
-    _census_fixture(monkeypatch, {20: [linux._CensusIdentityUnavailable("namespace denied")]})
     sample = ("100", 1, 20, 20, "live")
+    _census_fixture(monkeypatch, {20: [linux._CensusIdentityUnavailable("namespace denied", stat_observations=(sample,))]})
     _topology_fixture(monkeypatch, {20: [sample, sample]}, [
         {"boot_id": BOOT, "pidns_inode": 7}, {"boot_id": BOOT, "pidns_inode": 8}])
     result = process_binding.census(include_topology=True)
@@ -380,6 +382,180 @@ def test_native_scoped_topology_matches_owned_self_coordinates():
     assert row["session_id"] == own["session_id"]
     assert own["birth_id"].startswith("proc-start-ticks:" + row["start_ticks"] + ";")
     assert "uid" not in row and "birth_id" not in row
+
+
+
+@requires_linux_procfs_census
+@pytest.mark.parametrize("failure", ["uid", "namespace"])
+@pytest.mark.parametrize("contradiction", [False, True])
+def test_scoped_topology_checks_intervening_stat_on_identity_failure(
+        monkeypatch, tmp_path, failure, contradiction):
+    proc = tmp_path / "21"
+    proc.mkdir()
+    if failure == "namespace":
+        (proc / "status").write_bytes(b"Uid: 501 501 501 501\n")
+    # A/A/B/A/A is the exact reviewer counterexample. Use real record and
+    # topology readers; only kernel stat samples and sweep scope are modeled.
+    outer = ("90", 1, 1, 1, "live")
+    inner = ("90", 1, 20, 1, "live") if contradiction else outer
+    snapshots = iter((outer, outer, inner, outer, outer))
+    monkeypatch.setattr(linux, "_proc_root", lambda: tmp_path)
+    monkeypatch.setattr(linux, "_census_boot", lambda root: BOOT)
+    monkeypatch.setattr(linux, "_census_pids", lambda root: {21})
+    monkeypatch.setattr(linux, "_census_topology_scope",
+                        lambda root, boot: {"boot_id": BOOT, "pidns_inode": 7})
+    monkeypatch.setattr(linux, "_read_census_stat", lambda directory, pid: next(snapshots))
+    result = process_binding.census(include_topology=True)
+    assert result.status == "partial" and 21 in result.unknown
+    assert not result.live and not result.exited
+    assert (21 in result.topology) is not contradiction
+    if not contradiction:
+        assert result.topology[21]["process_group"] == 1
+        assert "uid" not in result.topology[21] and "birth_id" not in result.topology[21]
+    with pytest.raises(StopIteration):
+        next(snapshots)
+
+
+def _clock(offset=0):
+    return {"time_ns_inode": 42, "boottime_offset_ns": offset,
+            "clock_ticks_per_second": 100}
+
+
+@pytest.mark.parametrize("sweep_offset", [0, -2_000_000_000])
+def test_scoped_topology_clock_requires_original_comparable_birth_clock(monkeypatch, sweep_offset):
+    monkeypatch.setattr(process_binding, "sys", SimpleNamespace(platform="linux"))
+    scope = {"boot_id": BOOT, "pidns_inode": 7}
+    monkeypatch.setattr(linux, "_census_boot", lambda root: BOOT)
+    monkeypatch.setattr(linux, "_census_topology_scope", lambda root, boot: scope)
+    monkeypatch.setattr(linux, "_read_observation_clock", lambda root: _clock())
+    bound_before = process_binding.observation_clock()
+    # Simulated original bound birth read at 4000; the clock is retained
+    # contemporaneously, never inferred later from the birth string.
+    bound = platform.linux_birth_id("4000", boot_id=BOOT, pidns_inode=7)
+    assert process_binding.observation_clock() == bound_before
+    assert bound_before == {**scope, **_clock()}
+    assert bound.startswith("proc-start-ticks:4000;")
+    sample = ("3900", 1, 1, 1, "live")
+    _census_fixture(monkeypatch, {21: [linux._CensusIdentityUnavailable(
+        "namespace denied", stat_observations=(sample,))]})
+    _topology_fixture(monkeypatch, {21: [sample, sample]})
+    monkeypatch.setattr(linux, "_read_observation_clock", lambda root: _clock(sweep_offset))
+    result = process_binding.census(include_topology=True)
+    assert result.status == "partial" and 21 in result.unknown
+    assert result.topology[21]["start_ticks"] == "3900"
+    assert result.topology_clock == {**scope, **_clock(sweep_offset)}
+    # Only common provenance permits a consumer to compare these ages.
+    # Equal boot/PID coordinates alone cannot settle the shifted-clock case.
+    assert (result.topology_clock == bound_before) is (sweep_offset == 0)
+
+
+@pytest.mark.parametrize("mode", ["missing-first", "missing-last", "changed"])
+def test_scoped_topology_missing_or_changed_clock_is_not_age_eligible(monkeypatch, mode):
+    sample = ("90", 1, 1, 1, "live")
+    _census_fixture(monkeypatch, {21: [linux._CensusIdentityUnavailable(
+        "namespace denied", stat_observations=(sample,))]})
+    _topology_fixture(monkeypatch, {21: [sample, sample]})
+    values = iter({
+        "missing-first": [OSError("clock unavailable")],
+        "missing-last": [_clock(), OSError("clock unavailable")],
+        "changed": [_clock(), _clock(-200)],
+    }[mode])
+
+    def read(root):
+        value = next(values)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(linux, "_read_observation_clock", read)
+    result = process_binding.census(include_topology=True)
+    assert result.status == "partial" and 21 in result.unknown
+    assert 21 in result.topology  # descriptive only
+    assert result.topology_clock is None
+
+
+def test_observation_clock_refuses_missing_or_changed_binding_clock(monkeypatch):
+    monkeypatch.setattr(process_binding, "sys", SimpleNamespace(platform="linux"))
+    scope = {"boot_id": BOOT, "pidns_inode": 7}
+    monkeypatch.setattr(linux, "_census_boot", lambda root: BOOT)
+    monkeypatch.setattr(linux, "_census_topology_scope", lambda root, boot: scope)
+    samples = iter((_clock(), _clock(-200)))
+    monkeypatch.setattr(linux, "_read_observation_clock", lambda root: next(samples))
+    assert process_binding.observation_clock() is None
+
+    def denied(root):
+        raise OSError("reader clock unavailable")
+
+    monkeypatch.setattr(linux, "_read_observation_clock", denied)
+    assert process_binding.observation_clock() is None
+
+
+def test_reader_clock_requires_explicit_namespace_and_boottime_offset(monkeypatch, tmp_path):
+    thread = tmp_path / "thread-self"
+    process = tmp_path / "self"
+    (thread / "ns").mkdir(parents=True)
+    (process / "ns").mkdir(parents=True)
+    offsets = process / "timens_offsets"
+    offsets.write_bytes(b"monotonic 0 0\nboottime -2 500000000\n")
+    monkeypatch.setattr(os, "sysconf", lambda name: 100, raising=False)
+    with pytest.raises(OSError):
+        linux._read_observation_clock(tmp_path)
+    active = thread / "ns/time"
+    active.touch()
+    children = thread / "ns/time_for_children"
+    for path in (process / "ns/time", process / "ns/time_for_children", children):
+        os.link(active, path)
+    clock = linux._read_observation_clock(tmp_path)
+    assert clock == {"time_ns_inode": active.stat().st_ino,
+                     "boottime_offset_ns": -1500000000, "clock_ticks_per_second": 100}
+    # The kernel's timens_offsets can describe a different child namespace.
+    children.unlink()
+    children.touch()
+    with pytest.raises(OSError, match="namespaces differ"):
+        linux._read_observation_clock(tmp_path)
+    children.unlink()
+    os.link(active, children)
+    (process / "ns/time_for_children").unlink()
+    (process / "ns/time_for_children").touch()
+    with pytest.raises(OSError, match="namespaces differ"):
+        linux._read_observation_clock(tmp_path)
+    (process / "ns/time_for_children").unlink()
+    os.link(active, process / "ns/time_for_children")
+    for bad in (b"monotonic 0 0\n", b"boottime 0 0\nboottime 0 0\n",
+                b"boottime -2 1000000000\n", b"boottime unknown 0\n"):
+        offsets.write_bytes(bad)
+        with pytest.raises(OSError):
+            linux._read_observation_clock(tmp_path)
+    offsets.unlink()
+    with pytest.raises(OSError):
+        linux._read_observation_clock(tmp_path)
+
+
+@requires_linux_procfs_census
+def test_native_observation_clock_is_explicit_or_unavailable():
+    before = process_binding.observation_clock()
+    observed = process_binding.census(include_topology=True)
+    after = process_binding.observation_clock()
+    try:
+        namespaces = [os.stat("/proc/" + path) for path in
+                      ("thread-self/ns/time", "thread-self/ns/time_for_children",
+                       "self/ns/time", "self/ns/time_for_children")]
+        with open("/proc/self/timens_offsets", "rb") as stream:
+            rows = [line.split() for line in stream if line.split()[:1] == [b"boottime"]]
+    except OSError:
+        assert before is None and after is None and observed.topology_clock is None
+        return
+    if len({(ns.st_dev, ns.st_ino) for ns in namespaces}) != 1:
+        assert before is None and after is None and observed.topology_clock is None
+        return
+    assert len(rows) == 1 and len(rows[0]) == 3
+    assert before is not None and after == before
+    assert observed.topology_clock == before
+    assert observed.topology_clock["boot_id"] == observed.topology_scope["boot_id"]
+    assert observed.topology_clock["pidns_inode"] == observed.topology_scope["pidns_inode"]
+    assert observed.topology_clock["time_ns_inode"] == namespaces[0].st_ino
+    assert observed.topology_clock["boottime_offset_ns"] == int(rows[0][1]) * 1_000_000_000 + int(rows[0][2])
+    assert observed.topology_clock["clock_ticks_per_second"] == os.sysconf("SC_CLK_TCK")
 
 
 if __name__ == "__main__":

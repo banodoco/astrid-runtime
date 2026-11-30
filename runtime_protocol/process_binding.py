@@ -151,6 +151,14 @@ def census(*, include_topology=False):
     return linux_process_binding.census()
 
 
+def observation_clock():
+    """Capture Linux reader clock provenance for a contemporaneous birth read."""
+    if not sys.platform.startswith("linux"):
+        raise NotImplementedError("Linux observation clock is unavailable on this OS")
+    from . import linux_process_binding
+    return linux_process_binding.observation_clock()
+
+
 def zombie_birth(pid):
     """Observe a fully scoped Linux unreaped zombie birth, never custody."""
     if not sys.platform.startswith("linux"):
