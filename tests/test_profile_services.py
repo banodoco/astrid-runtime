@@ -296,12 +296,80 @@ def test_daemon_launch_passes_selected_declaration_and_environment_interpreter(t
 
 
 @pytest.mark.parametrize("declared,grace", [(False, 5.0), (True, 20.0)])
-def test_runtime_stop_allows_declared_trees_to_finish_their_shutdown(tmp_path, monkeypatch, declared, grace):
+def test_runtime_stop_allows_declared_trees_to_finish_their_shutdown(tmp_path, monkeypatch, declared, grace, request):
     from astrid_runtime import runtime_boundary as boundary_module
     monkeypatch.setattr(boundary_module, "sys", SimpleNamespace(platform="linux", exc_info=sys.exc_info))
-    process = SimpleNamespace(pid=1234)
+
+    # The fake spawn has no kernel child/pidfd. Model the retained child's
+    # authority and an unreaped group anchor, not the boundary's shutdown logic.
+    class FakeProcess:
+        pid = 1234
+        returncode = None
+
+    process = FakeProcess()
+    clock = [0.0]
+    signals = []
+
+    def advance(delay):
+        assert delay > 0
+        clock[0] += delay
+
+    monkeypatch.setattr(boundary_module, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=advance))
     monkeypatch.setattr(platform, "spawn_tree", lambda *_, **__: process)
-    stop = Mock()
+
+    class FakeAuthority:
+        closed = False
+
+        def signal(self, signum):
+            assert not self.closed
+            if not signals:
+                assert signum == platform.TERM
+                assert clock[0] == 0.0
+            else:
+                assert signals == [platform.TERM]
+                assert signum == platform.KILL
+                assert clock[0] == pytest.approx(grace)
+            signals.append(signum)
+
+        def close(self):
+            self.closed = True
+
+    native = FakeAuthority()
+
+    def retain_child(child, *, reap_guard):
+        assert child is process
+        assert reap_guard is child._runtime_native_reap_guard
+        assert child._runtime_boundary_sole_reaper
+        return native
+
+    monkeypatch.setattr(boundary_module.process_binding, "supported", lambda: True)
+    monkeypatch.setattr(boundary_module.process_binding, "retain_child", retain_child)
+
+    def tree_exited(child):
+        assert child is process
+        # The simulated owner remains alive through the selected TERM budget.
+        return signals == [platform.TERM, platform.KILL]
+
+    def reap(child, *, grace):
+        assert child is process
+        assert child.returncode is None
+        assert tree_exited(child)
+        assert not native.closed
+        child.returncode = -platform.KILL
+
+    def finish_fixture():
+        # Keep the child alive here so weakref finalization cannot hide a
+        # missing explicit close after the boundary's successful reap.
+        try:
+            if process.returncode is not None:
+                assert native.closed
+        finally:
+            native.close()
+
+    request.addfinalizer(finish_fixture)
+    monkeypatch.setattr(platform, "tree_exited", tree_exited)
+    stop = Mock(side_effect=reap)
     monkeypatch.setattr(platform, "stop_tree", stop)
     argv = [sys.executable, "-m", "runtime_protocol", "start"]
     if declared:

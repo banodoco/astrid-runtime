@@ -103,6 +103,7 @@ class RuntimeDaemon:
         self.service = None
         self.httpd = None
         self.thread = None
+        self._native_owner_listener = None
         # The hosted page's browser door (door.py): a second listener, opened
         # and fenced together with the Runtime's own.
         self.door = door
@@ -235,7 +236,14 @@ class RuntimeDaemon:
             self.credentials.provision_static("bootstrap", bootstrap_token, ["admin", "credentials:provision"])
             self.bootstrap_token_file.unlink(missing_ok=True)
 
+    def _close_native_owner_listener(self):
+        listener = self._native_owner_listener
+        if listener is not None:
+            listener.close()
+            self._native_owner_listener = None
+
     def _shutdown_http(self):
+        self._close_native_owner_listener()
         if self.service_supervisor is not None:
             self.service_supervisor.stop()
             self.service_supervisor = None
@@ -341,31 +349,46 @@ class RuntimeDaemon:
             except Exception:
                 self._shutdown_http()
                 raise
-        owner = self.service.catalog_admission(self.instance_id)
-        # Persist the observed epoch before readiness publication.  A restored
-        # older database can therefore never reuse an epoch from its snapshot.
-        self._write_epoch_floor(owner["runtime_epoch"])
-        self.catalog.register(realm_id=self.service.realm["id"], display_name=self.service.realm["display_name"], data_root=str(self.root), owner=owner, runtime_epoch=owner["runtime_epoch"], runtime_instance_id=self.instance_id, readiness="ready")
-        birth_id = process_birth_identity()
-        if self.owner_lock:
-            atomic_json_write(self.owner_lock, {"pid": os.getpid(), "process_birth_id": birth_id, "runtime_instance_id": self.instance_id, "realm_id": self.service.realm["id"], "realm_root": str(self.root)})
-        self.discovery.publish(version=1, endpoint=self.endpoint, pid=os.getpid(), process_birth_id=birth_id, runtime_instance_id=self.startup_identity_instance_id, identity=self.startup_identity, active_realm=self.service.realm["id"], realm_root=str(self.root), protocol_version="workspace.v1", schema_version="workspace-schema-v1", coordinator_epoch=self.instance_id, credential_file=str(self.credential_path), worker_credential_file=str(self.worker_credential_path), worker_credential_pending=bool(self.local_worker_profiles), worker_actor=WORKER_ACTOR, worker_scopes=list(WORKER_SCOPES), **({"door_endpoint": self.door_endpoint, "door_origin": self.door.origin} if self.door_httpd else {}))
-        self.thread = threading.Thread(target=self.httpd.serve_forever, name="astrid-runtime-protocol", daemon=True)
-        self.thread.start()
-        if self.door_httpd is not None:
-            self.door_thread = threading.Thread(target=self.door_httpd.serve_forever, name="astrid-runtime-door", daemon=True)
-            self.door_thread.start()
-        if self.services is not None and self.services.services:
-            from .services import ServiceSupervisor
-            self.service_supervisor = ServiceSupervisor(self.services, support_root=self.support_root,
-                realm_root=self.root, realm_id=self.service.realm["id"], runtime_endpoint=self.endpoint,
-                log_directory=self.log_directory)
-            try:
-                self.service_supervisor.start()
-            except BaseException:
-                self.stop()
-                raise
-        return self
+        if self.owner_lock and sys.platform == "linux":
+            from . import process_binding
+            from .native_owner_peer import OwnerPeerListener
+            # The denied-pidfd sandbox still has no native custody. Do not
+            # advertise or attempt a PID-based substitute there.
+            if process_binding.supported():
+                try:
+                    self._native_owner_listener = OwnerPeerListener(self.instance_id)
+                except OSError as exc:
+                    self._shutdown_http()
+                    raise ConflictError(f"native Linux Runtime owner listener unavailable: {exc}") from exc
+        try:
+            owner = self.service.catalog_admission(self.instance_id)
+            # Persist the observed epoch before readiness publication.  A restored
+            # older database can therefore never reuse an epoch from its snapshot.
+            self._write_epoch_floor(owner["runtime_epoch"])
+            self.catalog.register(realm_id=self.service.realm["id"], display_name=self.service.realm["display_name"], data_root=str(self.root), owner=owner, runtime_epoch=owner["runtime_epoch"], runtime_instance_id=self.instance_id, readiness="ready")
+            birth_id = process_birth_identity()
+            if self.owner_lock:
+                atomic_json_write(self.owner_lock, {"pid": os.getpid(), "process_birth_id": birth_id, "runtime_instance_id": self.instance_id, "realm_id": self.service.realm["id"], "realm_root": str(self.root)})
+            self.discovery.publish(version=1, endpoint=self.endpoint, pid=os.getpid(), process_birth_id=birth_id, runtime_instance_id=self.startup_identity_instance_id, identity=self.startup_identity, active_realm=self.service.realm["id"], realm_root=str(self.root), protocol_version="workspace.v1", schema_version="workspace-schema-v1", coordinator_epoch=self.instance_id, credential_file=str(self.credential_path), worker_credential_file=str(self.worker_credential_path), worker_credential_pending=bool(self.local_worker_profiles), worker_actor=WORKER_ACTOR, worker_scopes=list(WORKER_SCOPES), **({"door_endpoint": self.door_endpoint, "door_origin": self.door.origin} if self.door_httpd else {}))
+            self.thread = threading.Thread(target=self.httpd.serve_forever, name="astrid-runtime-protocol", daemon=True)
+            self.thread.start()
+            if self.door_httpd is not None:
+                self.door_thread = threading.Thread(target=self.door_httpd.serve_forever, name="astrid-runtime-door", daemon=True)
+                self.door_thread.start()
+            if self.services is not None and self.services.services:
+                from .services import ServiceSupervisor
+                self.service_supervisor = ServiceSupervisor(self.services, support_root=self.support_root,
+                    realm_root=self.root, realm_id=self.service.realm["id"], runtime_endpoint=self.endpoint,
+                    log_directory=self.log_directory)
+                try:
+                    self.service_supervisor.start()
+                except BaseException:
+                    self.stop()
+                    raise
+            return self
+        except BaseException:
+            self._close_native_owner_listener()
+            raise
 
     def service_status(self):
         services = list(self.service_supervisor.snapshot()) if self.service_supervisor is not None else []
