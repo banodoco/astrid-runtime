@@ -141,12 +141,26 @@ def resume_once(authority):
     return _native_call("resume_once", authority)
 
 
-def census():
-    """Linux proc observations with explicit partial/unavailable status."""
+def census(*, include_topology=False):
+    """Linux proc observations; optional topology is never native authority."""
     if not sys.platform.startswith("linux"):
         raise NotImplementedError("Linux proc census is unavailable on this OS")
     from . import linux_process_binding
+    if include_topology:
+        return linux_process_binding.census(include_topology=True)
     return linux_process_binding.census()
+
+
+def observation_clock():
+    """Capture eligible zero-offset Linux clock for a contemporaneous birth read.
+
+    None means no age eligibility, including later-birth terminal inference.
+    Capture at both endpoints; never use topology as terminal evidence.
+    """
+    if not sys.platform.startswith("linux"):
+        raise NotImplementedError("Linux observation clock is unavailable on this OS")
+    from . import linux_process_binding
+    return linux_process_binding.observation_clock()
 
 
 def zombie_birth(pid):
