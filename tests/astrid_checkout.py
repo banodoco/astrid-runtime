@@ -28,11 +28,27 @@ def astrid_checkout() -> Path:
 @pytest.fixture
 def astrid_importable(monkeypatch):
     """Import ``astrid`` from the checkout; its third-party dependencies come from the interpreter."""
-    monkeypatch.syspath_prepend(str(astrid_checkout()))
-    for name in [n for n in sys.modules if n == "astrid" or n.startswith("astrid.")]:
-        if not str(getattr(sys.modules[name], "__file__", "") or "").startswith(str(astrid_checkout())):
-            monkeypatch.delitem(sys.modules, name)
-    return astrid_checkout()
+    root = astrid_checkout()
+    monkeypatch.syspath_prepend(str(root))
+    previous = {name: module for name, module in sys.modules.copy().items()
+                if name == "astrid" or name.startswith("astrid.")}
+    if all(getattr(module, "__file__", None)
+           and Path(module.__file__).resolve().is_relative_to(root)
+           for module in previous.values()):
+        yield root
+        return
+
+    # A partial swap leaves newly imported checkout modules referring to classes
+    # that disappear on teardown. Switch the whole graph and restore it as a unit.
+    for name in previous:
+        del sys.modules[name]
+    try:
+        yield root
+    finally:
+        for name in list(sys.modules):
+            if name == "astrid" or name.startswith("astrid."):
+                del sys.modules[name]
+        sys.modules.update(previous)
 
 
 _STUB_SERVICES = '''"""Minimal selected Agent for Runtime `down` dispatch tests."""
