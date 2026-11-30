@@ -297,6 +297,91 @@ def test_census_dispatch_refuses_unsupported_os(monkeypatch):
         with pytest.raises(NotImplementedError):
             call()
 
+
+def _topology_fixture(monkeypatch, observations, scopes=None):
+    scopes = iter(scopes if scopes is not None else [
+        {"boot_id": BOOT, "pidns_inode": 7}, {"boot_id": BOOT, "pidns_inode": 7}])
+    monkeypatch.setattr(linux, "_census_topology_scope", lambda root, boot: next(scopes))
+    rows = {pid: iter(values) for pid, values in observations.items()}
+
+    def read(root, pid):
+        value = next(rows[pid])
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(linux, "_read_census_topology", read)
+
+
+def test_scoped_topology_keeps_denied_identity_unknown(monkeypatch):
+    full = _record(20, 0, 100)
+    _census_fixture(monkeypatch, {20: [full, full], 21: [linux._CensusIdentityUnavailable("namespace denied")],
+                                 22: [linux._CensusIdentityUnavailable("uid denied")]})
+    parent = ("100", 0, 20, 20, "live")
+    older = ("90", 1, 1, 1, "live")
+    child = ("101", 20, 20, 20, "live")
+    _topology_fixture(monkeypatch, {20: [parent, parent], 21: [older, older], 22: [child, child]})
+    result = process_binding.census(include_topology=True)
+    assert result.status == "partial" and result.failure
+    assert set(result.unknown) == {21, 22}
+    assert result.live == {20: full[0]} and not result.exited
+    assert result.topology_scope == {"boot_id": BOOT, "pidns_inode": 7}
+    assert result.topology[21] == {"pid": 21, "parent_pid": 1, "process_group": 1,
+                                   "session_id": 1, "start_ticks": "90", "kind": "live"}
+    assert result.topology[22]["parent_pid"] == 20
+    assert set(result.topology[22]) == set(result.topology[21])
+    assert "uid" not in result.topology[22] and "birth_id" not in result.topology[22]
+
+
+def test_scoped_topology_rejects_churn_denied_stat_and_disagreement(monkeypatch):
+    full = _record(20, 0, 100)
+    changed = _record(24, 20, 110)
+    replaced = _record(24, 20, 111)
+    _census_fixture(monkeypatch, {20: [full, full], 21: [linux._CensusIdentityUnavailable("namespace denied")],
+                                 22: [linux._CensusIdentityUnavailable("uid denied")], 23: [None],
+                                 24: [changed, replaced], 26: [None],
+                                 27: [OSError("topology changed")]},
+                    final_pids={20, 21, 22, 24, 25, 26, 27})
+    first = ("100", 1, 20, 20, "live")  # disagrees with full row
+    child = ("101", 20, 20, 20, "live")
+    moved = ("101", 1, 20, 20, "live")
+    _topology_fixture(monkeypatch, {20: [first, first], 21: [child, moved],
+                                  22: [PermissionError("stat denied")],
+                                  23: [child, child], 24: [child, child],
+                                  26: [child, child], 27: [child, child]})
+    result = process_binding.census(include_topology=True)
+    assert result.status == "partial"
+    assert set(result.unknown) == {21, 22, 23, 24, 25, 26, 27}
+    assert result.topology == {}
+    assert result.live == {20: full[0]}
+
+
+def test_scoped_topology_discards_rows_when_mount_scope_changes(monkeypatch):
+    _census_fixture(monkeypatch, {20: [linux._CensusIdentityUnavailable("namespace denied")]})
+    sample = ("100", 1, 20, 20, "live")
+    _topology_fixture(monkeypatch, {20: [sample, sample]}, [
+        {"boot_id": BOOT, "pidns_inode": 7}, {"boot_id": BOOT, "pidns_inode": 8}])
+    result = process_binding.census(include_topology=True)
+    assert result.status == "partial" and 20 in result.unknown
+    assert result.topology_scope is None and not result.topology
+
+
+@requires_linux_procfs_census
+def test_native_scoped_topology_matches_owned_self_coordinates():
+    result = process_binding.census(include_topology=True)
+    pid = os.getpid()
+    own = platform.process_identity(pid)
+    assert own is not None
+    assert result.topology_scope is not None
+    row = result.topology[pid]
+    assert row["pid"] == pid
+    assert row["parent_pid"] == own["parent_pid"]
+    assert row["process_group"] == own["process_group"]
+    assert row["session_id"] == own["session_id"]
+    assert own["birth_id"].startswith("proc-start-ticks:" + row["start_ticks"] + ";")
+    assert "uid" not in row and "birth_id" not in row
+
+
 if __name__ == "__main__":
     if sys.argv[1:] != ["--strict-native-witness"]:
         raise SystemExit("usage: python -m tests.test_linux_census --strict-native-witness")
