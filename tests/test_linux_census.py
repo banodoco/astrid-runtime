@@ -595,6 +595,9 @@ def test_age_eligibility_requires_verified_zero_at_both_endpoints(
     _topology_fixture(monkeypatch, {21: [sample, sample]})
     monkeypatch.setattr(linux, "_read_observation_clock", lambda root: _clock(sweep_offset))
     observed = process_binding.census(include_topology=True)
+    # The sweep consumed its two scripted scope samples. The independent
+    # subsequent observation has its own stable reader scope.
+    monkeypatch.setattr(linux, "_census_topology_scope", lambda root, boot: scope)
     subsequent_clock = process_binding.observation_clock()
     assert observed.status == "partial" and 21 in observed.unknown
     assert not observed.live and not observed.exited
