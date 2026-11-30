@@ -589,21 +589,37 @@ def _read_observation_clock(root):
     return first
 
 
+def _read_age_eligible_clock(root):
+    """Release 16 admits only an explicitly verified zero boottime offset.
+
+    Equal nonzero offsets are not sufficient: the kernel's unsigned
+    start-time adjustment can wrap a pre-offset birth, reversing order.
+    Keep the raw clock reader separate from age eligibility.
+    """
+    clock = _read_observation_clock(root)
+    offset = clock.get("boottime_offset_ns")
+    if type(offset) is not int or offset != 0:
+        raise OSError("Linux reader clock is ineligible for age comparison")
+    return clock
+
+
 def observation_clock():
-    """Return verified clock provenance or None, never custody.
+    """Return verified zero-offset clock provenance or None, never custody.
 
     Capture before and after the original bound birth read and retain only
     equal nonmissing provenance matching that birth's boot/PID scope.
-    Never attach a fresh clock to an already recorded birth.
+    Apply the same rule to each compared observation, including a new
+    age-based terminal inference. Never attach a fresh clock to an already
+    recorded birth. Nonzero or unavailable offsets are ineligible.
     """
     root = _proc_root()
     try:
         boot = _census_boot(root)
         scope = _census_topology_scope(root, boot)
-        clock = _read_observation_clock(root)
+        clock = _read_age_eligible_clock(root)
         if (_census_boot(root) != boot or
                 _census_topology_scope(root, boot) != scope or
-                _read_observation_clock(root) != clock):
+                _read_age_eligible_clock(root) != clock):
             return None
         return {**scope, **clock}
     except (OSError, ValueError, UnicodeError, AttributeError):
@@ -636,9 +652,11 @@ def census(*, include_topology=False) -> LinuxCensus:
     proc mount; start_ticks is not a canonical birth or a row namespace.
     Missing topology, churn and unknown potentially owned rows still block
     exclusion. For age comparisons, topology_clock must be nonmissing and
-    equal to clock provenance retained at each original bound birth read.
-    Boot/PID scope alone does not establish a common reader clock. Current
-    ancestry cannot certify complete descendant history.
+    equal to clock provenance retained at each original bound birth read,
+    with an explicitly verified zero boottime offset at both endpoints.
+    Nonzero or missing offset leaves topology descriptive only. Boot/PID
+    scope alone does not establish a common reader clock. Current ancestry
+    cannot certify complete descendant history.
     """
     result = LinuxCensus()
     root = _proc_root()
@@ -660,7 +678,7 @@ def census(*, include_topology=False) -> LinuxCensus:
             pass  # No scoped topology claim; the normal census is unchanged.
         if result.topology_scope is not None:
             try:
-                clock_first = _read_observation_clock(root)
+                clock_first = _read_age_eligible_clock(root)
             except (OSError, ValueError, UnicodeError, AttributeError):
                 pass  # Descriptive topology only; no age eligibility.
 
@@ -751,7 +769,7 @@ def census(*, include_topology=False) -> LinuxCensus:
             result.topology_scope = None
         if result.topology_scope is not None and clock_first is not None:
             try:
-                if _read_observation_clock(root) == clock_first:
+                if _read_age_eligible_clock(root) == clock_first:
                     result.topology_clock = {**result.topology_scope, **clock_first}
             except (OSError, ValueError, UnicodeError, AttributeError):
                 pass

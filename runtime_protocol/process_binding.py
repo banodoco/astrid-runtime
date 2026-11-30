@@ -152,7 +152,11 @@ def census(*, include_topology=False):
 
 
 def observation_clock():
-    """Capture Linux reader clock provenance for a contemporaneous birth read."""
+    """Capture eligible zero-offset Linux clock for a contemporaneous birth read.
+
+    None means no age eligibility, including later-birth terminal inference.
+    Capture at both endpoints; never use topology as terminal evidence.
+    """
     if not sys.platform.startswith("linux"):
         raise NotImplementedError("Linux observation clock is unavailable on this OS")
     from . import linux_process_binding

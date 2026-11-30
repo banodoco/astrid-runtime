@@ -443,8 +443,11 @@ def test_scoped_topology_clock_requires_original_comparable_birth_clock(monkeypa
     result = process_binding.census(include_topology=True)
     assert result.status == "partial" and 21 in result.unknown
     assert result.topology[21]["start_ticks"] == "3900"
-    assert result.topology_clock == {**scope, **_clock(sweep_offset)}
-    # Only common provenance permits a consumer to compare these ages.
+    if sweep_offset == 0:
+        assert result.topology_clock == {**scope, **_clock(sweep_offset)}
+    else:
+        assert result.topology_clock is None
+    # Only common eligible provenance permits a consumer to compare ages.
     # Equal boot/PID coordinates alone cannot settle the shifted-clock case.
     assert (result.topology_clock == bound_before) is (sweep_offset == 0)
 
@@ -549,6 +552,9 @@ def test_native_observation_clock_is_explicit_or_unavailable():
         assert before is None and after is None and observed.topology_clock is None
         return
     assert len(rows) == 1 and len(rows[0]) == 3
+    if int(rows[0][1]) * 1_000_000_000 + int(rows[0][2]) != 0:
+        assert before is None and after is None and observed.topology_clock is None
+        return
     assert before is not None and after == before
     assert observed.topology_clock == before
     assert observed.topology_clock["boot_id"] == observed.topology_scope["boot_id"]
@@ -556,6 +562,75 @@ def test_native_observation_clock_is_explicit_or_unavailable():
     assert observed.topology_clock["time_ns_inode"] == namespaces[0].st_ino
     assert observed.topology_clock["boottime_offset_ns"] == int(rows[0][1]) * 1_000_000_000 + int(rows[0][2])
     assert observed.topology_clock["clock_ticks_per_second"] == os.sysconf("SC_CLK_TCK")
+
+
+
+@pytest.mark.parametrize("binding_offset,sweep_offset,root_ticks,row_ticks", [
+    (0, 0, 4000, 3900),
+    (-40_500_000_000, -40_500_000_000, 1844674407320, 50),
+    (2_000_000_000, 2_000_000_000, 4200, 4100),
+    (0, 2_000_000_000, 4000, 3900),
+    (-40_500_000_000, 0, 1844674407320, 4100),
+], ids=["comparable-zero", "equal-negative-wrap", "equal-positive",
+        "nonzero-observation", "nonzero-binding"])
+def test_age_eligibility_requires_verified_zero_at_both_endpoints(
+        monkeypatch, binding_offset, sweep_offset, root_ticks, row_ticks):
+    monkeypatch.setattr(process_binding, "sys", SimpleNamespace(platform="linux"))
+    scope = {"boot_id": BOOT, "pidns_inode": 7}
+    monkeypatch.setattr(linux, "_census_boot", lambda root: BOOT)
+    monkeypatch.setattr(linux, "_census_topology_scope", lambda root, boot: scope)
+    # The equal-negative-wrap case uses the reviewer's exact kernel-exported
+    # tick values: a later detached descendant at 41s appears older than its
+    # root born at 40s when the reader's offset is -40.5s.
+    monkeypatch.setattr(linux, "_read_observation_clock", lambda root: _clock(binding_offset))
+    bound_before = process_binding.observation_clock()
+    bound_birth = platform.linux_birth_id(str(root_ticks), boot_id=BOOT, pidns_inode=7)
+    bound_after = process_binding.observation_clock()
+    assert bound_birth.startswith(f"proc-start-ticks:{root_ticks};")
+    assert bound_before == bound_after
+    assert (bound_before is not None) is (binding_offset == 0)
+    sample = (str(row_ticks), 1, 1, 1, "live")
+    _census_fixture(monkeypatch, {21: [linux._CensusIdentityUnavailable(
+        "namespace denied", stat_observations=(sample,))]})
+    _topology_fixture(monkeypatch, {21: [sample, sample]})
+    monkeypatch.setattr(linux, "_read_observation_clock", lambda root: _clock(sweep_offset))
+    observed = process_binding.census(include_topology=True)
+    subsequent_clock = process_binding.observation_clock()
+    assert observed.status == "partial" and 21 in observed.unknown
+    assert not observed.live and not observed.exited
+    assert observed.topology[21]["start_ticks"] == str(row_ticks)
+    assert "uid" not in observed.topology[21] and "birth_id" not in observed.topology[21]
+    assert observed.topology_clock == subsequent_clock
+    assert (subsequent_clock is not None) is (sweep_offset == 0)
+    # The same public eligibility gate serves both age exclusion and
+    # age-based terminal inference. None never qualifies, even if equal.
+    comparable = bound_before is not None and bound_before == subsequent_clock
+    assert comparable is (binding_offset == sweep_offset == 0)
+    if binding_offset == sweep_offset == -40_500_000_000:
+        assert row_ticks < root_ticks  # raw age comparison would be unsafe
+        assert not comparable
+
+
+@pytest.mark.parametrize("offset", [None, False, "0", 0.0], ids=[
+    "missing", "boolean", "text", "float"])
+def test_age_eligibility_does_not_coerce_an_unverified_offset(monkeypatch, offset):
+    monkeypatch.setattr(process_binding, "sys", SimpleNamespace(platform="linux"))
+    scope = {"boot_id": BOOT, "pidns_inode": 7}
+    monkeypatch.setattr(linux, "_census_boot", lambda root: BOOT)
+    monkeypatch.setattr(linux, "_census_topology_scope", lambda root, boot: scope)
+    sample = _clock(offset)
+    if offset is None:
+        del sample["boottime_offset_ns"]
+    monkeypatch.setattr(linux, "_read_observation_clock", lambda root: sample)
+    assert process_binding.observation_clock() is None
+    row = ("90", 1, 1, 1, "live")
+    _census_fixture(monkeypatch, {21: [linux._CensusIdentityUnavailable(
+        "namespace denied", stat_observations=(row,))]})
+    _topology_fixture(monkeypatch, {21: [row, row]})
+    observed = process_binding.census(include_topology=True)
+    assert observed.topology_clock is None
+    assert 21 in observed.topology and 21 in observed.unknown
+    assert observed.status == "partial"
 
 
 if __name__ == "__main__":
