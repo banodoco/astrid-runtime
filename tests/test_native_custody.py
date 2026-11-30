@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import json
 import os
 from pathlib import Path
 import select
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -55,34 +58,46 @@ def _linux_identities(processes, *, catch_term=False):
     child, target = processes(catch_term=catch_term)
     return owner, child, target
 
+@contextmanager
+def _retain_owned_child(child, target):
+    # The test owns this Popen and is its sole waiter. Keep its explicit reap
+    # guard held throughout the borrowed handle's lifetime, including waits.
+    guard = threading.RLock()
+    with guard, custody.linux_process_binding.retain_child(
+        child, reap_guard=guard, expected=target,
+    ) as authority:
+        yield authority
+
+
 def _linux_test_native_custody_publish_release_and_adopted_signal_use_guard(tmp_path, processes):
     owner_identity, child, target = _linux_identities(processes, catch_term=True)
-    original = custody.NativeProcessCustody(tmp_path, target)
-    original.publish()
-    stored = json.loads(original.path.read_text())
-    assert stored["state"] == "owned"
-    assert stored["controller"] == owner_identity
-    assert stored["target"] == target
+    with _retain_owned_child(child, target) as authority:
+        original = custody.NativeProcessCustody(tmp_path, target, authority=authority)
+        original.publish()
+        stored = json.loads(original.path.read_text())
+        assert stored["state"] == "owned"
+        assert stored["controller"] == owner_identity
+        assert stored["target"] == target
 
-    guarded = []
-    def validate_inside_lock():
-        with pytest.raises(BlockingIOError):
-            with platform.file_lock(original.lock, blocking=False):
-                pytest.fail("native custody guard was not held during validation")
-        guarded.append(True)
-    original.signal(platform.TERM, validate=validate_inside_lock)
-    assert guarded == [True]
-    assert select.select([child.stdout], [], [], 5)[0], "child did not receive TERM"
-    assert child.stdout.readline().strip() == "TERM"
-    assert child.poll() is None
+        guarded = []
+        def validate_inside_lock():
+            with pytest.raises(BlockingIOError):
+                with platform.file_lock(original.lock, blocking=False):
+                    pytest.fail("native custody guard was not held during validation")
+            guarded.append(True)
+        original.signal(platform.TERM, validate=validate_inside_lock)
+        assert guarded == [True]
+        assert select.select([child.stdout], [], [], 5)[0], "child did not receive TERM"
+        assert child.stdout.readline().strip() == "TERM"
+        assert child.poll() is None
 
-    assert original.release() == {"state": "released"}
-    assert json.loads(original.path.read_text())["state"] == "released"
-    # A fresh operator object adopts the released record and delivers through
-    # the identity-pinning platform boundary.
-    adopted = custody.NativeProcessCustody(tmp_path, target)
-    adopted.signal(platform.KILL)
-    assert child.wait(timeout=5) == -platform.KILL
+        assert original.release() == {"state": "released"}
+        assert json.loads(original.path.read_text())["state"] == "released"
+        # A fresh operator object adopts the released record and delivers through
+        # the same retained child authority, not a recreated token.
+        adopted = custody.NativeProcessCustody(tmp_path, target, authority=authority)
+        adopted.signal(platform.KILL)
+        assert child.wait(timeout=5) == -platform.KILL
 
 def _linux_test_native_custody_rejects_wrong_target_or_version(tmp_path, monkeypatch, processes, mutation, match):
     _owner, child, target = _linux_identities(processes)
@@ -119,24 +134,25 @@ def _linux_test_native_custody_rejects_another_live_controller_while_owned(tmp_p
 def _linux_test_native_custody_recovers_when_prior_controller_is_proven_absent(tmp_path, monkeypatch, processes):
     old_child, old = processes()
     current, child, target = _linux_identities(processes)
-    class OsProxy:
-        current_pid = old["pid"]
-        def __getattr__(self, name): return getattr(os, name)
-        def getpid(self): return self.current_pid
-    os_proxy = OsProxy()
-    monkeypatch.setattr(custody, "os", os_proxy)
-    instance = custody.NativeProcessCustody(tmp_path, target)
-    instance.publish()
-    os_proxy.current_pid = os.getpid()
-    old_child.terminate()
-    assert old_child.wait(timeout=5) == -platform.TERM
-    # The old controller PID is absent; the signal operation durably adopts
-    # the active record before delivering through the platform boundary.
-    instance.signal(platform.TERM)
-    record = json.loads(instance.path.read_text())
-    assert record["state"] == "owned"
-    assert record["controller"] == current
-    assert child.wait(timeout=5) == -platform.TERM
+    with _retain_owned_child(child, target) as authority:
+        class OsProxy:
+            current_pid = old["pid"]
+            def __getattr__(self, name): return getattr(os, name)
+            def getpid(self): return self.current_pid
+        os_proxy = OsProxy()
+        monkeypatch.setattr(custody, "os", os_proxy)
+        instance = custody.NativeProcessCustody(tmp_path, target, authority=authority)
+        instance.publish()
+        os_proxy.current_pid = os.getpid()
+        old_child.terminate()
+        assert old_child.wait(timeout=5) == -platform.TERM
+        # The old controller PID is absent; the signal operation durably adopts
+        # the active record before delivering through the platform boundary.
+        instance.signal(platform.TERM)
+        record = json.loads(instance.path.read_text())
+        assert record["state"] == "owned"
+        assert record["controller"] == current
+        assert child.wait(timeout=5) == -platform.TERM
 
 def _linux_test_native_custody_rejects_unsafe_owner_file(tmp_path, monkeypatch, processes):
     _owner, child, target = _linux_identities(processes)
@@ -148,35 +164,38 @@ def _linux_test_native_custody_rejects_unsafe_owner_file(tmp_path, monkeypatch, 
 
 def _linux_test_native_custody_wraps_platform_identity_drift_without_signaling(tmp_path, monkeypatch, processes):
     _owner, child, target = _linux_identities(processes)
-    instance = custody.NativeProcessCustody(tmp_path, target)
-    instance.publish()
-    failures = []
-    def reject_drift(words, signum):
-        failures.append((words, signum))
-        raise OSError("process incarnation changed")
-    expected_words = custody.linux_process_binding.token(target["pid"])["words"]
-    monkeypatch.setattr(custody, "signal_audit_token", reject_drift)
-    with pytest.raises(custody.CustodyError, match="process incarnation changed"):
-        instance.signal(platform.TERM)
-    assert failures == [(expected_words, platform.TERM)]
-    _assert_running(child)
+    with _retain_owned_child(child, target) as authority:
+        instance = custody.NativeProcessCustody(tmp_path, target, authority=authority)
+        instance.publish()
+        failures = []
+        def reject_drift(words, signum, *, authority):
+            assert authority is instance._authority
+            failures.append((words, signum))
+            raise OSError("process incarnation changed")
+        expected_words = custody.linux_process_binding.token(target["pid"])["words"]
+        monkeypatch.setattr(custody, "signal_audit_token", reject_drift)
+        with pytest.raises(custody.CustodyError, match="process incarnation changed"):
+            instance.signal(platform.TERM)
+        assert failures == [(expected_words, platform.TERM)]
+        _assert_running(child)
 
 def _linux_test_native_custody_preserves_controller_after_metadata_changes(tmp_path, monkeypatch, processes, operation, field):
     owner, child, target = _linux_identities(processes)
-    owner.update(parent_pid=100, process_group=200, session_id=300)
-    real_identity = custody.default_process_identity
-    monkeypatch.setattr(custody, "default_process_identity", lambda pid: dict(owner) if pid == os.getpid() else real_identity(pid))
-    instance = custody.NativeProcessCustody(tmp_path, target)
-    instance.publish()
-    pinned = json.loads(instance.path.read_text())["controller"]
-    owner[field] += 1
-    if operation == "release":
-        assert instance.release() == {"state": "released"}
-        _assert_running(child)
-    else:
-        instance.signal(platform.TERM)
-        assert child.wait(timeout=5) == -platform.TERM
-    assert {key: owner[key] for key in target} == {key: pinned[key] for key in target}
+    with _retain_owned_child(child, target) as authority:
+        owner.update(parent_pid=100, process_group=200, session_id=300)
+        real_identity = custody.default_process_identity
+        monkeypatch.setattr(custody, "default_process_identity", lambda pid: dict(owner) if pid == os.getpid() else real_identity(pid))
+        instance = custody.NativeProcessCustody(tmp_path, target, authority=authority)
+        instance.publish()
+        pinned = json.loads(instance.path.read_text())["controller"]
+        owner[field] += 1
+        if operation == "release":
+            assert instance.release() == {"state": "released"}
+            _assert_running(child)
+        else:
+            instance.signal(platform.TERM)
+            assert child.wait(timeout=5) == -platform.TERM
+        assert {key: owner[key] for key in target} == {key: pinned[key] for key in target}
 
 def _linux_test_native_custody_rejects_each_different_live_controller_incarnation(tmp_path, monkeypatch, processes, field):
     owner, child, target = _linux_identities(processes)
@@ -276,21 +295,22 @@ def _linux_reparent_custody_proof(root):
                 before = custody.default_process_identity(os.getpid())
                 target = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
                 identity = custody.default_process_identity(target.pid)
-                instance = custody.NativeProcessCustody(root, identity)
-                instance.publish()
-                ready.write_text(json.dumps({"controller": os.getpid(), "target": target.pid}))
-                os.write(write_fd, ready.read_bytes())
-                os.close(write_fd)
-                deadline = time.monotonic() + 5
-                while os.getppid() == before["parent_pid"] and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                after = custody.default_process_identity(os.getpid())
-                assert before["parent_pid"] != after["parent_pid"], "controller did not reparent"
-                instance.signal(platform.TERM)
-                target_exit = target.wait(timeout=3)
-                instance.release()
-                outcome = {"before": before, "after": after, "target_exit": target_exit,
-                           "state": json.loads(instance.path.read_text())["state"]}
+                with _retain_owned_child(target, identity) as authority:
+                    instance = custody.NativeProcessCustody(root, identity, authority=authority)
+                    instance.publish()
+                    ready.write_text(json.dumps({"controller": os.getpid(), "target": target.pid}))
+                    os.write(write_fd, ready.read_bytes())
+                    os.close(write_fd)
+                    deadline = time.monotonic() + 5
+                    while os.getppid() == before["parent_pid"] and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    after = custody.default_process_identity(os.getpid())
+                    assert before["parent_pid"] != after["parent_pid"], "controller did not reparent"
+                    instance.signal(platform.TERM)
+                    target_exit = target.wait(timeout=3)
+                    instance.release()
+                    outcome = {"before": before, "after": after, "target_exit": target_exit,
+                               "state": json.loads(instance.path.read_text())["state"]}
             except BaseException as exc:
                 outcome = {"error": repr(exc)}
             finally:
@@ -581,21 +601,22 @@ def _linux_reparent_custody_proof(root):
                 before = custody.default_process_identity(os.getpid())
                 target = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
                 identity = custody.default_process_identity(target.pid)
-                instance = custody.NativeProcessCustody(root, identity)
-                instance.publish()
-                ready.write_text(json.dumps({"controller": os.getpid(), "target": target.pid}))
-                os.write(write_fd, ready.read_bytes())
-                os.close(write_fd)
-                deadline = time.monotonic() + 5
-                while os.getppid() == before["parent_pid"] and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                after = custody.default_process_identity(os.getpid())
-                assert before["parent_pid"] != after["parent_pid"], "controller did not reparent"
-                instance.signal(platform.TERM)
-                target_exit = target.wait(timeout=3)
-                instance.release()
-                outcome = {"before": before, "after": after, "target_exit": target_exit,
-                           "state": json.loads(instance.path.read_text())["state"]}
+                with _retain_owned_child(target, identity) as authority:
+                    instance = custody.NativeProcessCustody(root, identity, authority=authority)
+                    instance.publish()
+                    ready.write_text(json.dumps({"controller": os.getpid(), "target": target.pid}))
+                    os.write(write_fd, ready.read_bytes())
+                    os.close(write_fd)
+                    deadline = time.monotonic() + 5
+                    while os.getppid() == before["parent_pid"] and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    after = custody.default_process_identity(os.getpid())
+                    assert before["parent_pid"] != after["parent_pid"], "controller did not reparent"
+                    instance.signal(platform.TERM)
+                    target_exit = target.wait(timeout=3)
+                    instance.release()
+                    outcome = {"before": before, "after": after, "target_exit": target_exit,
+                               "state": json.loads(instance.path.read_text())["state"]}
             except BaseException as exc:
                 outcome = {"error": repr(exc)}
             finally:
