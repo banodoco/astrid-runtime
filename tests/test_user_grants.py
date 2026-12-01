@@ -362,3 +362,82 @@ def test_preferences_and_project_documents_cannot_write_grant_rows(service):
     assert service.get_app_state("grants.pack", identity=ALICE) == before
     assert not status(service)["authorized"]
     assert status(service, identity=BOB)["state"] == "absent"
+
+def test_http_owner_grant_lifecycle_and_isolation(tmp_path):
+    from urllib.parse import urlencode
+    from test_app_state import request
+    from runtime_protocol.daemon import RuntimeDaemon
+
+    root = tmp_path / "realm"
+    RealmStore.initialize(root).close()
+    daemon = RuntimeDaemon(root, support_root=tmp_path / "support").start()
+    try:
+        alice, _ = daemon.credentials.provision("alice", ["projects:read", "projects:write"])
+        bob, _ = daemon.credentials.provision("bob", ["projects:read", "projects:write"])
+        reader, _ = daemon.credentials.provision("reader", ["projects:read"])
+        payload = {"kind": "pack", "subject": "pack & / + café", "digest": DIGEST}
+        route = "/v1/grants/status?" + urlencode(payload)
+        absent = request(daemon, alice, "GET", route)
+        assert absent[0] == 200 and absent[1]["state"] == "absent" and absent[1]["generation"] == 0
+        assert request(daemon, "invalid-token", "GET", route)[0] == 401
+        assert request(daemon, reader, "POST", "/v1/grants/approve", payload, "a")[0] == 401
+        for field in ("actor", "actor_id", "owner", "credential_ref"):
+            assert request(daemon, alice, "POST", "/v1/grants/approve", {**payload, field: "bob"}, "x")[0] == 400
+        assert request(daemon, alice, "GET", route + "&actor_id=bob")[0] == 400
+        assert request(daemon, alice, "GET", route + "&kind=model")[0] == 400
+        assert request(daemon, alice, "POST", "/v1/grants/approve", payload)[0] == 400
+        code, first = request(daemon, alice, "POST", "/v1/grants/approve", payload, "same")
+        assert code == 200 and first["generation"] == 1 and first["state"] == "approved"
+        grant_id = first["grant_id"]
+        revoke = f"/v1/grants/{grant_id}/revoke"
+        reapprove = f"/v1/grants/{grant_id}/reapprove"
+        assert request(daemon, bob, "GET", route)[1]["state"] == "absent"
+        assert request(daemon, bob, "GET", "/v1/grants") == (200, {"items": []})
+        assert request(daemon, bob, "POST", revoke, {}, "r")[0] == 404
+        assert request(daemon, bob, "POST", reapprove, {}, "r")[0] == 404
+        assert request(daemon, alice, "GET", "/v1/grants?kind=pack") == (200, {"items": [first]})
+        assert request(daemon, bob, "POST", "/v1/grants/approve", payload, "same")[0] == 200
+        code, revoked = request(daemon, alice, "POST", revoke, {}, "r")
+        assert code == 200 and revoked["state"] == "revoked" and revoked["generation"] == 1
+        assert request(daemon, bob, "GET", route)[1]["authorized"] is True
+        assert request(daemon, alice, "POST", "/v1/grants/approve", payload, "same") == (200, first)
+        assert request(daemon, alice, "GET", route)[1]["authorized"] is False
+        assert request(daemon, alice, "POST", "/v1/grants/approve", payload, "new")[0] == 409
+        code, renewed = request(daemon, alice, "POST", reapprove, {}, "new")
+        assert code == 200 and renewed["generation"] == 2 and renewed["state"] == "approved"
+        assert request(daemon, alice, "POST", revoke, {}, "r") == (200, revoked)
+        assert request(daemon, alice, "GET", route)[1]["generation"] == 2
+    finally:
+        daemon.stop()
+
+
+def test_generated_python_client_grant_lifecycle(tmp_path):
+    from astrid_runtime_client import ApiError, WorkspaceClient
+    from runtime_protocol.daemon import RuntimeDaemon
+
+    root = tmp_path / "realm"
+    RealmStore.initialize(root).close()
+    daemon = RuntimeDaemon(root, support_root=tmp_path / "support").start()
+    try:
+        alice, _ = daemon.credentials.provision("alice", ["projects:read", "projects:write"])
+        bob, _ = daemon.credentials.provision("bob", ["projects:read", "projects:write"])
+        client = WorkspaceClient(daemon.endpoint, alice)
+        other = WorkspaceClient(daemon.endpoint, bob)
+        subject = "exact & + café /"
+        assert client.grant_status("model", subject, DIGEST).state == "absent"
+        approved = client.approve_grant("model", subject, DIGEST, "a")
+        assert client.list_grants("model") == [approved]
+        assert other.list_grants() == []
+        assert client.grant_status("model", subject, DIGEST).generation == 1
+        with pytest.raises(ApiError):
+            other.revoke_grant(approved.grant_id, "r")
+        revoked = client.revoke_grant(approved.grant_id, "r")
+        assert revoked.state == "revoked"
+        assert client.approve_grant("model", subject, DIGEST, "a") == approved
+        assert not client.grant_status("model", subject, DIGEST).authorized
+        renewed = client.reapprove_grant(approved.grant_id, "re")
+        assert renewed.generation == 2
+        assert client.grant_status("model", subject, DIGEST).authorized
+        assert other.grant_status("model", subject, DIGEST).state == "absent"
+    finally:
+        daemon.stop()

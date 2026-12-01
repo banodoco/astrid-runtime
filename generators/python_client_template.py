@@ -11,7 +11,7 @@ import urllib.request
 import uuid
 from dataclasses import dataclass
 from typing import Any, BinaryIO, Callable, Literal, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from .timeline_commit_types import CommitAcceptedMutation, CommitPreviewResponse, CommitRequest, DocumentPin, HistoryPage, MediaSelection, MediaSelectionQuery, VerifiedDocument, VerifiedDocumentObject, VerifiedMedia
 
@@ -213,6 +213,56 @@ class PreferenceResource:
 
     def __getitem__(self, key: str) -> Any:
         return getattr(self, key)
+
+
+GrantKind = Literal["pack", "model", "node"]
+
+
+@dataclass(frozen=True)
+class GrantStatus:
+    grant_id: str
+    state: Literal["absent", "approved", "revoked"]
+    authorized: bool
+    generation: int
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> "GrantStatus":
+        if (not isinstance(value, Mapping) or set(value) != {"grant_id", "state", "authorized", "generation"}
+                or not isinstance(value["grant_id"], str)
+                or re.fullmatch(r"(pack|model|node)-[0-9a-f]{24}", value["grant_id"]) is None
+                or value["state"] not in ("absent", "approved", "revoked")
+                or type(value["generation"]) is not int or value["generation"] < 0
+                or type(value["authorized"]) is not bool
+                or value["authorized"] != (value["state"] == "approved")
+                or (value["generation"] == 0) != (value["state"] == "absent")):
+            raise ApiError(0, "invalid_response", "invalid grant status")
+        return cls(**value)
+
+
+@dataclass(frozen=True)
+class GrantRecord:
+    grant_id: str
+    kind: GrantKind
+    subject: str
+    digest: str
+    state: Literal["approved", "revoked"]
+    generation: int
+    approved_at: str | None
+    revoked_at: str | None
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> "GrantRecord":
+        if (not isinstance(value, Mapping) or set(value) != {"grant_id", "kind", "subject", "digest", "state", "generation", "approved_at", "revoked_at"}
+                or value["kind"] not in ("pack", "model", "node")
+                or not isinstance(value["subject"], str) or not 1 <= len(value["subject"]) <= 96
+                or not isinstance(value["digest"], str) or re.fullmatch(r"sha256:[0-9a-f]{64}", value["digest"]) is None
+                or any(value[k] is not None and not isinstance(value[k], str) for k in ("approved_at", "revoked_at"))):
+            raise ApiError(0, "invalid_response", "invalid grant record")
+        status = GrantStatus.from_json({"grant_id": value["grant_id"], "state": value["state"],
+                                        "generation": value["generation"], "authorized": value["state"] == "approved"})
+        if status.state == "absent" or not status.grant_id.startswith(value["kind"] + "-"):
+            raise ApiError(0, "invalid_response", "invalid grant record state or kind")
+        return cls(**value)
 
 
 @dataclass(frozen=True)
@@ -818,6 +868,32 @@ class WorkspaceClient:
         if resource.scope != scope:
             raise ApiError(0, "invalid_response", "preference response scope does not match request")
         return PreferenceMutationResult(resource, receipt)
+
+    def list_grants(self, kind: GrantKind | None = None) -> list[GrantRecord]:
+        query = "?" + urlencode({"kind": kind}) if kind is not None else ""
+        value = self._json(self._request("GET", "/v1/grants" + query)[2])
+        if set(value) != {"items"} or not isinstance(value["items"], list):
+            raise ApiError(0, "invalid_response", "invalid grant list")
+        return [GrantRecord.from_json(item) for item in value["items"]]
+
+    def grant_status(self, kind: GrantKind, subject: str, digest: str) -> GrantStatus:
+        query = urlencode({"kind": kind, "subject": subject, "digest": digest})
+        return GrantStatus.from_json(self._json(self._request("GET", "/v1/grants/status?" + query)[2]))
+
+    def approve_grant(self, kind: GrantKind, subject: str, digest: str, idempotency_key: str) -> GrantRecord:
+        return self._grant_mutation("/v1/grants/approve", {"kind": kind, "subject": subject, "digest": digest}, idempotency_key)
+
+    def revoke_grant(self, grant_id: str, idempotency_key: str) -> GrantRecord:
+        return self._grant_mutation(f"/v1/grants/{_path_part(grant_id)}/revoke", {}, idempotency_key)
+
+    def reapprove_grant(self, grant_id: str, idempotency_key: str) -> GrantRecord:
+        return self._grant_mutation(f"/v1/grants/{_path_part(grant_id)}/reapprove", {}, idempotency_key)
+
+    def _grant_mutation(self, path: str, payload: Mapping[str, Any], key: str) -> GrantRecord:
+        # A mutation response may be historical; only grant_status is current authority.
+        body = self._request("POST", path, body=json.dumps(payload, separators=(",", ":")).encode(),
+                             headers={"Content-Type": "application/json", "Idempotency-Key": key})[2]
+        return GrantRecord.from_json(self._json(body))
 
     def get_user_app_state(self, key: str) -> AppStateResource:
         return AppStateResource.from_json(self._json(self._request("GET", f"/v1/app-state/user/{_path_part(key)}")[2]), key)

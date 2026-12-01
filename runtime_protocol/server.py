@@ -959,6 +959,36 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             if set(body) != {"content", "expected_version"}:
                 raise ProtocolError("preferences require only content and expected_version")
             return self._send(200, self.runtime.update_preferences(path[2], body["content"], body["expected_version"], self._idempotency_key(), project_id, identity=identity))
+        # User grant authority is the authenticated actor, never a request field.
+        if path[:2] == ["v1", "grants"]:
+            identity = self._identity("projects:read" if method == "GET" else "projects:write")
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            if path == ["v1", "grants"] and method == "GET":
+                if set(query) - {"kind"} or any(len(v) != 1 for v in query.values()):
+                    raise ProtocolError("grant list accepts only one optional kind")
+                grants = self.runtime.list_grants(query.get("kind", [None])[0], identity=identity)
+                return self._send(200, {"items": [{k: v for k, v in grant.items() if k != "credential_ref"} for grant in grants]})
+            if path == ["v1", "grants", "status"] and method == "GET":
+                if set(query) != {"kind", "subject", "digest"} or any(len(v) != 1 for v in query.values()):
+                    raise ProtocolError("grant status requires kind, subject and digest")
+                return self._send(200, self.runtime.grant_status(query["kind"][0], query["subject"][0], query["digest"][0], identity=identity))
+            if method == "POST" and (path == ["v1", "grants", "approve"] or
+                    (len(path) == 4 and path[3] in ("revoke", "reapprove"))):
+                if urlsplit(self.path).query:
+                    raise ProtocolError("grant mutations accept no query parameters")
+                body = self._strict_json_body("grant mutation")
+                key = self._commit_idempotency_key()
+                if path == ["v1", "grants", "approve"]:
+                    if set(body) != {"kind", "subject", "digest"}:
+                        raise ProtocolError("grant approval requires only kind, subject and digest")
+                    result = self.runtime.approve_grant(body["kind"], body["subject"], body["digest"], key, identity=identity)
+                else:
+                    if body:
+                        raise ProtocolError("grant state transition accepts no body fields")
+                    action = self.runtime.revoke_grant if path[3] == "revoke" else self.runtime.reapprove_grant
+                    result = action(path[2], key, identity=identity)
+                return self._send(200, {k: v for k, v in result.items() if k != "credential_ref"})
+            raise NotFoundError("grant route not found")
         if len(path) == 4 and path[:3] == ["v1", "app-state", "user"] and method in ("GET", "PUT"):
             identity = self._identity("projects:read" if method == "GET" else "projects:write")
             if urlsplit(self.path).query:

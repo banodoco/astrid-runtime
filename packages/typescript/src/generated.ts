@@ -59,6 +59,9 @@ export interface RecoveryCheckpointReceipt { checkpoint_id: string; attempt_id: 
 export interface RecoveryReceipt { type: string; checkpoint_id: string; attempt_id: string; task_id: string; runtime_epoch: number; command: string; status: string; version?: number; checkpoint_digest?: string; executor_result?: unknown; checkpoint?: unknown; error?: { type: string; message: string } }
 export interface RecoveryResumeReceipt { receipt: RecoveryReceipt; attempt: AttemptFence }
 export interface MutationReceipt { receipt_id: string; command_kind: string; idempotency_key: string; request_hash: string; project_id: string; project_seq: [number, number]; event_ids: string[]; result: unknown; created_at: string }
+export type GrantKind = "pack" | "model" | "node";
+export interface GrantStatus { grant_id: string; state: "absent" | "approved" | "revoked"; authorized: boolean; generation: number }
+export interface GrantRecord { grant_id: string; kind: GrantKind; subject: string; digest: string; state: "approved" | "revoked"; generation: number; approved_at: string | null; revoked_at: string | null }
 export interface AppStateResource { scope: "user"; actor_id: string; key: string; content: Record<string, unknown> | null; version: number; created_at: string | null; updated_at: string | null }
 export type PreferenceScope = "user" | "project";
 export interface PreferenceResource { scope: PreferenceScope; actor_id: string | null; project_id: string | null; document_id: string; content: string; version: number; created_at: string | null; updated_at: string | null }
@@ -137,6 +140,41 @@ export class WorkspaceClient {
     const content = v.content;
     if (v.scope !== "user" || typeof v.actor_id !== "string" || !v.actor_id || v.key !== key || !(content === null || (typeof content === "object" && !Array.isArray(content))) || !Number.isInteger(v.version) || (v.version as number) < 0 || (content === null) !== (v.version === 0) || [v.created_at, v.updated_at].some(item => item !== null && typeof item !== "string")) throw new Error("invalid app-state resource ownership, content or version");
     return v as unknown as AppStateResource;
+  }
+  private grantStatus(value: unknown): GrantStatus {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid grant status");
+    const v = value as Record<string, unknown>;
+    if (Object.keys(v).length !== 4 || typeof v.grant_id !== "string" || !/^(pack|model|node)-[0-9a-f]{24}$/.test(v.grant_id) || !["absent", "approved", "revoked"].includes(v.state as string) || typeof v.authorized !== "boolean" || v.authorized !== (v.state === "approved") || !Number.isSafeInteger(v.generation) || (v.generation as number) < 0 || (v.generation === 0) !== (v.state === "absent")) throw new Error("invalid or unrepresentable grant status");
+    return v as unknown as GrantStatus;
+  }
+  private grantRecord(value: unknown): GrantRecord {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid grant record");
+    const v = value as Record<string, unknown>;
+    if (Object.keys(v).length !== 8 || !["pack", "model", "node"].includes(v.kind as string) || typeof v.subject !== "string" || [...v.subject].length < 1 || [...v.subject].length > 96 || typeof v.digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(v.digest) || !["approved", "revoked"].includes(v.state as string) || [v.approved_at, v.revoked_at].some(x => x !== null && typeof x !== "string")) throw new Error("invalid grant record");
+    const status = this.grantStatus({grant_id: v.grant_id, state: v.state, generation: v.generation, authorized: v.state === "approved"});
+    if (!status.grant_id.startsWith(v.kind + "-")) throw new Error("invalid grant kind");
+    return v as unknown as GrantRecord;
+  }
+  async listGrants(kind?: GrantKind): Promise<GrantRecord[]> {
+    const query = kind === undefined ? "" : "?" + new URLSearchParams({kind});
+    const value = this.json<{items: unknown[]}>((await this.request("GET", "/v1/grants" + query)).body);
+    if (!value || Object.keys(value).length !== 1 || !Array.isArray(value.items)) throw new Error("invalid grant list");
+    return value.items.map(item => this.grantRecord(item));
+  }
+  async getGrantStatus(kind: GrantKind, subject: string, digest: string): Promise<GrantStatus> {
+    return this.grantStatus(this.json((await this.request("GET", "/v1/grants/status?" + new URLSearchParams({kind, subject, digest}))).body));
+  }
+  private async grantMutation(path: string, payload: Record<string, unknown>, idempotencyKey: string): Promise<GrantRecord> {
+    return this.grantRecord(this.json((await this.request("POST", path, new TextEncoder().encode(JSON.stringify(payload)), {"Content-Type": "application/json", "Idempotency-Key": idempotencyKey})).body));
+  }
+  async approveGrant(kind: GrantKind, subject: string, digest: string, idempotencyKey: string): Promise<GrantRecord> {
+    return this.grantMutation("/v1/grants/approve", {kind, subject, digest}, idempotencyKey);
+  }
+  async revokeGrant(grantId: string, idempotencyKey: string): Promise<GrantRecord> {
+    return this.grantMutation("/v1/grants/" + encodeURIComponent(grantId) + "/revoke", {}, idempotencyKey);
+  }
+  async reapproveGrant(grantId: string, idempotencyKey: string): Promise<GrantRecord> {
+    return this.grantMutation("/v1/grants/" + encodeURIComponent(grantId) + "/reapprove", {}, idempotencyKey);
   }
   async getUserAppState(key: string): Promise<AppStateResource> {
     return this.appStateResource(this.json((await this.request("GET", `/v1/app-state/user/${encodeURIComponent(key)}`)).body), key);

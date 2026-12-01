@@ -123,6 +123,49 @@ paths:
       responses:
         '200': { description: Preference mutation, content: { application/json: { schema: { $ref: '#/components/schemas/PreferenceMutation' } } } }
         '409': { $ref: '#/components/responses/Conflict' }
+  /v1/grants:
+    get:
+      operationId: listGrants
+      description: List the bearer actor's grants only (projects:read). Authorization is not target readiness; no credential references are exposed.
+      parameters:
+        - { name: kind, in: query, schema: { $ref: '#/components/schemas/GrantKind' } }
+      responses:
+        '200': { description: Actor-owned grant records, content: { application/json: { schema: { $ref: '#/components/schemas/GrantList' } } } }
+  /v1/grants/status:
+    get:
+      operationId: getGrantStatus
+      description: Current actor-owned authorization (projects:read), including absent and revoked states. Read again before a new write; a historical mutation response is not authority.
+      parameters:
+        - { name: kind, in: query, required: true, schema: { $ref: '#/components/schemas/GrantKind' } }
+        - { name: subject, in: query, required: true, schema: { $ref: '#/components/schemas/GrantSubject' } }
+        - { name: digest, in: query, required: true, schema: { $ref: '#/components/schemas/GrantDigest' } }
+      responses:
+        '200': { description: Current grant status, content: { application/json: { schema: { $ref: '#/components/schemas/GrantStatus' } } } }
+  /v1/grants/approve:
+    post:
+      operationId: approveGrant
+      description: Explicitly approve an absent grant for the bearer actor (projects:write). A revoked grant requires explicit reapproval. Idempotent mutation responses may describe historical state.
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/GrantApproval' } } } }
+      responses:
+        '200': { description: Grant record, content: { application/json: { schema: { $ref: '#/components/schemas/GrantRecord' } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /v1/grants/{grant_id}/revoke:
+    post:
+      operationId: revokeGrant
+      description: Revoke the bearer actor's exact grant (projects:write); no deletion of installed assets or other actors' grants.
+      parameters: [ { $ref: '#/components/parameters/GrantId' }, { $ref: '#/components/parameters/IdempotencyKey' } ]
+      responses:
+        '200': { description: Grant record, content: { application/json: { schema: { $ref: '#/components/schemas/GrantRecord' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v1/grants/{grant_id}/reapprove:
+    post:
+      operationId: reapproveGrant
+      description: Explicitly reapprove the bearer actor's exact revoked grant (projects:write), advancing its generation. Historical idempotent responses are not current status.
+      parameters: [ { $ref: '#/components/parameters/GrantId' }, { $ref: '#/components/parameters/IdempotencyKey' } ]
+      responses:
+        '200': { description: Grant record, content: { application/json: { schema: { $ref: '#/components/schemas/GrantRecord' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
   /v1/app-state/user/{key}:
     get:
       operationId: getUserAppState
@@ -982,6 +1025,11 @@ components:
       in: path
       required: true
       schema: { type: string, enum: [user, project] }
+    GrantId:
+      name: grant_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/GrantId' }
     AppStateKey:
       name: key
       in: path
@@ -1497,6 +1545,22 @@ components:
       additionalProperties: false
       required: [content, expected_version]
       properties: { content: { type: string }, expected_version: { type: integer, minimum: 0 } }
+    GrantKind:
+      $ref: './schemas/user-grants.json#/$defs/GrantKind'
+    GrantId:
+      $ref: './schemas/user-grants.json#/$defs/GrantId'
+    GrantSubject:
+      $ref: './schemas/user-grants.json#/$defs/GrantSubject'
+    GrantDigest:
+      $ref: './schemas/user-grants.json#/$defs/GrantDigest'
+    GrantApproval:
+      $ref: './schemas/user-grants.json#/$defs/GrantApproval'
+    GrantStatus:
+      $ref: './schemas/user-grants.json#/$defs/GrantStatus'
+    GrantRecord:
+      $ref: './schemas/user-grants.json#/$defs/GrantRecord'
+    GrantList:
+      $ref: './schemas/user-grants.json#/$defs/GrantList'
     AppStateResource:
       $ref: './schemas/app-state.json'
     UpdateAppState:

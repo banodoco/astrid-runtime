@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "GrantKind": {
+      "type": "string",
+      "enum": [
+        "pack",
+        "model",
+        "node"
+      ]
+    },
+    "GrantId": {
+      "type": "string",
+      "pattern": "^(pack|model|node)-[0-9a-f]{24}$"
+    },
+    "GrantSubject": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 96
+    },
+    "GrantDigest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "GrantApproval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "subject",
+        "digest"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/GrantKind"
+        },
+        "subject": {
+          "$ref": "#/$defs/GrantSubject"
+        },
+        "digest": {
+          "$ref": "#/$defs/GrantDigest"
+        }
+      }
+    },
+    "GrantStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grant_id",
+        "state",
+        "authorized",
+        "generation"
+      ],
+      "properties": {
+        "grant_id": {
+          "$ref": "#/$defs/GrantId"
+        },
+        "state": {
+          "enum": [
+            "absent",
+            "approved",
+            "revoked"
+          ]
+        },
+        "authorized": {
+          "type": "boolean"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "state": {
+              "const": "absent"
+            },
+            "authorized": {
+              "const": false
+            },
+            "generation": {
+              "const": 0
+            }
+          }
+        },
+        {
+          "properties": {
+            "state": {
+              "const": "approved"
+            },
+            "authorized": {
+              "const": true
+            },
+            "generation": {
+              "minimum": 1
+            }
+          }
+        },
+        {
+          "properties": {
+            "state": {
+              "const": "revoked"
+            },
+            "authorized": {
+              "const": false
+            },
+            "generation": {
+              "minimum": 1
+            }
+          }
+        }
+      ]
+    },
+    "GrantRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grant_id",
+        "kind",
+        "subject",
+        "digest",
+        "state",
+        "generation",
+        "approved_at",
+        "revoked_at"
+      ],
+      "properties": {
+        "grant_id": {
+          "$ref": "#/$defs/GrantId"
+        },
+        "kind": {
+          "$ref": "#/$defs/GrantKind"
+        },
+        "subject": {
+          "$ref": "#/$defs/GrantSubject"
+        },
+        "digest": {
+          "$ref": "#/$defs/GrantDigest"
+        },
+        "state": {
+          "enum": [
+            "approved",
+            "revoked"
+          ]
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "approved_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revoked_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "GrantList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "items"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GrantRecord"
+          }
+        }
+      }
+    }
+  }
+}
