@@ -424,20 +424,20 @@ def test_generated_python_client_grant_lifecycle(tmp_path):
         client = WorkspaceClient(daemon.endpoint, alice)
         other = WorkspaceClient(daemon.endpoint, bob)
         subject = "exact & + café /"
-        assert client.grant_status("model", subject, DIGEST).state == "absent"
+        assert client.get_grant_status("model", subject, DIGEST).state == "absent"
         approved = client.approve_grant("model", subject, DIGEST, "a")
         assert client.list_grants("model") == [approved]
         assert other.list_grants() == []
-        assert client.grant_status("model", subject, DIGEST).generation == 1
+        assert client.get_grant_status("model", subject, DIGEST).generation == 1
         with pytest.raises(ApiError):
             other.revoke_grant(approved.grant_id, "r")
         revoked = client.revoke_grant(approved.grant_id, "r")
         assert revoked.state == "revoked"
         assert client.approve_grant("model", subject, DIGEST, "a") == approved
-        assert not client.grant_status("model", subject, DIGEST).authorized
+        assert not client.get_grant_status("model", subject, DIGEST).authorized
         renewed = client.reapprove_grant(approved.grant_id, "re")
         assert renewed.generation == 2
-        assert client.grant_status("model", subject, DIGEST).authorized
-        assert other.grant_status("model", subject, DIGEST).state == "absent"
+        assert client.get_grant_status("model", subject, DIGEST).authorized
+        assert other.get_grant_status("model", subject, DIGEST).state == "absent"
     finally:
         daemon.stop()

@@ -876,7 +876,7 @@ class WorkspaceClient:
             raise ApiError(0, "invalid_response", "invalid grant list")
         return [GrantRecord.from_json(item) for item in value["items"]]
 
-    def grant_status(self, kind: GrantKind, subject: str, digest: str) -> GrantStatus:
+    def get_grant_status(self, kind: GrantKind, subject: str, digest: str) -> GrantStatus:
         query = urlencode({"kind": kind, "subject": subject, "digest": digest})
         return GrantStatus.from_json(self._json(self._request("GET", "/v1/grants/status?" + query)[2]))
 
