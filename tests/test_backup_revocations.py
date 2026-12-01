@@ -55,7 +55,7 @@ def test_backup_revocation_replay_is_automatic_actor_scoped_and_repeatable(tmp_p
                 assert not status(restored)["authorized"]
                 with pytest.raises(ConflictError):
                     approve(restored, "implicit-reapproval")
-                explicit = restored.reapprove_grant(first["grant_id"], "explicit", identity=ALICE)
+                explicit = restored.reapprove_grant(first["grant_id"], "explicit-" + str(index), identity=ALICE)
                 assert explicit["generation"] == 2 and status(restored)["authorized"]
                 assert restored.apply_revocations(stale_export, "stale", identity=ALICE) == {
                     "applied": 0, "ignored_newer": 1,
@@ -89,7 +89,11 @@ def test_backup_revocation_legacy_managed_source_and_newer_revoked_generation(tm
                 if backup == approval_backup:
                     assert restored.reapprove_grant(first["grant_id"], "renew", identity=ALICE) == renewed
                     assert not status(restored)["authorized"]
-                assert restored.reapprove_grant(first["grant_id"], "renew-new", identity=ALICE)["generation"] == 3
+                else:
+                    with pytest.raises(ConflictError, match="historical reapproval receipt"):
+                        restored.reapprove_grant(first["grant_id"], "renew", identity=ALICE)
+                    assert not status(restored)["authorized"]
+                assert restored.reapprove_grant(first["grant_id"], "renew-new-" + str(index), identity=ALICE)["generation"] == 3
 
 
 def test_backup_revocation_imported_tombstone_and_newer_approval(tmp_path):
@@ -290,3 +294,40 @@ def test_backup_revocation_prejournal_live_ledger_floor_is_retained(tmp_path, re
         verify_restore_candidate(candidate)
         with closing(RuntimeService(candidate, support_root=support)) as restored:
             assert not status(restored)["authorized"] and status(restored)["generation"] == 1
+
+
+@pytest.mark.parametrize("noop", [False, True])
+def test_backup_revocation_reapproval_retry_without_sqlite_receipt_cannot_reauthorize(tmp_path, noop):
+    original, support = managed(tmp_path)
+    early = tmp_path / "early"
+    destination = tmp_path / "restored"
+    with closing(original):
+        first = approve(original, "approve")
+        bob = approve(original, "approve", BOB)
+        if not noop:
+            original.revoke_grant(first["grant_id"], "revoke-first", identity=ALICE)
+        original.backup(early)
+        renewed = original.reapprove_grant(first["grant_id"], "lost-receipt", identity=ALICE)
+        original.revoke_grant(first["grant_id"], "revoke-later", identity=ALICE)
+        original.restore(early, destination)
+        verify_restore_candidate(destination, revocation_support_root=support)
+    with closing(RuntimeService(destination, support_root=support)) as restored:
+        assert restored.store.conn.execute(
+            "SELECT count(*) FROM command_idempotency WHERE command_kind='grant.reapprove' AND idempotency_key='lost-receipt'"
+        ).fetchone()[0] == 0
+        assert status(restored)["generation"] == renewed["generation"]
+        assert not status(restored)["authorized"]
+        with pytest.raises(ConflictError, match="historical reapproval receipt"):
+            restored.reapprove_grant(first["grant_id"], "lost-receipt", identity=ALICE)
+        assert not status(restored)["authorized"]
+        assert status(restored)["generation"] == renewed["generation"]
+        assert restored.store.conn.execute(
+            "SELECT count(*) FROM command_idempotency WHERE command_kind='grant.reapprove' AND idempotency_key='lost-receipt'"
+        ).fetchone()[0] == 0
+        # The durable retry fence is actor- and kind-scoped.
+        assert restored.reapprove_grant(bob["grant_id"], "lost-receipt", identity=BOB)["state"] == "approved"
+        model = restored.approve_grant("model", "pack", DIGEST, "approve", identity=ALICE)
+        assert restored.reapprove_grant(model["grant_id"], "lost-receipt", identity=ALICE)["state"] == "approved"
+        explicit = restored.reapprove_grant(first["grant_id"], "explicit-new", identity=ALICE)
+        assert explicit["generation"] == renewed["generation"] + 1
+        assert status(restored)["authorized"]

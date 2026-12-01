@@ -5190,6 +5190,17 @@ class RuntimeService:
             self._observe_grant_journal(record_revocations(
                 self.support_root, self.realm["id"], {actor: entries}, **self._journal_floor()))
 
+    def _record_grant_reapproval(self, actor, kind, grant_id, idempotency_key, *,
+                                 prior_revocation=None, require_new):
+        if self.support_root is not None:
+            from .revocation_journal import record_revocations
+            retry_digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
+            self._observe_grant_journal(record_revocations(
+                self.support_root, self.realm["id"],
+                {actor: [prior_revocation]} if prior_revocation is not None else {},
+                reapproval=(actor, kind, retry_digest, grant_id, require_new),
+                **self._journal_floor()))
+
     def _seed_grant_revocation_journal(self, *, initialize=False):
         """Retain known pre-journal revocations before a managed backup/restore."""
         if self.support_root is None:
@@ -5358,7 +5369,9 @@ class RuntimeService:
         request_hash = hashlib.sha256(canonical_json({"owner": actor, "grant_id": grant_id}).encode()).hexdigest()
         replay = self._command_replay(command, aggregate_id, idempotency_key, request_hash)
         if replay is not None:
-            if not reapprove:
+            if reapprove:
+                self._record_grant_reapproval(actor, kind, grant_id, idempotency_key, require_new=False)
+            else:
                 self._record_grant_revocations(actor, [self._revocation_entry(replay)])
             return replay
         current, document = self._grant_document(kind, identity)
@@ -5377,8 +5390,12 @@ class RuntimeService:
         receipt = self._command_record(command, aggregate_id, idempotency_key, request_hash, result)
         if not reapprove:
             self._record_grant_revocations(actor, [self._revocation_entry(result)])
-        elif prior_revocation is not None:
-            self._record_grant_revocations(actor, [prior_revocation])
+        else:
+            # The journal lock fences the retry identity even when SQLite's
+            # original receipt was not present in the restored database.
+            # Refusal here rolls back the ledger change and its new receipt.
+            self._record_grant_reapproval(actor, kind, grant_id, idempotency_key,
+                                          prior_revocation=prior_revocation, require_new=True)
         return receipt
 
     def export_revocations(self, *, identity):

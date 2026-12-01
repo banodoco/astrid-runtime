@@ -2,7 +2,9 @@
 
 The support root and its journal integrity key are operator custody, not
 part of a realm restore or backup-authentication key rotation. Keep only the highest revoked generation for each
-realm/actor/exact grant; a later approval never erases that evidence. The
+realm/actor/exact grant; a later approval never erases that evidence. Retain
+hashed reapproval retry identities so a rolled-back command receipt cannot
+turn a historical request into a new approval. The
 atomic file and its persistent lock must survive realm replacement together.
 """
 
@@ -73,7 +75,7 @@ def _validate(payload):
         raise ConflictError("invalid revocation journal format")
     for realm_id, snapshot in payload["realms"].items():
         if (not isinstance(realm_id, str) or not realm_id or not isinstance(snapshot, dict)
-                or set(snapshot) != {"sequence", "actors"}
+                or set(snapshot) not in ({"sequence", "actors"}, {"sequence", "actors", "reapprovals"})
                 or type(snapshot["sequence"]) is not int or snapshot["sequence"] < 0
                 or not isinstance(snapshot["actors"], dict)):
             raise ConflictError("invalid revocation journal realm")
@@ -83,6 +85,20 @@ def _validate(payload):
             for grant_id, entry in grants.items():
                 if _entry(entry)["grant_id"] != grant_id:
                     raise ConflictError("revocation journal entry key mismatch")
+        retries = snapshot.get("reapprovals", {})
+        if not isinstance(retries, dict):
+            raise ConflictError("invalid revocation journal reapproval identities")
+        for actor, kinds in retries.items():
+            if not isinstance(actor, str) or not actor or not isinstance(kinds, dict):
+                raise ConflictError("invalid revocation journal reapproval actor")
+            for kind, keys in kinds.items():
+                if kind not in ("pack", "model", "node") or not isinstance(keys, dict):
+                    raise ConflictError("invalid revocation journal reapproval kind")
+                for digest, grant_id in keys.items():
+                    if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                            or not isinstance(grant_id, str)
+                            or not re.fullmatch(kind + r"-[0-9a-f]{24}", grant_id)):
+                        raise ConflictError("invalid revocation journal reapproval identity")
 
 
 def _mac(payload, key):
@@ -185,7 +201,8 @@ def read_revocations(support_root, realm_id, *, required_sequence=None, required
             os.close(fd)
 
 
-def record_revocations(support_root, realm_id, additions, *, required_sequence=None, required_key_id=None):
+def record_revocations(support_root, realm_id, additions, *, required_sequence=None, required_key_id=None,
+                       reapproval=None):
     """Merge a validated actor->entries batch before the realm transaction commits."""
     root = absolute_path(support_root)
     path = root / LOCK_NAME
@@ -226,6 +243,17 @@ def record_revocations(support_root, realm_id, additions, *, required_sequence=N
                     if prior is None or prior["generation"] < entry["generation"]:
                         grants[entry["grant_id"]] = entry
                         changed = True
+            if reapproval is not None:
+                actor, kind, retry_digest, grant_id, require_new = reapproval
+                keys = snapshot.setdefault("reapprovals", {}).setdefault(actor, {}).setdefault(kind, {})
+                if retry_digest in keys:
+                    if keys[retry_digest] != grant_id:
+                        raise ConflictError("idempotency key already used for a different reapproval")
+                    if require_new:
+                        raise ConflictError("historical reapproval receipt is unavailable after restore; explicit reapproval requires a fresh key")
+                else:
+                    keys[retry_digest] = grant_id
+                    changed = True
             if changed:
                 snapshot["sequence"] += 1
             _validate(payload)
