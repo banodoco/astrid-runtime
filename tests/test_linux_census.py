@@ -77,6 +77,8 @@ def _census_fixture(monkeypatch, observations, final_pids=None):
 
     def read(root, pid, boot):
         assert boot == BOOT
+        if pid not in rows:
+            return None  # A newly enumerated PID can vanish before its read.
         value = next(rows[pid])
         if isinstance(value, Exception):
             raise value
@@ -305,6 +307,8 @@ def _topology_fixture(monkeypatch, observations, scopes=None):
     rows = {pid: iter(values) for pid, values in observations.items()}
 
     def read(root, pid):
+        if pid not in rows:
+            raise FileNotFoundError(pid)
         value = next(rows[pid])
         if isinstance(value, Exception):
             raise value
@@ -640,3 +644,321 @@ if __name__ == "__main__":
     if sys.argv[1:] != ["--strict-native-witness"]:
         raise SystemExit("usage: python -m tests.test_linux_census --strict-native-witness")
     _require_strict_native_unequal_owner_witness()
+
+
+@pytest.mark.parametrize("kind", ["live", "exited"])
+@pytest.mark.parametrize("during_read", [False, True])
+def test_disappeared_row_retains_only_qualified_historical_topology(monkeypatch, kind, during_read):
+    parent = _record(20, 0, 100)
+    child = _record(21, 20, 101, kind)
+    sample = ("101", 20, 20, 20, kind)
+    _census_fixture(monkeypatch, {20: [parent, parent],
+                                 21: [child, None if during_read else child]}, final_pids={20})
+    _topology_fixture(monkeypatch, {20: [("100", 0, 20, 20, "live")] * 2,
+                                  21: [sample, FileNotFoundError() if during_read else sample]})
+    monkeypatch.setattr(linux, "_read_observation_clock", lambda root: _clock())
+    observed = process_binding.census(include_topology=True)
+    assert observed.status == "partial"
+    assert observed.unknown == {21: "process disappeared during census"}
+    assert 21 not in observed.live
+    assert observed.exited == ({21: child[0]["birth_id"]} if kind == "exited" and not during_read else {})
+    assert observed.topology[21] == {
+        "pid": 21, "parent_pid": 20, "process_group": 20, "session_id": 20,
+        "start_ticks": "101", "kind": kind, "observation": "before-disappearance",
+    }
+    assert observed.topology_clock == {"boot_id": BOOT, "pidns_inode": 7, **_clock()}
+    assert "uid" not in observed.topology[21] and "birth_id" not in observed.topology[21]
+
+
+@pytest.mark.parametrize("fault", ["missing-first", "birth", "uid", "topology", "read-error", "denied-stat", "scope"])
+def test_disappearance_never_restores_contradictory_or_unobserved_evidence(monkeypatch, fault):
+    parent = _record(20, 0, 100)
+    child = _record(21, 20, 101)
+    sample = ("101", 20, 20, 20, "live")
+    second = child
+    if fault == "birth":
+        second = _record(21, 20, 102)
+    elif fault == "uid":
+        second = ({**child[0], "uid": 502}, child[1], child[2])
+    elif fault == "read-error":
+        second = OSError("intervening observation unavailable")
+    observations = [None] if fault == "missing-first" else [child, second]
+    topology = [sample, ("101", 1, 20, 20, "live") if fault == "topology" else
+                PermissionError("stat denied") if fault == "denied-stat" else sample]
+    _census_fixture(monkeypatch, {20: [parent, parent], 21: observations}, final_pids={20})
+    scopes = [{"boot_id": BOOT, "pidns_inode": 7},
+              {"boot_id": BOOT, "pidns_inode": 8 if fault == "scope" else 7}]
+    _topology_fixture(monkeypatch, {20: [("100", 0, 20, 20, "live")] * 2, 21: topology}, scopes)
+    monkeypatch.setattr(linux, "_read_observation_clock", lambda root: _clock())
+    observed = process_binding.census(include_topology=True)
+    assert observed.status == "partial"
+    assert observed.unknown[21] == "process disappeared during census"
+    assert 21 not in observed.topology and 21 not in observed.live and 21 not in observed.exited
+    if fault == "scope":
+        assert observed.topology_scope is None and observed.topology_clock is None
+
+
+@pytest.mark.parametrize("fault", ["missing", "changed", "nonzero"])
+def test_historical_topology_cannot_supply_missing_clock_provenance(monkeypatch, fault):
+    parent = _record(20, 0, 100)
+    child = _record(21, 20, 101)
+    _census_fixture(monkeypatch, {20: [parent, parent], 21: [child, child]}, final_pids={20})
+    _topology_fixture(monkeypatch, {20: [("100", 0, 20, 20, "live")] * 2,
+                                  21: [("101", 20, 20, 20, "live")] * 2})
+    samples = iter([OSError("no clock")] if fault == "missing" else
+                   [_clock(), {**_clock(), "time_ns_inode": 43}] if fault == "changed" else [_clock(-1)])
+    def read(root):
+        sample = next(samples)
+        if isinstance(sample, Exception):
+            raise sample
+        return sample
+    monkeypatch.setattr(linux, "_read_observation_clock", read)
+    observed = process_binding.census(include_topology=True)
+    assert observed.status == "partial" and 21 in observed.unknown
+    assert observed.topology[21]["observation"] == "before-disappearance"
+    assert observed.topology_clock is None
+    assert 21 not in observed.live and 21 not in observed.exited
+
+
+def _appeared_fixture(monkeypatch, *, kind="live", fault=None):
+    parent = _record(20, 0, 100)
+    child = _record(21, 20, 101, kind)
+    sample = ("101", 20, 20, 20, kind)
+    parent_reads = [parent] * 4
+    child_reads = [child, child]
+    child_topology = [sample]
+    scans = [{20}, {20, 21}, {20, 21}]
+    if fault == "parent-reused":
+        parent_reads[-1] = _record(20, 0, 200)
+    elif fault == "parent-absent":
+        parent_reads[2:] = [None]
+    elif fault == "child-reused":
+        child_reads[-1] = _record(21, 20, 200)
+    elif fault == "child-reparented":
+        child_reads[-1] = _record(21, 1, 101)
+    elif fault == "intervening-topology":
+        child_topology = [("101", 1, 20, 20, kind)]
+    elif fault == "opaque":
+        child_reads = [None]
+        child_topology = [FileNotFoundError()]
+    elif fault == "identity-denied":
+        child_reads = [linux._CensusIdentityUnavailable(
+            "Linux PID namespace observation unavailable", stat_observations=(sample,))]
+        child_topology *= 2
+    elif fault == "further-arrival":
+        scans[-1] = {20, 21, 22}
+    elif fault == "disappeared":
+        scans[-1] = {20}
+    _census_fixture(monkeypatch, {20: parent_reads, 21: child_reads})
+    scans = iter(scans)
+    monkeypatch.setattr(linux, "_census_pids", lambda root: next(scans))
+    _topology_fixture(monkeypatch, {20: [("100", 0, 20, 20, "live")] * 2, 21: child_topology})
+    monkeypatch.setattr(linux, "_read_observation_clock", lambda root: _clock())
+    def no_authority(*args, **kwargs):
+        pytest.fail("census attempted native authority")
+    monkeypatch.setattr(platform, "pidfd_open", no_authority)
+    monkeypatch.setattr(platform, "pidfd_send_signal", no_authority)
+    monkeypatch.setattr(os, "kill", no_authority)
+    return parent, child
+
+
+@pytest.mark.parametrize("kind", ["live", "exited"])
+def test_appeared_row_is_observed_with_fresh_parent_and_clock(monkeypatch, kind):
+    parent, child = _appeared_fixture(monkeypatch, kind=kind)
+    observed = process_binding.census(include_topology=True)
+    assert observed.status == "complete" and observed.failure is None
+    assert observed.unknown == {} and observed.unverified_parents == ()
+    assert observed.live == ({20: parent[0], 21: child[0]} if kind == "live" else {20: parent[0]})
+    assert observed.exited == ({21: child[0]["birth_id"]} if kind == "exited" else {})
+    assert observed.topology[21]["observation"] == "appeared"
+    assert observed.topology_clock == {"boot_id": BOOT, "pidns_inode": 7, **_clock()}
+    assert "uid" not in observed.topology[21] and "birth_id" not in observed.topology[21]
+
+
+@pytest.mark.parametrize("fault", ["parent-reused", "parent-absent"])
+def test_appeared_child_cannot_claim_an_unverified_parent(monkeypatch, fault):
+    _, child = _appeared_fixture(monkeypatch, fault=fault)
+    observed = process_binding.census(include_topology=True)
+    assert observed.live[21] == child[0]
+    assert observed.unverified_parents == (21,)
+    assert observed.status == "partial" and observed.failure
+
+
+@pytest.mark.parametrize("fault", ["child-reused", "child-reparented", "intervening-topology", "opaque"])
+def test_appeared_row_refuses_missing_or_contradictory_evidence(monkeypatch, fault):
+    _appeared_fixture(monkeypatch, fault=fault)
+    observed = process_binding.census(include_topology=True)
+    assert observed.unknown == {21: "process appeared during census"}
+    assert 21 not in observed.live and 21 not in observed.exited and 21 not in observed.topology
+    assert observed.status == "partial"
+
+
+def test_appeared_row_with_denied_identity_remains_negative_only(monkeypatch):
+    _appeared_fixture(monkeypatch, fault="identity-denied")
+    observed = process_binding.census(include_topology=True)
+    assert observed.unknown == {21: "Linux PID namespace observation unavailable"}
+    assert observed.topology[21]["observation"] == "appeared"
+    assert 21 not in observed.live and 21 not in observed.exited
+    assert observed.status == "partial"
+
+
+def test_appeared_pass_is_bounded_and_further_arrivals_stay_opaque(monkeypatch):
+    _appeared_fixture(monkeypatch, fault="further-arrival")
+    observed = process_binding.census(include_topology=True)
+    assert 21 in observed.live
+    assert observed.unknown == {22: "process appeared during census"}
+    assert 22 not in observed.live and 22 not in observed.exited and 22 not in observed.topology
+    assert observed.status == "partial"
+
+
+def test_appeared_then_disappeared_row_is_never_reported_live(monkeypatch):
+    _appeared_fixture(monkeypatch, fault="disappeared")
+    observed = process_binding.census(include_topology=True)
+    assert observed.unknown == {21: "process disappeared during census"}
+    assert observed.topology[21]["observation"] == "before-disappearance"
+    assert 21 not in observed.live and 21 not in observed.exited
+    assert observed.status == "partial"
+
+
+@pytest.mark.parametrize("during_identity", [False, True])
+def test_natural_exit_preserves_historical_topology_without_creating_a_witness(monkeypatch, during_identity):
+    parent = _record(20, 0, 100)
+    child = _record(21, 20, 101)
+    zombie = _record(21, 20, 101, "exited")
+    _census_fixture(monkeypatch, {20: [parent, parent],
+                                 21: [child, zombie if during_identity else child]}, final_pids={20})
+    _topology_fixture(monkeypatch, {20: [("100", 0, 20, 20, "live")] * 2,
+                                  21: [("101", 20, 20, 20, "live"), ("101", 20, 20, 20, "exited")]})
+    monkeypatch.setattr(linux, "_read_observation_clock", lambda root: _clock())
+    observed = process_binding.census(include_topology=True)
+    assert observed.unknown == {21: "process disappeared during census"}
+    assert observed.topology[21]["observation"] == "before-disappearance"
+    assert observed.topology[21]["kind"] == "live"
+    assert 21 not in observed.live and 21 not in observed.exited
+    assert observed.status == "partial"
+
+
+def test_a_zombie_becoming_live_is_not_a_natural_exit(monkeypatch):
+    parent = _record(20, 0, 100)
+    child = _record(21, 20, 101)
+    zombie = _record(21, 20, 101, "exited")
+    _census_fixture(monkeypatch, {20: [parent, parent], 21: [zombie, child]}, final_pids={20})
+    _topology_fixture(monkeypatch, {20: [("100", 0, 20, 20, "live")] * 2,
+                                  21: [("101", 20, 20, 20, "exited"), ("101", 20, 20, 20, "live")]})
+    observed = process_binding.census(include_topology=True)
+    assert observed.unknown == {21: "process disappeared during census"}
+    assert 21 not in observed.topology and 21 not in observed.live and 21 not in observed.exited
+
+
+@requires_linux_procfs_census
+@pytest.mark.parametrize("change", ["appeared", "disappeared", "exited-during-read"])
+def test_native_churn_keeps_observation_provenance(monkeypatch, change):
+    child = None
+    seen = []
+    original_pids = linux._census_pids
+    original_record = linux._read_census_record
+    first_child_read = True
+    def spawn():
+        return subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+    def scan(root):
+        nonlocal child
+        seen.append(True)
+        if len(seen) == 2:
+            if change == "appeared":
+                child = spawn()
+            else:
+                if child.stdin is not None and not child.stdin.closed:
+                    child.stdin.close()
+                child.wait(timeout=5)
+        return original_pids(root)
+    def read(root, pid, boot):
+        nonlocal first_child_read
+        record = original_record(root, pid, boot)
+        if change == "exited-during-read" and child is not None and pid == child.pid and first_child_read:
+            first_child_read = False
+            child.stdin.close()
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        return record
+    try:
+        if change != "appeared":
+            child = spawn()
+        monkeypatch.setattr(linux, "_census_pids", scan)
+        monkeypatch.setattr(linux, "_read_census_record", read)
+        observed = process_binding.census(include_topology=True)
+        assert child is not None
+        if change == "appeared":
+            assert observed.live[child.pid] == platform.process_identity(child.pid)
+            assert observed.topology[child.pid]["observation"] == "appeared"
+            assert child.pid not in observed.unverified_parents
+            assert len(seen) == 3
+        else:
+            assert observed.unknown[child.pid] == "process disappeared during census"
+            assert observed.topology[child.pid]["observation"] == "before-disappearance"
+            assert child.pid not in observed.live and child.pid not in observed.exited
+        assert observed.topology_scope is not None
+        assert observed.topology_clock == process_binding.observation_clock()
+    finally:
+        if child is not None:
+            if child.stdin is not None and not child.stdin.closed:
+                child.stdin.close()
+            child.wait(timeout=5)
+
+
+def test_live_to_zombie_transition_keeps_negative_evidence_while_still_visible(monkeypatch):
+    parent = _record(20, 0, 100)
+    child = _record(21, 20, 101)
+    zombie = _record(21, 20, 101, "exited")
+    _census_fixture(monkeypatch, {20: [parent, parent], 21: [child, zombie]})
+    _topology_fixture(monkeypatch, {20: [("100", 0, 20, 20, "live")] * 2,
+                                  21: [("101", 20, 20, 20, "live"), ("101", 20, 20, 20, "exited")]})
+    monkeypatch.setattr(linux, "_read_observation_clock", lambda root: _clock())
+    observed = process_binding.census(include_topology=True)
+    assert observed.status == "partial" and 21 in observed.unknown
+    assert observed.topology[21] == {
+        "pid": 21, "parent_pid": 20, "process_group": 20, "session_id": 20,
+        "start_ticks": "101", "kind": "live", "observation": "before-exit",
+    }
+    assert 21 not in observed.live and 21 not in observed.exited
+    assert observed.topology_clock == {"boot_id": BOOT, "pidns_inode": 7, **_clock()}
+
+
+@pytest.mark.parametrize("fault", ["boot", "pidns", "clock"])
+def test_appeared_pass_validates_provenance_after_its_last_read(monkeypatch, fault):
+    _appeared_fixture(monkeypatch)
+    if fault == "boot":
+        samples = iter([BOOT, "changed-boot"])
+        monkeypatch.setattr(linux, "_census_boot", lambda root: next(samples))
+    elif fault == "pidns":
+        samples = iter([{"boot_id": BOOT, "pidns_inode": 7}, {"boot_id": BOOT, "pidns_inode": 8}])
+        monkeypatch.setattr(linux, "_census_topology_scope", lambda root, boot: next(samples))
+    else:
+        samples = iter([_clock(), {**_clock(), "time_ns_inode": 43}])
+        monkeypatch.setattr(linux, "_read_observation_clock", lambda root: next(samples))
+    observed = process_binding.census(include_topology=True)
+    assert observed.topology_clock is None
+    if fault == "boot":
+        assert observed.status == "unavailable" and observed.failure
+        assert not observed.live and not observed.exited and not observed.topology
+    elif fault == "pidns":
+        assert observed.topology_scope is None and not observed.topology
+    else:
+        assert observed.topology[21]["observation"] == "appeared"
+
+
+@pytest.mark.parametrize("gone", [False, True])
+@pytest.mark.parametrize("second_read", [False, True])
+def test_exit_before_first_identity_read_retains_only_the_observed_z_evidence(monkeypatch, gone, second_read):
+    parent = _record(20, 0, 100)
+    zombie = _record(21, 20, 101, "exited")
+    _census_fixture(monkeypatch, {20: [parent, parent], 21: [zombie, zombie if second_read else None]},
+                    final_pids={20} if gone else {20, 21})
+    _topology_fixture(monkeypatch, {20: [("100", 0, 20, 20, "live")] * 2,
+                                  21: [("101", 20, 20, 20, "live"), ("101", 20, 20, 20, "exited")]})
+    monkeypatch.setattr(linux, "_read_observation_clock", lambda root: _clock())
+    observed = process_binding.census(include_topology=True)
+    assert observed.topology[21]["kind"] == "exited"
+    assert observed.topology[21]["observation"] == ("before-disappearance" if gone else "after-exit")
+    assert 21 not in observed.live
+    assert observed.exited == ({21: zombie[0]["birth_id"]} if second_read else {})
+    assert (21 in observed.unknown) is (gone or not second_read)
+    assert "uid" not in observed.topology[21] and "birth_id" not in observed.topology[21]
