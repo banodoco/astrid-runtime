@@ -1040,3 +1040,120 @@ def test_contradictory_arrival_cannot_exclude_private_group_observation(monkeypa
     assert 21 in result.unknown and 21 not in result.topology
     with pytest.raises(groups.CleanupUncertainError):
         groups.verify_tree_absent(process)
+
+
+_PARENT_RECHECK_CLOCK={'boot_id':BOOT,'pidns_inode':7,'time_ns_inode':42,'boottime_offset_ns':0,'clock_ticks_per_second':100}
+
+def _parent_recheck_fixture(monkeypatch,tmp_path,appeared,gone,mode='error-before'):
+    for pid in [21,22]:
+        path=tmp_path/str(pid);path.mkdir();(path/'ns').mkdir();(path/'ns/pid').touch()
+        (path/'status').write_bytes(b'Uid: 501 501 501 501\n')
+    a=('101',20,20,20,'live');b=('101',20,150,20,'live')
+    tail={'stable-old':[a,a,a,a],'error-before':[a,b],'error-after':[a,a,a,b],'changed-between':[b,b,a,a],'stable-new':[b,b,b,b]}[mode]
+    parent_samples=iter([a]*(6 if appeared else 8)+tail)
+    native_topology=linux._read_census_topology;native_record=linux._read_census_record
+    sentinel=({'pid':20,'uid':501,'parent_pid':0,'process_group':20,'session_id':20,'birth_id':platform.linux_birth_id('100',boot_id=BOOT,pidns_inode=7)},'live','100')
+    scans=iter([{20} if appeared else {20,21},{20,21,22},{20,22} if gone else {20,21,22}])
+    observed=[]
+    def stat(directory,pid):
+        value=next(parent_samples) if pid==21 else ('102',21,20,20,'live')
+        observed.append((pid,value));return value
+    monkeypatch.setattr(linux,'_proc_root',lambda:tmp_path)
+    monkeypatch.setattr(linux,'_census_boot',lambda root:BOOT)
+    monkeypatch.setattr(linux,'_census_pids',lambda root:next(scans))
+    monkeypatch.setattr(linux,'_census_topology_scope',lambda root,boot:{'boot_id':BOOT,'pidns_inode':7})
+    monkeypatch.setattr(linux,'_read_observation_clock',lambda root:{k:v for k,v in _PARENT_RECHECK_CLOCK.items() if k not in ('boot_id','pidns_inode')})
+    monkeypatch.setattr(linux,'_read_census_stat',stat)
+    monkeypatch.setattr(linux,'_read_census_record',lambda root,pid,boot:sentinel if pid==20 else native_record(root,pid,boot))
+    monkeypatch.setattr(linux,'_read_census_topology',lambda root,pid:('100',0,20,20,'live') if pid==20 else native_topology(root,pid))
+    result=process_binding.census(include_topology=True)
+    with pytest.raises(StopIteration):next(parent_samples)
+    print('PARENT_CONTRADICTION',{'appeared':appeared,'gone':gone,'mode':mode,'unknown':result.unknown,'live':result.live,'topology':result.topology,'unverified':result.unverified_parents,'samples':observed},flush=True)
+    return result
+
+@pytest.mark.parametrize('mode',['error-before','error-after','changed-between','stable-new'])
+@pytest.mark.parametrize('appeared',[False,True],ids=['initial-parent','appeared-parent'])
+@pytest.mark.parametrize('gone',[False,True],ids=['visible','disappeared'])
+def test_parent_bracket_contradiction_stays_opaque(monkeypatch,tmp_path,appeared,gone,mode):
+    result=_parent_recheck_fixture(monkeypatch,tmp_path,appeared,gone,mode)
+    assert 21 in result.unknown
+    assert 21 not in result.topology and 21 not in result.live and 21 not in result.exited
+
+@pytest.mark.parametrize('mode',['error-before','error-after','changed-between','stable-new'])
+@pytest.mark.parametrize('appeared',[False,True],ids=['initial-parent','appeared-parent'])
+@pytest.mark.integration
+def test_disappeared_parent_contradiction_cannot_prove_absence(monkeypatch,tmp_path,appeared,mode):
+    from astrid.core.execution import process_group as groups,custody_broker
+    result=_parent_recheck_fixture(monkeypatch,tmp_path,appeared,True,mode)
+    def snapshot():
+        value=groups._Census({pid:groups._ProcessInfo(pid,row['parent_pid'],row['process_group'],row['birth_id'],uid=row['uid'],session=row['session_id']) for pid,row in result.live.items()})
+        for key in ['unknown','topology','exited']:setattr(value,key,dict(getattr(result,key)))
+        value.topology_scope=dict(result.topology_scope);value.topology_clock=dict(result.topology_clock)
+        value.unverified_parents=frozenset(result.unverified_parents);value.status=result.status;value.failure=result.failure
+        return value
+    birth=platform.linux_birth_id('150',boot_id=BOOT,pidns_inode=7)
+    owner=custody_broker.ProcessCustody(scope_root=tmp_path/'owner')
+    process=SimpleNamespace(pid=150,returncode=0,poll=lambda:0,_astrid_process_birth=birth,_astrid_process_group_id=150,_astrid_tree_members={150:birth},_astrid_custody=owner)
+    owner.process=process;owner._handles[150]=(birth,object());owner._linux_birth_clocks={(150,birth):dict(_PARENT_RECHECK_CLOCK)}
+    monkeypatch.setattr(groups,'_process_snapshot',snapshot)
+    monkeypatch.setattr(owner,'signal',lambda *a,**k:pytest.fail('unexpected signal'))
+    with pytest.raises(groups.CleanupUncertainError):groups.verify_tree_absent(process)
+
+@pytest.mark.parametrize('appeared',[False,True])
+@pytest.mark.parametrize('gone',[False,True])
+def test_consistent_parent_controls(monkeypatch,tmp_path,appeared,gone):
+    result=_parent_recheck_fixture(monkeypatch,tmp_path,appeared,gone,'stable-old')
+    assert 21 in result.topology
+    assert (21 in result.live) is not gone
+    assert (21 in result.unknown) is gone
+    if gone:assert result.topology[21]['observation']=='before-disappearance'
+
+
+@pytest.mark.parametrize("gone", [False, True])
+@pytest.mark.parametrize("consistent", [False, True])
+def test_parent_rechecks_are_compared_with_a_later_appeared_parent(monkeypatch, gone, consistent):
+    sentinel = _record(20, 0, 100)
+    parent = _record(24, 20, 101)
+    fresh = ({**parent[0], "process_group": 20 if consistent else 150}, *parent[1:])
+    child = _record(21, 24, 102)
+    # The child's fresh parent bracket is read before the higher-PID parent
+    # receives its own census observation. Later A/A cannot erase earlier B/B.
+    _census_fixture(monkeypatch, {20: [sentinel] * 4, 21: [child] * 2,
+                                 24: [fresh, fresh, parent, parent]})
+    scans = iter([{20}, {20, 21, 24}, {20, 21} if gone else {20, 21, 24}])
+    monkeypatch.setattr(linux, "_census_pids", lambda root: next(scans))
+    _topology_fixture(monkeypatch, {20: [("100", 0, 20, 20, "live")] * 2,
+                                  21: [("102", 24, 20, 20, "live")],
+                                  24: [("101", 20, 20, 20, "live")]})
+    monkeypatch.setattr(linux, "_read_observation_clock", lambda root: _clock())
+    result = process_binding.census(include_topology=True)
+    assert (24 in result.topology) is consistent
+    assert (24 in result.live) is (consistent and not gone)
+    assert (24 in result.unknown) is (not consistent or gone)
+    assert 24 not in result.exited
+    if not consistent:
+        assert 21 in result.unverified_parents
+
+
+@pytest.mark.parametrize("gone", [False, True])
+@pytest.mark.parametrize("consistent", [False, True])
+def test_parent_rechecks_preserve_or_refuse_identity_unavailable_evidence(monkeypatch, gone, consistent):
+    sentinel = _record(20, 0, 100)
+    parent = _record(21, 20, 101)
+    fresh = ({**parent[0], "process_group": 20 if consistent else 150}, *parent[1:])
+    sample = ("101", 20, 20, 20, "live")
+    child = _record(22, 21, 102)
+    _census_fixture(monkeypatch, {20: [sentinel] * 2,
+                                 21: [linux._CensusIdentityUnavailable(
+                                     "namespace denied", stat_observations=(sample,)), fresh, fresh],
+                                 22: [child] * 2})
+    scans = iter([{20, 21}, {20, 21, 22}, {20, 22} if gone else {20, 21, 22}])
+    monkeypatch.setattr(linux, "_census_pids", lambda root: next(scans))
+    _topology_fixture(monkeypatch, {20: [("100", 0, 20, 20, "live")] * 2,
+                                  21: [sample] * 2, 22: [("102", 21, 20, 20, "live")]})
+    monkeypatch.setattr(linux, "_read_observation_clock", lambda root: _clock())
+    result = process_binding.census(include_topology=True)
+    assert 21 in result.unknown and result.status == "partial"
+    assert (21 in result.topology) is consistent
+    assert 21 not in result.live and 21 not in result.exited
+    assert 22 in result.unverified_parents

@@ -802,6 +802,7 @@ def census(*, include_topology=False) -> LinuxCensus:
         final_pids = _census_pids(root)
         appeared = final_pids - pids
         appeared_parents = {}
+        parent_observations = {}
         observed_appeared = set()
         for pid in sorted(appeared):
             result.unknown[pid] = "process appeared during census"
@@ -825,16 +826,26 @@ def census(*, include_topology=False) -> LinuxCensus:
                     try:
                         parent_before = _read_census_record(root, parent_pid, boot)
                     except (OSError, ValueError, UnicodeError):
-                        pass
+                        topology_unresolved.add(parent_pid)
+                    else:
+                        if parent_before is None:
+                            topology_unresolved.add(parent_pid)
+                        else:
+                            parent_observations.setdefault(parent_pid, []).append(parent_before)
                 second = _read_census_record(root, pid, boot)
                 if second != first:
                     continue
                 if parent_before is not None:
                     try:
-                        if _read_census_record(root, parent_pid, boot) == parent_before:
+                        parent_after = _read_census_record(root, parent_pid, boot)
+                        if parent_after is None:
+                            topology_unresolved.add(parent_pid)
+                        else:
+                            parent_observations.setdefault(parent_pid, []).append(parent_after)
+                        if parent_after == parent_before:
                             appeared_parents[pid] = parent_before
                     except (OSError, ValueError, UnicodeError):
-                        pass
+                        topology_unresolved.add(parent_pid)
                 if pid in topology_unresolved:
                     observed_appeared.add(pid)
                     continue
@@ -899,7 +910,25 @@ def census(*, include_topology=False) -> LinuxCensus:
                     result.topology_clock = {**result.topology_scope, **clock_first}
             except (OSError, ValueError, UnicodeError, AttributeError):
                 pass
-    # A failed topology read may have observed contradictory private-group
+    # Parent reads are observations of that PID too, not just checks of the
+    # child's edge. Compare all of them with each other and with retained
+    # evidence, including a parent processed later in the appeared pass.
+    for parent_pid, observations in parent_observations.items():
+        first = observations[0]
+        if (any(observed != first for observed in observations[1:])
+                or (parent_pid in records and records[parent_pid] != first)):
+            topology_unresolved.add(parent_pid)
+        row, kind, ticks = first
+        sample = (ticks, row["parent_pid"], row["process_group"], row["session_id"], kind)
+        retained = [topology_first.get(parent_pid), before_disappearance.get(parent_pid),
+                    *identity_unavailable.get(parent_pid, ())]
+        topology = result.topology.get(parent_pid)
+        if topology is not None:
+            retained.append((topology["start_ticks"], topology["parent_pid"],
+                             topology["process_group"], topology["session_id"], topology["kind"]))
+        if any(observed is not None and observed != sample for observed in retained):
+            topology_unresolved.add(parent_pid)
+    # A failed topology or parent read may have observed private-group
     # membership. Later matching reads cannot erase that uncertainty, even
     # when the row disappears. Keep it opaque for the rest of this census.
     for pid in topology_unresolved:
