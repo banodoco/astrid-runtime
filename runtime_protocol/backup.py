@@ -573,7 +573,7 @@ def _verify_backup_pinned(backup_dir: str | Path, *, key: bytes | None = None, k
             os.close(backup_fd)
 
 
-def _revocation_snapshots(manifest, auth_key, *, support_root=None, retained_roots=()):
+def _revocation_snapshots(manifest, *, support_root=None, retained_roots=()):
     """Read the signed source's support authority and the selected local root.
 
     Legacy standalone backups use .operator-backup-key and have no durable
@@ -582,14 +582,16 @@ def _revocation_snapshots(manifest, auth_key, *, support_root=None, retained_roo
     key path. An explicitly selected local support root may contribute newer
     tombstones for the same realm, but never for another realm.
     """
-    from .revocation_journal import KEY_NAME, read_revocations
+    from .revocation_journal import BACKUP_KEY_NAME, read_revocations
 
     auth_path = absolute_path(manifest["authentication"]["key_path"])
     marker = manifest.get("revocation_journal")
-    source_root = auth_path.parent if auth_path.name == KEY_NAME else None
+    source_root = auth_path.parent if auth_path.name == BACKUP_KEY_NAME else None
     if marker is not None and (source_root is None or not isinstance(marker, dict)
-            or set(marker) != {"sequence"} or type(marker["sequence"]) is not int
-            or marker["sequence"] < 0):
+            or set(marker) != {"sequence", "key_id"} or type(marker["sequence"]) is not int
+            or marker["sequence"] < 0 or not isinstance(marker["key_id"], str)
+            or len(marker["key_id"]) != 71 or not marker["key_id"].startswith("sha256:")
+            or any(c not in "0123456789abcdef" for c in marker["key_id"][7:])):
         raise ConflictError("invalid backup revocation journal marker")
     roots = {absolute_path(root) for root in retained_roots}
     if support_root is not None:
@@ -601,8 +603,8 @@ def _revocation_snapshots(manifest, auth_key, *, support_root=None, retained_roo
         source = root == source_root
         snapshots[str(root)] = read_revocations(
             root, manifest["realm"]["id"],
-            key=auth_key if source else None,
             required_sequence=marker["sequence"] if source and marker is not None else None,
+            required_key_id=marker["key_id"] if source and marker is not None else None,
             require_root=source,
         )
     return snapshots
@@ -643,6 +645,7 @@ def _replay_candidate_revocations(root_fd, snapshots):
     from .service import RuntimeService
 
     with tempfile.TemporaryDirectory(prefix="astrid-restore-revocations-") as directory:
+        directory = Path(directory).resolve(strict=True)
         scratch_fd = open_directory_chain(directory)
         try:
             copy_file_at(root_fd, "realm.sqlite3", scratch_fd, "realm.sqlite3")
@@ -728,7 +731,7 @@ def verify_restore_candidate(candidate_dir: str | Path, *, directory_identity: M
         witnesses = handoff.get("revocation_journals", {})
         if not isinstance(witnesses, dict):
             raise ConflictError("invalid restore revocation journal witnesses")
-        snapshots = _revocation_snapshots(source_manifest, auth_key,
+        snapshots = _revocation_snapshots(source_manifest,
                                          support_root=revocation_support_root,
                                          retained_roots=witnesses)
         current_witnesses = _revocation_witnesses(snapshots)
@@ -1004,7 +1007,7 @@ def restore_backup(
         # including unreferenced CAS objects and unexpected entries.
         _verify_manifested_realm(temporary_fd, verified["manifest"], verified["cas_manifest"])
         auth_key = _resolve_key(verified["manifest"], key=key, key_path=key_path)
-        snapshots = _revocation_snapshots(verified["manifest"], auth_key,
+        snapshots = _revocation_snapshots(verified["manifest"],
                                          support_root=revocation_support_root)
         replayed = _replay_candidate_revocations(temporary_fd, snapshots)
         witnesses = _revocation_witnesses(snapshots)
@@ -1020,7 +1023,7 @@ def restore_backup(
         handoff["handoff_hmac"] = hmac.new(auth_key, canonical_json(_auth_payload(handoff)).encode("utf-8"), hashlib.sha256).hexdigest()
         write_bytes_at(temporary_fd, "activation-handoff.json", (canonical_json(handoff) + "\n").encode())
         if _revocation_witnesses(_revocation_snapshots(
-                verified["manifest"], auth_key, support_root=revocation_support_root,
+                verified["manifest"], support_root=revocation_support_root,
                 retained_roots=witnesses)) != witnesses:
             raise ConflictError("revocation journal changed during restore; retry")
         os.fsync(temporary_fd)

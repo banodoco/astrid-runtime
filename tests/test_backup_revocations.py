@@ -5,9 +5,9 @@ import json
 
 import pytest
 
-from runtime_protocol.backup import create_backup, restore_backup, verify_restore_candidate
+from runtime_protocol.backup import create_backup, provision_backup_key, restore_backup, verify_restore_candidate
 from runtime_protocol.errors import ConflictError
-from runtime_protocol.revocation_journal import JOURNAL_NAME, LOCK_NAME
+from runtime_protocol.revocation_journal import JOURNAL_NAME, KEY_NAME, LOCK_NAME
 from runtime_protocol.service import RuntimeService
 from runtime_protocol.store import RealmStore
 
@@ -220,4 +220,50 @@ def test_backup_revocation_signed_floor_refuses_missing_journal_and_lock(tmp_pat
         (support / LOCK_NAME).unlink()
         with pytest.raises(ConflictError, match="revocation journal"):
             restore_backup(tmp_path / "early", tmp_path / "destination")
+        assert not (tmp_path / "destination").exists()
+
+
+def test_backup_revocation_journal_survives_backup_authentication_key_rotation(tmp_path):
+    original, support = managed(tmp_path)
+    early = tmp_path / "early"
+    late = tmp_path / "late"
+    with closing(original):
+        first = approve(original, "approve")
+        manifest = original.backup(early)["manifest"]
+        key_path = support / "backup-auth.key"
+        old_key = key_path.read_bytes()
+        original.revoke_grant(first["grant_id"], "revoke", identity=ALICE)
+        journal_key = (support / KEY_NAME).read_bytes()
+        provision_backup_key(key_path, rotate=True)
+        assert key_path.read_bytes() != old_key
+        assert (support / KEY_NAME).read_bytes() == journal_key
+        assert not status(original)["authorized"]
+        late_manifest = original.backup(late)["manifest"]
+        assert late_manifest["revocation_journal"]["key_id"] == manifest["revocation_journal"]["key_id"]
+        # The existing explicit old backup key escape hatch still verifies
+        # the source, without rolling the independently retained journal back.
+        restore_backup(early, tmp_path / "restored-early", key=old_key)
+        restore_backup(late, tmp_path / "restored-late")
+        verify_restore_candidate(tmp_path / "restored-late")
+        for root in (tmp_path / "restored-early", tmp_path / "restored-late"):
+            with closing(RuntimeService(root, support_root=support)) as restored:
+                assert status(restored)["generation"] == 1
+                assert not status(restored)["authorized"]
+
+
+def test_backup_revocation_journal_identity_and_live_loss_fail_closed(tmp_path):
+    original, support = managed(tmp_path)
+    early = tmp_path / "early"
+    with closing(original):
+        first = approve(original, "approve")
+        original.backup(early)
+        original.revoke_grant(first["grant_id"], "revoke", identity=ALICE)
+        for name in (JOURNAL_NAME, LOCK_NAME, KEY_NAME):
+            (support / name).unlink()
+        with pytest.raises(ConflictError, match="revocation journal"):
+            status(original)
+        # A signed post-feature backup remembers its journal identity even
+        # if the entire local journal authority was lost.
+        with pytest.raises(ConflictError, match="revocation journal"):
+            original.restore(early, tmp_path / "destination")
         assert not (tmp_path / "destination").exists()

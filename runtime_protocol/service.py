@@ -911,7 +911,8 @@ class RuntimeService:
                                 entries.append(self._revocation_entry({"grant_id": grant_id, "kind": kind, **entry}))
                     actors[actor] = entries
                 snapshot = record_revocations(self.support_root, self.realm["id"], actors)
-                journal = {"sequence": snapshot["sequence"]}
+                journal = {field: snapshot[field] for field in ("sequence", "key_id")}
+                self._grant_revocation_journal_seen = True
             return create_backup(self.store, destination, binding=binding, key_path=key_path,
                                  destination_identity=destination_identity, revocation_journal=journal)
 
@@ -5192,6 +5193,7 @@ class RuntimeService:
         if self.support_root is not None and entries:
             from .revocation_journal import record_revocations
             record_revocations(self.support_root, self.realm["id"], {actor: entries})
+            self._grant_revocation_journal_seen = True
 
     @staticmethod
     def _revocation_pending(stored, entry):
@@ -5208,7 +5210,10 @@ class RuntimeService:
         from .revocation_journal import read_revocations
         snapshot = read_revocations(self.support_root, self.realm["id"])
         if snapshot is None:
+            if getattr(self, "_grant_revocation_journal_seen", False):
+                raise ConflictError("previously observed revocation journal is missing")
             return
+        self._grant_revocation_journal_seen = True
         documents = {}
         for entry in snapshot["actors"].get(actor, {}).values():
             kind = entry["kind"]

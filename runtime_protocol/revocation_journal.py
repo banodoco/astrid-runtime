@@ -1,7 +1,7 @@
 """Protected, monotone revocation floor outside the realm backup.
 
-The support root (and its backup authentication key) is operator custody, not
-part of a realm restore. Keep only the highest revoked generation for each
+The support root and its journal integrity key are operator custody, not
+part of a realm restore or backup-authentication key rotation. Keep only the highest revoked generation for each
 realm/actor/exact grant; a later approval never erases that evidence. The
 atomic file and its persistent lock must survive realm replacement together.
 """
@@ -25,7 +25,8 @@ from .util import canonical_json
 
 JOURNAL_NAME = "grant-revocations.json"
 LOCK_NAME = "grant-revocations.lock"
-KEY_NAME = "backup-auth.key"
+KEY_NAME = "grant-revocations.key"
+BACKUP_KEY_NAME = "backup-auth.key"
 _FIELDS = {"grant_id", "kind", "subject", "digest", "generation"}
 
 
@@ -99,17 +100,14 @@ def _load(parent_fd, key):
     return payload
 
 
-def _key(parent_fd, *, supplied=None, initialize=False):
-    if supplied is not None:
-        key = bytes(supplied)
-    else:
-        try:
-            key = _read_regular(parent_fd, KEY_NAME)
-        except FileNotFoundError:
-            if not initialize:
-                raise ConflictError("revocation journal authentication key is missing")
-            key = os.urandom(32)
-            write_bytes_at(parent_fd, KEY_NAME, key)
+def _key(parent_fd, *, initialize=False):
+    try:
+        key = _read_regular(parent_fd, KEY_NAME)
+    except FileNotFoundError:
+        if not initialize:
+            raise ConflictError("revocation journal authentication key is missing")
+        key = os.urandom(32)
+        write_bytes_at(parent_fd, KEY_NAME, key)
     if len(key) < 32:
         raise ConflictError("revocation journal authentication key is too short")
     return key
@@ -120,6 +118,9 @@ def _locked(parent_fd, *, create):
     flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     created = False
     if create:
+        if not _exists(parent_fd, LOCK_NAME) and (
+                _exists(parent_fd, JOURNAL_NAME) or _exists(parent_fd, KEY_NAME)):
+            raise ConflictError("revocation journal lock was missing")
         try:
             fd = os.open(LOCK_NAME, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent_fd)
             created = True
@@ -148,7 +149,7 @@ def _check_root(root, parent_fd):
         os.close(observed_fd)
 
 
-def read_revocations(support_root, realm_id, *, key=None, required_sequence=None, require_root=False):
+def read_revocations(support_root, realm_id, *, required_sequence=None, required_key_id=None, require_root=False):
     """Read the current authenticated floor; never initialize on a read."""
     root = absolute_path(support_root)
     fd = -1
@@ -161,16 +162,20 @@ def read_revocations(support_root, realm_id, *, key=None, required_sequence=None
             return None
         try:
             with _locked(fd, create=False):
-                snapshot = _load(fd, _key(fd, supplied=key))["realms"].get(realm_id)
+                key = _key(fd)
+                snapshot = _load(fd, key)["realms"].get(realm_id)
+                if snapshot is not None:
+                    snapshot = {**snapshot, "key_id": "sha256:" + hashlib.sha256(key).hexdigest()}
                 _check_root(root, fd)
         except FileNotFoundError as exc:
             # A persistent lock without its journal, or vice versa, is not
             # an empty ledger. A failed initialization also stays fail closed.
-            if _exists(fd, LOCK_NAME) or _exists(fd, JOURNAL_NAME):
+            if any(_exists(fd, name) for name in (LOCK_NAME, JOURNAL_NAME, KEY_NAME)):
                 raise ConflictError("revocation journal or lock is missing") from exc
             snapshot = None
         if required_sequence is not None and (
-                snapshot is None or snapshot["sequence"] < required_sequence):
+                snapshot is None or snapshot["sequence"] < required_sequence
+                or snapshot["key_id"] != required_key_id):
             raise ConflictError("revocation journal is missing or older than the backup floor")
         return snapshot
     except (OSError, ValueError, UnicodeError, TypeError) as exc:
@@ -222,7 +227,7 @@ def record_revocations(support_root, realm_id, additions):
                 write_bytes_at(fd, JOURNAL_NAME, (canonical_json(envelope) + "\n").encode("utf-8"))
             validate_created_parent(path, identity, fd)
             _check_root(root, fd)
-            return snapshot
+            return {**snapshot, "key_id": "sha256:" + hashlib.sha256(key).hexdigest()}
     except (OSError, ValueError, UnicodeError, TypeError) as exc:
         raise ConflictError("revocation journal cannot be committed safely") from exc
     finally:
