@@ -573,7 +573,108 @@ def _verify_backup_pinned(backup_dir: str | Path, *, key: bytes | None = None, k
             os.close(backup_fd)
 
 
-def verify_restore_candidate(candidate_dir: str | Path, *, directory_identity: Mapping[str, Any] | None = None) -> dict:
+def _revocation_snapshots(manifest, auth_key, *, support_root=None, retained_roots=()):
+    """Read the signed source's support authority and the selected local root.
+
+    Legacy standalone backups use .operator-backup-key and have no durable
+    support-root journal. A managed backup binds a minimum journal sequence;
+    even older managed backups consult the current journal at the signed
+    key path. An explicitly selected local support root may contribute newer
+    tombstones for the same realm, but never for another realm.
+    """
+    from .revocation_journal import KEY_NAME, read_revocations
+
+    auth_path = absolute_path(manifest["authentication"]["key_path"])
+    marker = manifest.get("revocation_journal")
+    source_root = auth_path.parent if auth_path.name == KEY_NAME else None
+    if marker is not None and (source_root is None or not isinstance(marker, dict)
+            or set(marker) != {"sequence"} or type(marker["sequence"]) is not int
+            or marker["sequence"] < 0):
+        raise ConflictError("invalid backup revocation journal marker")
+    roots = {absolute_path(root) for root in retained_roots}
+    if support_root is not None:
+        roots.add(absolute_path(support_root))
+    if source_root is not None:
+        roots.add(source_root)
+    snapshots = {}
+    for root in sorted(roots, key=str):
+        source = root == source_root
+        snapshots[str(root)] = read_revocations(
+            root, manifest["realm"]["id"],
+            key=auth_key if source else None,
+            required_sequence=marker["sequence"] if source and marker is not None else None,
+            require_root=source,
+        )
+    return snapshots
+
+
+def _revocation_witnesses(snapshots):
+    return {root: (None if snapshot is None else {
+        "sequence": snapshot["sequence"],
+        "sha256": _authenticated_digest(snapshot),
+    }) for root, snapshot in snapshots.items()}
+
+
+def _merged_revocations(snapshots):
+    actors = {}
+    for snapshot in snapshots.values():
+        if snapshot is None:
+            continue
+        for actor, entries in snapshot["actors"].items():
+            grants = actors.setdefault(actor, {})
+            for grant_id, entry in entries.items():
+                prior = grants.get(grant_id)
+                if prior is None or prior["generation"] < entry["generation"]:
+                    grants[grant_id] = entry
+    return actors
+
+
+def _replay_candidate_revocations(root_fd, snapshots):
+    """Apply the service revocation transition before the dirfd publication.
+
+    SQLite needs a writable filename and its own journal paths. Use a private
+    scratch database copied from the retained candidate fd, just as immutable
+    inspection uses a private snapshot on platforms without descriptor aliases.
+    Never open or mutate the source backup, or the destination by name.
+    """
+    actors = _merged_revocations(snapshots)
+    if not any(actors.values()):
+        return False
+    from .service import RuntimeService
+
+    with tempfile.TemporaryDirectory(prefix="astrid-restore-revocations-") as directory:
+        scratch_fd = open_directory_chain(directory)
+        try:
+            copy_file_at(root_fd, "realm.sqlite3", scratch_fd, "realm.sqlite3")
+            conn = sqlite3.connect(str(Path(directory) / "realm.sqlite3"))
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA journal_mode=DELETE")
+                conn.execute("PRAGMA synchronous=FULL")
+                conn.execute("PRAGMA foreign_keys=ON")
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    changed = RuntimeService._replay_grant_revocations(conn, actors)
+                    conn.commit()
+                except BaseException:
+                    conn.rollback()
+                    raise
+            finally:
+                conn.close()
+            if changed:
+                _reject_sqlite_sidecars(scratch_fd, label="revocation replay")
+                # The candidate is still private. A failure during this copy
+                # is handled by restore_backup's unpublished-directory cleanup.
+                os.unlink("realm.sqlite3", dir_fd=root_fd)
+                copy_file_at(scratch_fd, "realm.sqlite3", root_fd, "realm.sqlite3")
+                os.fsync(root_fd)
+            return changed
+        finally:
+            os.close(scratch_fd)
+
+
+def verify_restore_candidate(candidate_dir: str | Path, *, directory_identity: Mapping[str, Any] | None = None,
+                             revocation_support_root: str | Path | None = None) -> dict:
     """Verify a restored realm against its immutable backup handoff.
 
     This must run immediately before every activation and reuse.  In
@@ -621,7 +722,24 @@ def verify_restore_candidate(candidate_dir: str | Path, *, directory_identity: M
             raise ConflictError("restore handoff source manifest mismatch")
         if handoff.get("realm_id") != source_manifest.get("realm", {}).get("id"):
             raise ConflictError("restore candidate realm does not match its backup")
-        if handoff.get("candidate_database_sha256") != candidate_db_hash or candidate_db_hash != source_manifest.get("database_sha256"):
+        if (handoff.get("source_database_sha256") != source_manifest.get("database_sha256")
+                or handoff.get("candidate_database_sha256") != candidate_db_hash):
+            raise ConflictError("restore candidate SQLite bytes differ from its authenticated handoff")
+        witnesses = handoff.get("revocation_journals", {})
+        if not isinstance(witnesses, dict):
+            raise ConflictError("invalid restore revocation journal witnesses")
+        snapshots = _revocation_snapshots(source_manifest, auth_key,
+                                         support_root=revocation_support_root,
+                                         retained_roots=witnesses)
+        current_witnesses = _revocation_witnesses(snapshots)
+        if any(current_witnesses.get(root) != witness for root, witness in witnesses.items()):
+            raise ConflictError("restore candidate revocation journal advanced; prepare a fresh restore")
+        if any(root not in witnesses and snapshot is not None and snapshot["actors"]
+               for root, snapshot in snapshots.items()):
+            raise ConflictError("restore candidate lacks current revocation journal replay")
+        if candidate_db_hash != source_manifest.get("database_sha256") and (
+                handoff.get("revocation_replayed") is not True
+                or not any(_merged_revocations(snapshots).values())):
             raise ConflictError("restore candidate SQLite bytes differ from its verified backup")
         expected_objects = {str(item["digest"]): item for item in verified["cas_manifest"].get("objects", [])}
         actual_objects = {}
@@ -675,7 +793,7 @@ def verify_restore_candidate(candidate_dir: str | Path, *, directory_identity: M
             close_pinned(directory_identity)
 
 
-def create_backup(store, destination: str | Path, *, binding: dict | None = None, key: bytes | None = None, key_path: str | Path | None = None, destination_identity: Mapping[str, Any] | None = None) -> dict:
+def create_backup(store, destination: str | Path, *, binding: dict | None = None, key: bytes | None = None, key_path: str | Path | None = None, destination_identity: Mapping[str, Any] | None = None, revocation_journal: dict | None = None) -> dict:
     if getattr(store, "_lock_file", None) is None:
         raise ConflictError("backup requires the owning realm connection")
     destination = absolute_path(destination)
@@ -758,6 +876,8 @@ def create_backup(store, destination: str | Path, *, binding: dict | None = None
                 "cas_manifest_sha256": cas["manifest_sha256"],
                 "authentication": {"algorithm": "hmac-sha256", "key_id": _key_id(auth_key), "key_path": str(auth_path)},
             }
+            if revocation_journal is not None:
+                manifest["revocation_journal"] = dict(revocation_journal)
             if binding is not None:
                 manifest["destination_binding"] = dict(binding)
             manifest["manifest_sha256"] = _authenticated_digest(manifest)
@@ -829,6 +949,7 @@ def restore_backup(
     destination_identity: Mapping[str, Any] | None = None,
     source_identity: Mapping[str, Any] | None = None,
     older_schema: bool = False,
+    revocation_support_root: str | Path | None = None,
 ) -> dict:
     """Restore an authenticated backup into a new inactive realm.
 
@@ -882,15 +1003,26 @@ def restore_backup(
         # candidate against that authenticated evidence before publishing it,
         # including unreferenced CAS objects and unexpected entries.
         _verify_manifested_realm(temporary_fd, verified["manifest"], verified["cas_manifest"])
+        auth_key = _resolve_key(verified["manifest"], key=key, key_path=key_path)
+        snapshots = _revocation_snapshots(verified["manifest"], auth_key,
+                                         support_root=revocation_support_root)
+        replayed = _replay_candidate_revocations(temporary_fd, snapshots)
+        witnesses = _revocation_witnesses(snapshots)
         report, realm = _inspect_consolidated_realm(temporary_fd, older_schema=older_schema)
         if not realm or realm["id"] != verified["manifest"].get("realm", {}).get("id"):
             raise ConflictError("restored realm identity mismatch", details=report)
         source_manifest_sha256, _ = _sha256_at(source_fd, "manifest.json")
         handoff = {"format_version": 2, "state": "prepared", "realm_id": realm["id"], "display_name": realm["display_name"], "source_backup": str(source), "source_manifest_sha256": source_manifest_sha256, "source_database_sha256": verified["manifest"].get("database_sha256"), "source_cas_manifest_sha256": verified["manifest"].get("cas_manifest_sha256"), "candidate_database_sha256": _file_record_at(temporary_fd, "realm.sqlite3")["sha256"], "candidate_cas_manifest_sha256": verified["cas_manifest"].get("manifest_sha256"), "prepared_at": now()}
+        if witnesses:
+            handoff["revocation_journals"] = witnesses
+            handoff["revocation_replayed"] = replayed
         handoff["handoff_sha256"] = _authenticated_digest(handoff)
-        auth_key = _resolve_key(verified["manifest"], key=key, key_path=key_path)
         handoff["handoff_hmac"] = hmac.new(auth_key, canonical_json(_auth_payload(handoff)).encode("utf-8"), hashlib.sha256).hexdigest()
         write_bytes_at(temporary_fd, "activation-handoff.json", (canonical_json(handoff) + "\n").encode())
+        if _revocation_witnesses(_revocation_snapshots(
+                verified["manifest"], auth_key, support_root=revocation_support_root,
+                retained_roots=witnesses)) != witnesses:
+            raise ConflictError("revocation journal changed during restore; retry")
         os.fsync(temporary_fd)
         os.close(temporary_fd)
         temporary_fd = -1

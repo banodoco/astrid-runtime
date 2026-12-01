@@ -891,7 +891,29 @@ class RuntimeService:
     def backup(self, destination, *, binding=None, destination_identity=None):
         self.store.assert_history_write_admitted()
         key_path = (self.support_root / "backup-auth.key") if self.support_root else (self.store.root / ".operator-backup-key")
-        return create_backup(self.store, destination, binding=binding, key_path=key_path, destination_identity=destination_identity)
+        with self.store._mutex:
+            journal = None
+            if self.support_root is not None:
+                from .revocation_journal import record_revocations
+                # Seed still-revoked pre-journal ledger rows as well as future
+                # revocations. Never drop an already-journaled generation.
+                actors = {}
+                for row in self.store.conn.execute(
+                    "SELECT DISTINCT actor_id FROM user_app_state WHERE key IN (?, ?, ?)",
+                    tuple(self.GRANT_KEY_PREFIX + kind for kind in self.GRANT_KINDS),
+                ).fetchall():
+                    actor = row["actor_id"]
+                    entries = []
+                    for kind in self.GRANT_KINDS:
+                        _, document = self._grant_document(kind, {"actor": actor})
+                        for grant_id, entry in document["grants"].items():
+                            if entry["state"] == "revoked":
+                                entries.append(self._revocation_entry({"grant_id": grant_id, "kind": kind, **entry}))
+                    actors[actor] = entries
+                snapshot = record_revocations(self.support_root, self.realm["id"], actors)
+                journal = {"sequence": snapshot["sequence"]}
+            return create_backup(self.store, destination, binding=binding, key_path=key_path,
+                                 destination_identity=destination_identity, revocation_journal=journal)
 
     def restore(self, backup_dir, destination, *, destination_identity=None, source_identity=None):
         self.store.assert_history_write_admitted()
@@ -900,7 +922,9 @@ class RuntimeService:
         # may have been signed by the destination realm's key while the
         # active service is restoring it. ``restore_backup`` resolves the
         # manifest key through descriptor-pinned I/O and checks its key id.
-        return restore_backup(backup_dir, destination, destination_identity=destination_identity, source_identity=source_identity)
+        with self.store._mutex:
+            return restore_backup(backup_dir, destination, destination_identity=destination_identity,
+                                  source_identity=source_identity, revocation_support_root=self.support_root)
 
     def export_structured(self, destination=None):
         value = structured_export(self.store)
@@ -5160,8 +5184,75 @@ class RuntimeService:
                 return kind
         raise NotFoundError("grant not found")
 
+    @staticmethod
+    def _revocation_entry(entry):
+        return {field: entry[field] for field in ("grant_id", "kind", "subject", "digest", "generation")}
+
+    def _record_grant_revocations(self, actor, entries):
+        if self.support_root is not None and entries:
+            from .revocation_journal import record_revocations
+            record_revocations(self.support_root, self.realm["id"], {actor: entries})
+
+    @staticmethod
+    def _revocation_pending(stored, entry):
+        return (stored is None or stored["generation"] < entry["generation"]
+                or (stored["generation"] == entry["generation"] and stored["state"] != "revoked"))
+
+    def _require_current_grant_journal(self, identity):
+        # The support journal is authoritative even if SQLite failed to commit
+        # after a durable journal write or a second restored realm advanced it.
+        # A stale/unreadable ledger must never report an authorized grant.
+        actor = self._app_state_target(self.GRANT_KEY_PREFIX + "pack", identity)
+        if self.support_root is None:
+            return
+        from .revocation_journal import read_revocations
+        snapshot = read_revocations(self.support_root, self.realm["id"])
+        if snapshot is None:
+            return
+        documents = {}
+        for entry in snapshot["actors"].get(actor, {}).values():
+            kind = entry["kind"]
+            if kind not in documents:
+                documents[kind] = self._grant_document(kind, identity)[1]
+            stored = documents[kind]["grants"].get(entry["grant_id"])
+            if self._revocation_pending(stored, entry):
+                raise ConflictError("grant ledger requires revocation journal replay before authorization")
+
+    @classmethod
+    def _replay_grant_revocations(cls, connection, actors):
+        """Use the apply_revocations transaction body on a private SQLite copy.
+
+        The caller owns an unpublished database and its single encompassing
+        transaction. No live service boot, CAS, support-root writes or owner
+        admission occurs here; the same ledger validation and command receipts
+        are used as on the public service. Fresh keys avoid historical receipt
+        replay when a backup predates a later revocation.
+        """
+        from threading import RLock
+        replay = object.__new__(cls)
+        replay.store = SimpleNamespace(conn=connection, _mutex=RLock())
+        replay.support_root = None
+        changed = False
+        for actor, grants in sorted(actors.items()):
+            identity = {"actor": actor}
+            documents = {}
+            pending = []
+            for entry in grants.values():
+                kind = entry["kind"]
+                if kind not in documents:
+                    documents[kind] = replay._grant_document(kind, identity)[1]
+                stored = documents[kind]["grants"].get(entry["grant_id"])
+                if replay._revocation_pending(stored, entry):
+                    pending.append(entry)
+            if pending:
+                replay._apply_revocations(pending, "restore-revocations-" + uuid.uuid4().hex,
+                                          identity=identity)
+                changed = True
+        return changed
+
     def list_grants(self, kind=None, *, identity):
         with self.store._mutex:
+            self._require_current_grant_journal(identity)
             kinds = self.GRANT_KINDS if kind is None else (self._grant_kind(kind),)
             grants = []
             for grant_kind in kinds:
@@ -5173,6 +5264,7 @@ class RuntimeService:
     def grant_status(self, kind, subject, digest, *, identity):
         grant_id = self._grant_identity(kind, subject, digest)
         with self.store._mutex:
+            self._require_current_grant_journal(identity)
             _, document = self._grant_document(kind, identity)
             entry = document["grants"].get(grant_id)
             state = entry["state"] if entry else "absent"
@@ -5183,6 +5275,7 @@ class RuntimeService:
     def approve_grant(self, kind, subject, digest, idempotency_key, *, identity, credential_ref=None):
         grant_id = self._grant_identity(kind, subject, digest)
         actor = self._app_state_target(self.GRANT_KEY_PREFIX + kind, identity)
+        self._require_current_grant_journal(identity)
         require_idempotency_key(idempotency_key)
         if credential_ref is not None and (
             not isinstance(credential_ref, str) or not self.GRANT_REF.fullmatch(credential_ref)
@@ -5225,12 +5318,15 @@ class RuntimeService:
     def _change_grant_state(self, grant_id, idempotency_key, identity, *, reapprove):
         kind = self._grant_id_kind(grant_id, identity)
         actor = self._app_state_target(self.GRANT_KEY_PREFIX + kind, identity)
+        self._require_current_grant_journal(identity)
         require_idempotency_key(idempotency_key)
         command = "grant.reapprove" if reapprove else "grant.revoke"
         aggregate_id = f"grants:{actor}:{kind}"
         request_hash = hashlib.sha256(canonical_json({"owner": actor, "grant_id": grant_id}).encode()).hexdigest()
         replay = self._command_replay(command, aggregate_id, idempotency_key, request_hash)
         if replay is not None:
+            if not reapprove:
+                self._record_grant_revocations(actor, [self._revocation_entry(replay)])
             return replay
         current, document = self._grant_document(kind, identity)
         entry = document["grants"].get(grant_id)
@@ -5243,7 +5339,10 @@ class RuntimeService:
             entry.update(state="revoked", revoked_at=now())
             self._write_grant_document(current, document, reserve_reapproval=False)
         result = {"grant_id": grant_id, "kind": kind, **entry}
-        return self._command_record(command, aggregate_id, idempotency_key, request_hash, result)
+        receipt = self._command_record(command, aggregate_id, idempotency_key, request_hash, result)
+        if not reapprove:
+            self._record_grant_revocations(actor, [self._revocation_entry(result)])
+        return receipt
 
     def export_revocations(self, *, identity):
         return [{field: entry[field] for field in ("grant_id", "kind", "subject", "digest", "generation")}
@@ -5251,6 +5350,9 @@ class RuntimeService:
 
     @_durable_mutation
     def apply_revocations(self, entries, idempotency_key, *, identity):
+        return self._apply_revocations(entries, idempotency_key, identity=identity)
+
+    def _apply_revocations(self, entries, idempotency_key, *, identity):
         actor = self._app_state_target(self.GRANT_KEY_PREFIX + "pack", identity)
         require_idempotency_key(idempotency_key)
         if not isinstance(entries, list):
@@ -5271,6 +5373,7 @@ class RuntimeService:
             raise ValidationError("revocation generation is too large to serialize") from exc
         replay = self._command_replay("grant.apply_revocations", aggregate_id, idempotency_key, request_hash)
         if replay is not None:
+            self._record_grant_revocations(actor, entries)
             return replay
         applied = ignored_newer = 0
         documents = {}
@@ -5288,7 +5391,7 @@ class RuntimeService:
                     "generation": generation, "approved_at": None, "revoked_at": now(),
                 }
                 growing.add(kind)
-            elif stored["state"] == "revoked":
+            elif stored["state"] == "revoked" and stored["generation"] >= generation:
                 continue
             elif stored["generation"] > generation:
                 ignored_newer += 1
@@ -5305,7 +5408,9 @@ class RuntimeService:
             if kind in changed:
                 self._write_grant_document(*documents[kind], reserve_reapproval=kind in growing)
         result = {"applied": applied, "ignored_newer": ignored_newer}
-        return self._command_record("grant.apply_revocations", aggregate_id, idempotency_key, request_hash, result)
+        receipt = self._command_record("grant.apply_revocations", aggregate_id, idempotency_key, request_hash, result)
+        self._record_grant_revocations(actor, entries)
+        return receipt
 
     @staticmethod
     def _transcript_document_id(project_id, media_id, source_id):

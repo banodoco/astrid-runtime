@@ -1,0 +1,223 @@
+"""Automatic support-root revocation replay in the real backup/restore path."""
+
+from contextlib import closing
+import json
+
+import pytest
+
+from runtime_protocol.backup import create_backup, restore_backup, verify_restore_candidate
+from runtime_protocol.errors import ConflictError
+from runtime_protocol.revocation_journal import JOURNAL_NAME, LOCK_NAME
+from runtime_protocol.service import RuntimeService
+from runtime_protocol.store import RealmStore
+
+ALICE = {"actor": "alice"}
+BOB = {"actor": "bob"}
+DIGEST = "sha256:" + "a" * 64
+
+
+def managed(tmp_path):
+    root, support = tmp_path / "realm", tmp_path / "support"
+    RealmStore.initialize(root).close()
+    return RuntimeService(root, support_root=support), support
+
+
+def status(service, identity=ALICE, subject="pack"):
+    return service.grant_status("pack", subject, DIGEST, identity=identity)
+
+
+def approve(service, key, identity=ALICE, subject="pack"):
+    return service.approve_grant("pack", subject, DIGEST, key, identity=identity)
+
+
+def test_backup_revocation_replay_is_automatic_actor_scoped_and_repeatable(tmp_path):
+    original, support = managed(tmp_path)
+    early = tmp_path / "early"
+    with closing(original):
+        first = approve(original, "approve")
+        approve(original, "approve", BOB)
+        original.backup(early)
+        source_bytes = (early / "realm.sqlite3").read_bytes()
+        original.revoke_grant(first["grant_id"], "revoke", identity=ALICE)
+        stale_export = original.export_revocations(identity=ALICE)
+        for index in range(2):
+            candidate = tmp_path / ("restored-" + str(index))
+            result = original.restore(early, candidate)
+            assert result["realm_id"] == original.realm["id"]
+            receipt = verify_restore_candidate(candidate, revocation_support_root=support)
+            assert receipt["handoff"]["revocation_replayed"] is True
+            assert receipt["handoff"]["source_database_sha256"] != receipt["database_sha256"]
+            with closing(RuntimeService(candidate, support_root=support)) as restored:
+                assert status(restored) == {"grant_id": first["grant_id"], "state": "revoked",
+                                            "generation": 1, "authorized": False}
+                assert status(restored, BOB)["authorized"]
+                assert approve(restored, "approve") == first  # historical receipt
+                assert not status(restored)["authorized"]
+                with pytest.raises(ConflictError):
+                    approve(restored, "implicit-reapproval")
+                explicit = restored.reapprove_grant(first["grant_id"], "explicit", identity=ALICE)
+                assert explicit["generation"] == 2 and status(restored)["authorized"]
+                assert restored.apply_revocations(stale_export, "stale", identity=ALICE) == {
+                    "applied": 0, "ignored_newer": 1,
+                }
+                assert status(restored)["authorized"] and status(restored)["generation"] == 2
+        assert (early / "realm.sqlite3").read_bytes() == source_bytes
+
+
+def test_backup_revocation_legacy_managed_source_and_newer_revoked_generation(tmp_path):
+    original, support = managed(tmp_path)
+    early = tmp_path / "before-journal-feature"
+    revoked_backup = tmp_path / "revoked-once"
+    approval_backup = tmp_path / "reapproved-once"
+    with closing(original):
+        first = approve(original, "approve")
+        # A pre-S35-4b managed backup has no signed journal marker at all.
+        manifest = create_backup(original.store, early, key_path=support / "backup-auth.key")["manifest"]
+        assert "revocation_journal" not in manifest
+        original.revoke_grant(first["grant_id"], "revoke-1", identity=ALICE)
+        original.backup(revoked_backup)
+        renewed = original.reapprove_grant(first["grant_id"], "renew", identity=ALICE)
+        original.backup(approval_backup)
+        original.revoke_grant(first["grant_id"], "revoke-2", identity=ALICE)
+        for index, backup in enumerate((early, revoked_backup, approval_backup)):
+            candidate = tmp_path / ("candidate-" + str(index))
+            restore_backup(backup, candidate)
+            verify_restore_candidate(candidate)
+            with closing(RuntimeService(candidate, support_root=support)) as restored:
+                assert status(restored)["generation"] == 2
+                assert not status(restored)["authorized"]
+                if backup == approval_backup:
+                    assert restored.reapprove_grant(first["grant_id"], "renew", identity=ALICE) == renewed
+                    assert not status(restored)["authorized"]
+                assert restored.reapprove_grant(first["grant_id"], "renew-new", identity=ALICE)["generation"] == 3
+
+
+def test_backup_revocation_imported_tombstone_and_newer_approval(tmp_path):
+    original, support = managed(tmp_path)
+    before = tmp_path / "before-grant"
+    newer = tmp_path / "newer-approval"
+    with closing(original):
+        original.backup(before)
+        first = approve(original, "approve")
+        entry = {k: first[k] for k in ("grant_id", "kind", "subject", "digest", "generation")}
+        assert original.apply_revocations([entry], "import-revocation", identity=ALICE)["applied"] == 1
+        original.reapprove_grant(first["grant_id"], "renew", identity=ALICE)
+        original.backup(newer)
+        for index, backup in enumerate((before, newer)):
+            candidate = tmp_path / ("candidate-" + str(index))
+            original.restore(backup, candidate)
+            receipt = verify_restore_candidate(candidate)
+            assert receipt["handoff"]["revocation_replayed"] is (backup == before)
+            with closing(RuntimeService(candidate, support_root=support)) as restored:
+                assert status(restored)["authorized"] is (backup == newer)
+                assert status(restored)["generation"] == (2 if backup == newer else 1)
+                assert status(restored, BOB)["state"] == "absent"
+
+
+@pytest.mark.parametrize("damage", ["truncated", "wrong-hmac", "missing-journal", "missing-lock"])
+def test_backup_revocation_corruption_refuses_publication_and_authorization(tmp_path, damage):
+    original, support = managed(tmp_path)
+    early = tmp_path / "early"
+    destination = tmp_path / "destination"
+    with closing(original):
+        first = approve(original, "approve")
+        original.backup(early)
+        original.revoke_grant(first["grant_id"], "revoke", identity=ALICE)
+        source = (early / "realm.sqlite3").read_bytes()
+        journal = support / JOURNAL_NAME
+        if damage == "truncated":
+            journal.write_bytes(b'{"payload":')
+        elif damage == "wrong-hmac":
+            envelope = json.loads(journal.read_text())
+            envelope["hmac"] = "0" * 64
+            journal.write_text(json.dumps(envelope))
+        elif damage == "missing-journal":
+            journal.unlink()
+        else:
+            (support / LOCK_NAME).unlink()
+        with pytest.raises(ConflictError, match="revocation journal"):
+            original.restore(early, destination)
+        assert not destination.exists()
+        assert (early / "realm.sqlite3").read_bytes() == source
+        with pytest.raises(ConflictError, match="revocation journal"):
+            status(original)
+
+
+def test_backup_revocation_partial_replay_failure_leaves_no_candidate(tmp_path, monkeypatch):
+    original, support = managed(tmp_path)
+    early = tmp_path / "early"
+    destination = tmp_path / "destination"
+    with closing(original):
+        first = approve(original, "approve")
+        original.backup(early)
+        original.revoke_grant(first["grant_id"], "revoke", identity=ALICE)
+        source = (early / "realm.sqlite3").read_bytes()
+        original_apply = RuntimeService._apply_revocations
+
+        def fail_after_ledger(self, *args, **kwargs):
+            result = original_apply(self, *args, **kwargs)
+            assert result["applied"] == 1
+            raise ConflictError("injected partial revocation replay failure")
+
+        monkeypatch.setattr(RuntimeService, "_apply_revocations", fail_after_ledger)
+        with pytest.raises(ConflictError, match="partial revocation replay failure"):
+            original.restore(early, destination)
+        assert not destination.exists()
+        assert not list(tmp_path.glob(".destination.*"))
+        assert (early / "realm.sqlite3").read_bytes() == source
+
+
+def test_backup_revocation_candidate_reverification_refuses_later_revocation(tmp_path):
+    original, support = managed(tmp_path)
+    early = tmp_path / "early"
+    destination = tmp_path / "destination"
+    with closing(original):
+        first = approve(original, "approve")
+        original.backup(early)
+        original.restore(early, destination)
+        verify_restore_candidate(destination, revocation_support_root=support)
+        original.revoke_grant(first["grant_id"], "revoke", identity=ALICE)
+        with pytest.raises(ConflictError, match="revocation journal"):
+            verify_restore_candidate(destination, revocation_support_root=support)
+        # Even a direct service opened on the stale candidate with the same
+        # managed support root must not return authorization from stale rows.
+        with closing(RuntimeService(destination, support_root=support)) as stale:
+            with pytest.raises(ConflictError, match="revocation journal"):
+                status(stale)
+
+
+def test_backup_revocation_journal_write_failure_rolls_back_revoke(tmp_path, monkeypatch):
+    original, support = managed(tmp_path)
+    with closing(original):
+        first = approve(original, "approve")
+        original.backup(tmp_path / "early")
+        from runtime_protocol import revocation_journal
+        write = revocation_journal.write_bytes_at
+
+        def fail_journal(fd, name, data, **kwargs):
+            if name == JOURNAL_NAME:
+                raise OSError("injected journal fsync failure")
+            return write(fd, name, data, **kwargs)
+
+        monkeypatch.setattr(revocation_journal, "write_bytes_at", fail_journal)
+        with pytest.raises(ConflictError, match="revocation journal"):
+            original.revoke_grant(first["grant_id"], "revoke", identity=ALICE)
+        assert status(original)["authorized"]
+        assert original.store.conn.execute(
+            "SELECT count(*) FROM command_idempotency WHERE command_kind='grant.revoke' AND idempotency_key='revoke'"
+        ).fetchone()[0] == 0
+        monkeypatch.setattr(revocation_journal, "write_bytes_at", write)
+        assert original.revoke_grant(first["grant_id"], "revoke", identity=ALICE)["state"] == "revoked"
+
+
+def test_backup_revocation_signed_floor_refuses_missing_journal_and_lock(tmp_path):
+    original, support = managed(tmp_path)
+    with closing(original):
+        first = approve(original, "approve")
+        original.backup(tmp_path / "early")
+        original.revoke_grant(first["grant_id"], "revoke", identity=ALICE)
+        (support / JOURNAL_NAME).unlink()
+        (support / LOCK_NAME).unlink()
+        with pytest.raises(ConflictError, match="revocation journal"):
+            restore_backup(tmp_path / "early", tmp_path / "destination")
+        assert not (tmp_path / "destination").exists()

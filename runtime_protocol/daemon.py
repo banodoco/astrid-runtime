@@ -1387,7 +1387,7 @@ class RuntimeDaemon:
             self._release_offline_custody(candidate_owner)
             validate_parent(self.root, active_identity)
             validate_parent(candidate, candidate_identity)
-            first = verify_restore_candidate(candidate, directory_identity=candidate_identity)
+            first = verify_restore_candidate(candidate, directory_identity=candidate_identity, revocation_support_root=self.support_root)
             if self.service.realm["id"] != first["manifest"].get("realm", {}).get("id"):
                 raise ConflictError("replacement realm identity does not match the live realm")
             self._write_replacement_state(state="verified", candidate=candidate, superseded=superseded, retain_superseded=retain_superseded)
@@ -1395,7 +1395,7 @@ class RuntimeDaemon:
             self._write_replacement_state(state="owner_stopped", candidate=candidate, superseded=superseded, retain_superseded=retain_superseded)
             validate_parent(self.root, active_identity)
             validate_parent(candidate, candidate_identity)
-            second = verify_restore_candidate(candidate, directory_identity=candidate_identity)
+            second = verify_restore_candidate(candidate, directory_identity=candidate_identity, revocation_support_root=self.support_root)
             if second["database_sha256"] != first["database_sha256"]:
                 raise ConflictError("replacement candidate changed during preparation")
             parent_fd = int(active_identity["_parent_fd"])
@@ -1550,7 +1550,7 @@ class RuntimeDaemon:
             raise ConflictError("damaged active root must be retained as an ordinary directory")
         candidate = self.root.parent / f".{self.root.name}.candidate-{os.getpid()}-{time.time_ns()}"
         try:
-            restore_backup(backup, candidate)
+            restore_backup(backup, candidate, revocation_support_root=self.support_root)
         except Exception:
             if candidate.exists() and not candidate.is_symlink():
                 shutil.rmtree(candidate, ignore_errors=True)
@@ -1568,7 +1568,7 @@ class RuntimeDaemon:
             candidate_admission = admission_custody.enter_context(realm_admission_fence(candidate, blocking=False))
             candidate_owner = self._acquire_offline_custody(candidate)
             self._release_offline_custody(candidate_owner)
-            verify_restore_candidate(candidate, directory_identity=candidate_identity)
+            verify_restore_candidate(candidate, directory_identity=candidate_identity, revocation_support_root=self.support_root)
             custody = self._acquire_offline_custody()
             validate_parent(self.root, active_identity)
             validate_parent(candidate, candidate_identity)
