@@ -753,13 +753,27 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
         if failure is not None:
             raise failure
 
-    def stop_owned(self, receipt: Mapping[str, Any], handle: _PreparedWorker | None = None) -> bool:
-        """Stop only PIDs whose current birth marker matches the exact receipt.
+    def stop_owned(self, receipt: Mapping[str, Any], handle: _PreparedWorker | None = None, *, owner_assertions=None) -> bool:
+        """Consume an explicit owner assertion or stop the exact owned graph.
 
-        This works after a daemon restart when the private control handle is
+        The assertion branch consumes the daemon's already committed record;
+        it never infers an assertion or signals processes.
+        Ordinary process stop works after a daemon restart when the private control handle is
         gone. A missing or reused PID is already absent from this generation;
         an unobservable PID leaves the handover unresolved.
         """
+        if owner_assertions is not None:
+            # Human authority is explicit, durably checkpointed by the daemon,
+            # and consumed here at the same stop authority as ACK+wait.
+            if receipt.get('execution_mode') != 'host_only_cpu' or not owner_assertions:
+                raise ConflictError('owner stop assertion requires local host custody')
+            for assertion in owner_assertions.values():
+                if (assertion.get('actor') != 'owner' or not assertion.get('confirmed_at')
+                        or not assertion.get('cli_identity') or not assertion.get('attempt_id')
+                        or any(assertion.get(key) != receipt.get(key) for key in
+                               ('executor_incarnation', 'evidence_digest'))):
+                    raise ConflictError('owner stop assertion differs from exact custody generation')
+            return True
         if _host_only(self.profile):
             retained = handle or self._active
             if not isinstance(retained, _PreparedWorker) or not retained.host_only or retained.closed:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 
 from .errors import ConflictError, RuntimeErrorBase, ValidationError
 from .snapshot_refs import SNAPSHOT_KEYS, source_kind_of, working_copy_binding
@@ -10,7 +11,13 @@ from .timeline_commit import CommitRejected
 from .timeline_commit_port import detached, digest
 from .util import canonical_json
 
+_LOG = logging.getLogger(__name__)
 RESEND_HINT = 'send it as source_kind "cas" (explicit UNCERTIFIED) or forward the real authoring_preview.candidate'
+
+
+def _bounded_cause(exc, limit=300):
+    text = f"{type(exc).__name__}: {exc}"
+    return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
 def _equal(left, right, message):
@@ -150,7 +157,10 @@ def validate_capture(service, snapshot, ref, inputs):
     except CommitRejected as exc:
         raise ConflictError(exc.failure["message"], details=exc.failure["details"]) from exc
     except (KeyError, TypeError, ValueError) as exc:
-        raise ValidationError("capture source or authoring_preview is invalid; " + RESEND_HINT) from exc
+        cause = _bounded_cause(exc)
+        _LOG.warning("capture validation failed: %s", cause, exc_info=True)
+        raise ValidationError("capture source or authoring_preview is invalid (" + cause + "); " + RESEND_HINT,
+                              details={"cause": cause}) from exc
 
 
 def claim_capture_view(service, spec):

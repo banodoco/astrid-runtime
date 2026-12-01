@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import hashlib
 import uuid
+import os
+import socket
+import sys
 from urllib.parse import quote
 from typing import Any, Mapping
 
@@ -57,7 +60,7 @@ def _error_row(task_id: str, outcome: str, error: str, **extra: Any) -> dict[str
     return {"task_id": task_id, "outcome": outcome, "error": error, **extra}
 
 
-def clear_tasks(paths, task_ids: list[str], *, credential_reader, client_factory) -> dict[str, Any]:
+def clear_tasks(paths, task_ids: list[str], *, credential_reader, client_factory, confirm_stopped=False) -> dict[str, Any]:
     """Clear only named tasks and report one stable result per input occurrence."""
     unique_ids = list(dict.fromkeys(task_ids))
     outcomes: dict[str, dict[str, Any]] = {}
@@ -99,6 +102,30 @@ def clear_tasks(paths, task_ids: list[str], *, credential_reader, client_factory
     except Exception as exc:
         for task_id in unique_ids:
             outcomes[task_id] = _error_row(task_id, "failed", str(exc))
+        return _result(task_ids, outcomes)
+
+    if confirm_stopped:
+        from runtime_protocol.stuck_task import confirmation_identity
+        cli_identity = {'command': 'python -m astrid_runtime tasks clear --confirm-stopped',
+                        'executable': sys.executable, 'host': socket.gethostname(),
+                        'user': str(os.getuid()) if hasattr(os, 'getuid') else os.environ.get('USERNAME', 'unknown')}
+        for task_id in unique_ids:
+            if task_id in outcomes:
+                continue
+            try:
+                marker = tasks[task_id].get('stuck')
+                if not marker:
+                    # Response-loss/boot replay must retain the durable exact
+                    # assertion, even when the advisory hint is no longer true.
+                    marker = observations[task_id].get('pending_stop_confirmation')
+                if not marker:
+                    raise RuntimeError('confirmation requires a stuck local task')
+                client.cancel_task(task_id, expected_version=int(tasks[task_id]['version']), idempotency_key=str(uuid.uuid4()))
+                current = client.confirm_task_stopped(task_id, confirmation_identity(marker), cli_identity)
+                outcomes[task_id] = {'task_id': task_id, 'outcome': 'settled' if current.get('settled') else 'unresolved',
+                                     'state': current.get('state')}
+            except Exception as exc:
+                outcomes[task_id] = _error_row(task_id, 'failed', str(exc))
         return _result(task_ids, outcomes)
 
     # Canonical cancel is the only task cancellation mechanism. A terminal
@@ -243,6 +270,15 @@ def clear_tasks(paths, task_ids: list[str], *, credential_reader, client_factory
             if isinstance(details, Mapping) and details:
                 outcomes[task_id]["abandon_details"] = dict(details)
 
+    for task_id, row in outcomes.items():
+        if row.get('outcome') == 'unresolved':
+            try:
+                marker = client.get_task_settlement(task_id).get('task', {}).get('stuck')
+                if marker:
+                    row['stuck'] = marker
+                    row['stop_explanation'] = 'Runtime cannot prove that every child of the dead pack host stopped.'
+            except Exception:
+                pass
     return _result(task_ids, outcomes)
 
 

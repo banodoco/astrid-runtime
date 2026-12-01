@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import shlex
 import stat
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -75,10 +76,16 @@ def _blocker_text(blockers: list[dict[str, object]], *, task_count: int) -> tupl
             f"{blocker['task_id']} [{blocker['blocker_kind']}; "
             f"{blocker['kind']}; {blocker['state']}; {age_text}]"
         )
+    for task_id in sorted({str(blocker["task_id"]) for blocker in blockers}):
+        marker = next((row.get('stuck') for row in blockers if row['task_id'] == task_id and row.get('stuck')), None)
+        if marker:
+            details.append(marker['hint'])
+        else:
+            details.append(f"To request settlement: python -m astrid_runtime tasks clear {shlex.quote(task_id)}")
     return headline, "\n".join([headline, *details])
 
 
-def _interruption_report(connection: sqlite3.Connection) -> dict[str, object]:
+def _interruption_report(connection: sqlite3.Connection, *, support_root=None) -> dict[str, object]:
     """Describe every durable reason a stop/restart/upgrade is unsafe."""
     tables = _tables(connection)
     if not {"tasks", "attempts"}.issubset(tables):
@@ -187,6 +194,14 @@ def _interruption_report(connection: sqlite3.Connection) -> dict[str, object]:
         or unreleased_reservations
     )
     task_count = len({str(row["task_id"]) for row in blockers})
+    from .stuck_task import stuck_local_task
+    if 'execution_bindings' in tables and 'executor_id' in task_columns:
+        for task_id in {str(row['task_id']) for row in blockers}:
+            marker = stuck_local_task(connection, task_id, support_root=support_root, observed_at=observed_at)
+            if marker:
+                for row in blockers:
+                    if row['task_id'] == task_id:
+                        row['stuck'] = marker
     headline, message = _blocker_text(blockers, task_count=task_count)
     return {
         "safe": not is_blocked,
@@ -217,7 +232,7 @@ def _normalized_blocker(
     }
 
 
-def inspect_interruption_state(root: str | Path) -> dict[str, object]:
+def inspect_interruption_state(root: str | Path, *, support_root=None) -> dict[str, object]:
     """Observe committed lifecycle blockers without changing realm data.
 
     SQLite may maintain WAL/SHM bookkeeping; this advisory observation never
@@ -229,13 +244,14 @@ def inspect_interruption_state(root: str | Path) -> dict[str, object]:
     try:
         connection.execute("PRAGMA query_only=ON")
         connection.execute("BEGIN")
-        return _interruption_report(connection)
+        return (_interruption_report(connection) if support_root is None else
+                _interruption_report(connection, support_root=support_root))
     finally:
         connection.close()
 
 
-def assert_interruption_safe(root: str | Path) -> dict[str, object]:
-    report = inspect_interruption_state(root)
+def assert_interruption_safe(root: str | Path, *, support_root=None) -> dict[str, object]:
+    report = inspect_interruption_state(root, support_root=support_root)
     if not report["safe"]:
         raise ConflictError(
             str(report["message"]),
@@ -249,6 +265,7 @@ def interruption_fence(
     root: str | Path,
     *,
     timeout_seconds: float = 5.0,
+    support_root=None,
 ) -> Iterator[dict[str, object]]:
     """Hold SQLite's write fence while a live owner is identity-stopped.
 
@@ -258,13 +275,17 @@ def interruption_fence(
     The transaction is always rolled back because this authority writes no
     lifecycle rows itself.
     """
-    assert_interruption_safe(root)
+    if support_root is None:
+        assert_interruption_safe(root)
+    else:
+        assert_interruption_safe(root, support_root=support_root)
     _, database = _regular_database(root)
     connection = sqlite3.connect(database, timeout=float(timeout_seconds))
     connection.row_factory = sqlite3.Row
     try:
         connection.execute("BEGIN IMMEDIATE")
-        report = _interruption_report(connection)
+        report = (_interruption_report(connection) if support_root is None else
+                  _interruption_report(connection, support_root=support_root))
         if not report["safe"]:
             raise ConflictError(
                 str(report["message"]),

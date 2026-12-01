@@ -19,7 +19,7 @@ import pytest
 if os.name != "nt":
     import fcntl
 
-from tests.lanes import requires_posix_uid_metadata
+from tests.lanes import requires_linux_tree_custody, requires_posix_uid_metadata
 
 from runtime_protocol.errors import ConflictError
 from runtime_protocol import platform as runtime_platform
@@ -802,6 +802,56 @@ def _terminal_cleanup_launcher(preparer):
     launcher.preparer = preparer
     launcher._watch_thread = None
     return launcher
+
+
+@requires_linux_tree_custody
+def test_dead_host_empty_group_does_not_prove_its_children_stopped(tmp_path):
+    """A detached child survives both the host wait and an empty host group.
+
+    This is a native-process counterexample, not an admitted pack execution.
+    Keep the orphan's pipe so the test can stop it without numeric signalling.
+    """
+    from runtime_protocol.local_execution_supervisor import RetainedProcess
+    from test_local_worker import host_only_profile_case
+
+    read_fd, write_fd = os.pipe()
+    host = subprocess.Popen([sys.executable, "-I", "-c", """
+import os, subprocess, sys
+fd = int(sys.argv[1])
+child = subprocess.Popen([sys.executable, '-I', '-c',
+    'import os,sys; os.read(int(sys.argv[1]),1)', str(fd)],
+    pass_fds=(fd,), start_new_session=True, stdout=subprocess.DEVNULL)
+print(child.pid, flush=True)
+sys.stdin.buffer.read(1)
+""", str(read_fd)], pass_fds=(read_fd,), start_new_session=True,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    os.close(read_fd)
+    retained = RetainedProcess(host)
+    try:
+        child_pid = int(host.stdout.readline())
+        assert os.getpgid(host.pid) == host.pid
+        assert os.getpgid(child_pid) == child_pid
+        # Kill and reap only the original owner, through its retained Popen.
+        host.kill()
+        assert retained.wait(5) == -signal.SIGKILL
+        assert runtime_platform.process_identity(host.pid) is None
+        assert runtime_platform._linux_group_members(host.pid) == []
+        assert runtime_platform.process_identity(child_pid) is not None
+
+        preparer = CrossProcessWorkerPreparer(
+            profile=host_only_profile_case(), config={}, environment={})
+        # No retained owner or acknowledged child shutdown can be reconstructed
+        # from a receipt path, epoch, host absence, or empty original group.
+        with pytest.raises(ConflictError, match="original retained owner"):
+            preparer.stop_owned({"owner_epoch": "previous-boot", "custody_scope": str(tmp_path)})
+        assert runtime_platform.process_identity(child_pid) is not None
+    finally:
+        os.close(write_fd)  # EOF stops the detached child.
+        if retained.exit_code is None:
+            host.kill()
+            retained.wait(5)
+        host.stdin.close()
+        host.stdout.close()
 
 
 def test_host_only_ack_then_real_original_child_reap_closes_and_clears(retained_host_cleanup):

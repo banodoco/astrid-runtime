@@ -1603,8 +1603,9 @@ class RuntimeHandler(BaseHTTPRequestHandler):
 
     def _is_task_settlement_control(self):
         path = [unquote(x) for x in urlsplit(getattr(self, "path", "")).path.split("/") if x]
-        return (getattr(self, "command", None) == "GET" and len(path) == 5
-                and path[:3] == ["v1", "control", "tasks"] and path[4] == "settlement")
+        return (len(path) == 5 and path[:3] == ["v1", "control", "tasks"]
+                and ((getattr(self, "command", None) == "GET" and path[4] == "settlement")
+                     or (getattr(self, "command", None) == "POST" and path[4] == "confirm-stopped")))
 
     def _task_settlement_control(self):
         identity = self._identity("admin")
@@ -1614,6 +1615,8 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         if daemon is None:
             raise ConflictError("task settlement requires daemon ownership")
         task_id = unquote(urlsplit(self.path).path.split("/")[4])
+        if self.command == 'POST':
+            return self._send(200, daemon.confirm_task_stopped(task_id, self._body(), identity=identity))
         return self._send(200, daemon.task_settlement(task_id, identity=identity))
 
     def _is_remote_credential_control(self):

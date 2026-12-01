@@ -110,6 +110,24 @@
         "runtime_session_id": { "type": "string", "minLength": 1 }
       }
     },
+    "StopConfirmationRequest": {
+      "type": "object", "additionalProperties": false,
+      "required": ["expected", "cli_identity"],
+      "properties": {
+        "expected": { "type": "object", "additionalProperties": false,
+          "required": ["attempt_id", "lease_id", "fence", "runtime_epoch", "executor_incarnation", "evidence_digest"],
+          "properties": {
+            "attempt_id": { "type": "string", "minLength": 1 },
+            "lease_id": { "type": "string", "minLength": 1 },
+            "fence": { "type": "integer", "minimum": 1 },
+            "runtime_epoch": { "type": "integer", "minimum": 1 },
+            "executor_incarnation": { "type": "string", "minLength": 1 },
+            "evidence_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+          }
+        },
+        "cli_identity": { "type": "object", "minProperties": 1 }
+      }
+    },
     "TaskSettlement": {
       "type": "object", "additionalProperties": false,
       "required": ["task_id", "state", "settled", "blockers", "task"],
@@ -119,6 +137,7 @@
         "settled": { "type": "boolean" },
         "blockers": { "type": "array", "items": { "type": "object" } },
         "task": { "$ref": "task.json" },
+        "pending_stop_confirmation": { "$ref": "#/definitions/StopConfirmationRequest/properties/expected" },
         "lost_disposition": {
           "description": "Current durable owner-abandon decision; absent after retry or a later terminal event. Never inferred from worker result data.",
           "type": "object", "additionalProperties": false,

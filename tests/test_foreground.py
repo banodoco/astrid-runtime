@@ -219,6 +219,19 @@ def test_run_foreground_stops_only_when_handler_event_is_set(tmp_path, monkeypat
     assert boundary.stops == 1
 
 
+def test_run_foreground_prints_log_path_to_original_stderr(tmp_path, monkeypatch, capsys):
+    paths = RuntimePaths.sandbox(tmp_path / "support")
+    monkeypatch.setattr(cli, "platform", SimpleNamespace(
+        log_dir=lambda _home: tmp_path / "logs",
+        owner_only=lambda _path: None,
+        install_stop_handlers=lambda callback: (callback() or (lambda: None)),
+    ))
+    monkeypatch.setattr(cli, "ForegroundRuntimeBoundary", lambda: _Boundary())
+    monkeypatch.setattr(cli, "bootstrap", lambda *_: (_ for _ in ()).throw(OSError("bind denied")))
+    cli._run_foreground(paths, cli.BootstrapConfig(), json_mode=True)
+    assert f"Astrid Runtime log: {tmp_path / 'logs' / 'runtime.log'}" in capsys.readouterr().err
+
+
 def test_run_foreground_treats_stop_during_startup_as_failure(tmp_path, monkeypatch, capsys):
     paths = RuntimePaths.sandbox(tmp_path / "support")
     boundary = _Boundary()
