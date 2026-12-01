@@ -674,6 +674,7 @@ def census(*, include_topology=False) -> LinuxCensus:
         return result
 
     topology_first = {}
+    topology_unresolved = set()
     clock_first = None
     if include_topology:
         try:
@@ -693,7 +694,7 @@ def census(*, include_topology=False) -> LinuxCensus:
             try:
                 topology_first[pid] = _read_census_topology(root, pid)
             except (OSError, ValueError, UnicodeError):
-                pass
+                topology_unresolved.add(pid)
         try:
             record = _read_census_record(root, pid, boot)
             if record is None:
@@ -770,11 +771,13 @@ def census(*, include_topology=False) -> LinuxCensus:
                             }
                     else:
                         before_disappearance.pop(pid, None)
+                        topology_unresolved.add(pid)
                     continue
                 if pid in identity_unavailable:
                     intervening = identity_unavailable[pid]
                     if not intervening or any(stat != second for stat in intervening):
                         before_disappearance.pop(pid, None)
+                        topology_unresolved.add(pid)
                         continue
                 ticks, parent, group, session, kind = second
                 if pid in records:
@@ -793,6 +796,7 @@ def census(*, include_topology=False) -> LinuxCensus:
                 pass  # Preserve only the already qualified earlier sample.
             except (OSError, ValueError, UnicodeError):
                 before_disappearance.pop(pid, None)
+                topology_unresolved.add(pid)
 
     try:
         final_pids = _census_pids(root)
@@ -806,7 +810,7 @@ def census(*, include_topology=False) -> LinuxCensus:
                 try:
                     first_topology = _read_census_topology(root, pid)
                 except (OSError, ValueError, UnicodeError):
-                    pass
+                    topology_unresolved.add(pid)
             try:
                 first = _read_census_record(root, pid, boot)
                 if first is None or first[1] == "dying":
@@ -831,6 +835,9 @@ def census(*, include_topology=False) -> LinuxCensus:
                             appeared_parents[pid] = parent_before
                     except (OSError, ValueError, UnicodeError):
                         pass
+                if pid in topology_unresolved:
+                    observed_appeared.add(pid)
+                    continue
                 records[pid] = first
                 if kind == "exited":
                     result.exited[pid] = row["birth_id"]
@@ -892,6 +899,15 @@ def census(*, include_topology=False) -> LinuxCensus:
                     result.topology_clock = {**result.topology_scope, **clock_first}
             except (OSError, ValueError, UnicodeError, AttributeError):
                 pass
+    # A failed topology read may have observed contradictory private-group
+    # membership. Later matching reads cannot erase that uncertainty, even
+    # when the row disappears. Keep it opaque for the rest of this census.
+    for pid in topology_unresolved:
+        result.unknown.setdefault(pid, "Linux process topology observation unresolved")
+        result.live.pop(pid, None)
+        result.exited.pop(pid, None)
+        result.topology.pop(pid, None)
+        before_disappearance.pop(pid, None)
     for pid in (pids | appeared) - final_pids:
         result.topology.pop(pid, None)
         result.live.pop(pid, None)

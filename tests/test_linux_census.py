@@ -962,3 +962,81 @@ def test_exit_before_first_identity_read_retains_only_the_observed_z_evidence(mo
     assert observed.exited == ({21: zombie[0]["birth_id"]} if second_read else {})
     assert (21 in observed.unknown) is (gone or not second_read)
     assert "uid" not in observed.topology[21] and "birth_id" not in observed.topology[21]
+
+
+@pytest.mark.parametrize('gone',[False,True],ids=['still-visible','disappeared'])
+@pytest.mark.parametrize('appeared',[False,True],ids=['initial-row','appeared-row'])
+def test_topology_contradiction_stays_unresolved_after_later_matching_reads(monkeypatch,tmp_path,appeared,gone):
+    # Real topology and record readers; only proc stat contents and sweep inventory are modeled.
+    directory=tmp_path/'21';directory.mkdir();(directory/'ns').mkdir()
+    (directory/'ns/pid').touch();(directory/'status').write_bytes(b'Uid: 501 501 501 501\n')
+    a=('101',20,20,20,'live')
+    b=('101',20,150,20,'live') # A transient private-group observation must not be forgotten.
+    samples=iter([a,b,a,a,a,a])
+    native_topology=linux._read_census_topology; native_record=linux._read_census_record
+    parent=_record(20,0,100)
+    _census_fixture(monkeypatch,{20:[parent,parent]})
+    _topology_fixture(monkeypatch,{20:[('100',0,20,20,'live')]*2})
+    parent_topology=linux._read_census_topology
+    scans=iter([{20} if appeared else {20,21}, {20,21} if appeared or not gone else {20}, {20} if gone else {20,21}])
+    monkeypatch.setattr(linux,'_proc_root',lambda:tmp_path)
+    monkeypatch.setattr(linux,'_census_pids',lambda root:next(scans))
+    monkeypatch.setattr(linux,'_read_census_stat',lambda directory,pid:next(samples))
+    monkeypatch.setattr(linux,'_read_census_record',lambda root,pid,boot:parent if pid==20 else native_record(root,pid,boot))
+    monkeypatch.setattr(linux,'_read_census_topology',lambda root,pid:parent_topology(root,pid) if pid==20 else native_topology(root,pid))
+    monkeypatch.setattr(linux,'_read_observation_clock',lambda root:_clock())
+    result=process_binding.census(include_topology=True)
+    with pytest.raises(StopIteration):next(samples)
+    assert 21 not in result.topology, 'observed A/B topology contradiction was discarded'
+    assert 21 in result.unknown and result.status == 'partial'
+    assert 21 not in result.live and 21 not in result.exited
+
+
+# Requires the Plan 38 Agent consumer; run explicitly with its checkout on
+# pythonpath until that cross-repository version is pinned by its owner.
+@pytest.mark.integration
+def test_contradictory_arrival_cannot_exclude_private_group_observation(monkeypatch,tmp_path):
+    from astrid.core.execution import process_group as groups, custody_broker
+    CLOCK = {'boot_id': BOOT, 'pidns_inode': 7, **_clock()}
+    directory=tmp_path/'21';directory.mkdir();(directory/'ns').mkdir();(directory/'ns/pid').touch()
+    (directory/'status').write_bytes(b'Uid: 501 501 501 501\n')
+    a=('101',20,20,20,'live');b=('101',20,150,20,'live')
+    samples=iter([a,b,a,a,a,a])
+    native_topology=linux._read_census_topology;native_record=linux._read_census_record
+    birth=lambda ticks:platform.linux_birth_id(str(ticks),boot_id=BOOT,pidns_inode=7)
+    parent=({'pid':20,'uid':501,'parent_pid':0,'process_group':20,'session_id':20,'birth_id':birth(100)},'live','100')
+    scans=iter([{20},{20,21},{20}])
+    monkeypatch.setattr(linux,'_proc_root',lambda:tmp_path)
+    monkeypatch.setattr(linux,'_census_boot',lambda root:BOOT)
+    monkeypatch.setattr(linux,'_census_pids',lambda root:next(scans))
+    monkeypatch.setattr(linux,'_census_topology_scope',lambda root,boot:{'boot_id':BOOT,'pidns_inode':7})
+    monkeypatch.setattr(linux,'_read_observation_clock',lambda root:{k:v for k,v in CLOCK.items() if k not in ('boot_id','pidns_inode')})
+    monkeypatch.setattr(linux,'_read_census_stat',lambda directory,pid:next(samples))
+    monkeypatch.setattr(linux,'_read_census_record',lambda root,pid,boot:parent if pid==20 else native_record(root,pid,boot))
+    monkeypatch.setattr(linux,'_read_census_topology',lambda root,pid:('100',0,20,20,'live') if pid==20 else native_topology(root,pid))
+    result=process_binding.census(include_topology=True)
+    with pytest.raises(StopIteration):next(samples)
+    def snapshot():
+        value=groups._Census({pid:groups._ProcessInfo(pid,row['parent_pid'],row['process_group'],row['birth_id'],uid=row['uid'],session=row['session_id']) for pid,row in result.live.items()})
+        value.unknown=dict(result.unknown);value.topology={pid:dict(row) for pid,row in result.topology.items()}
+        value.topology_scope=dict(result.topology_scope);value.topology_clock=dict(result.topology_clock)
+        value.exited=dict(result.exited);value.unverified_parents=frozenset(result.unverified_parents)
+        value.status=result.status;value.failure=result.failure
+        return value
+    owner=custody_broker.ProcessCustody(scope_root=tmp_path/'owner')
+    process=SimpleNamespace(pid=150,returncode=0,poll=lambda:0,_astrid_process_birth=birth(150),_astrid_process_group_id=150,_astrid_tree_members={150:birth(150)},_astrid_custody=owner)
+    owner.process=process;owner._handles[150]=(birth(150),object())
+    owner._linux_birth_clocks={(150,birth(150)):dict(CLOCK)}
+    monkeypatch.setattr(groups,'_process_snapshot',snapshot)
+    monkeypatch.setattr(owner,'signal',lambda *a,**k:pytest.fail('unexpected signal'))
+    value=snapshot()
+    excludable=groups._scoped_linux_rows_excludable(value,{(150,birth(150))},owner._linux_birth_clocks,{21},groups={150},sessions={150})
+    # A separate hypothetical private-group row is a negative control; do not
+    # insert it into the producer result used by the public absence check.
+    value.topology.setdefault(21, {'pid':21, 'start_ticks':'101', 'parent_pid':20,
+                                  'process_group':20, 'session_id':20, 'kind':'live'})['process_group']=150
+    assert not groups._scoped_linux_rows_excludable(value,{(150,birth(150))},owner._linux_birth_clocks,{21},groups={150},sessions={150})
+    assert not excludable
+    assert 21 in result.unknown and 21 not in result.topology
+    with pytest.raises(groups.CleanupUncertainError):
+        groups.verify_tree_absent(process)
