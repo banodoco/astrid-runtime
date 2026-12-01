@@ -185,7 +185,7 @@ def read_revocations(support_root, realm_id, *, required_sequence=None, required
             os.close(fd)
 
 
-def record_revocations(support_root, realm_id, additions):
+def record_revocations(support_root, realm_id, additions, *, required_sequence=None, required_key_id=None):
     """Merge a validated actor->entries batch before the realm transaction commits."""
     root = absolute_path(support_root)
     path = root / LOCK_NAME
@@ -193,6 +193,8 @@ def record_revocations(support_root, realm_id, additions):
     fd = -1
     try:
         fd, _ = ensure_parent_at(path, identity)
+        if required_sequence is not None and not _exists(fd, LOCK_NAME):
+            raise ConflictError("previously observed revocation journal is missing")
         with _locked(fd, create=True) as created:
             if created:
                 # A pre-existing journal whose lock vanished is uncertainty,
@@ -204,6 +206,11 @@ def record_revocations(support_root, realm_id, additions):
             else:
                 key = _key(fd)
                 payload = _load(fd, key)
+            if required_sequence is not None:
+                prior_snapshot = payload["realms"].get(realm_id)
+                if (prior_snapshot is None or prior_snapshot["sequence"] < required_sequence
+                        or "sha256:" + hashlib.sha256(key).hexdigest() != required_key_id):
+                    raise ConflictError("previously observed revocation journal identity or sequence changed")
             new_realm = realm_id not in payload["realms"]
             snapshot = payload["realms"].setdefault(realm_id, {"sequence": 0, "actors": {}})
             changed = False

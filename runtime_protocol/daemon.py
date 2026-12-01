@@ -1387,6 +1387,9 @@ class RuntimeDaemon:
             self._release_offline_custody(candidate_owner)
             validate_parent(self.root, active_identity)
             validate_parent(candidate, candidate_identity)
+            # Preserve admitted pre-journal tombstones before activation; a
+            # candidate prepared before that floor must be restored afresh.
+            self.service._seed_grant_revocation_journal()
             first = verify_restore_candidate(candidate, directory_identity=candidate_identity, revocation_support_root=self.support_root)
             if self.service.realm["id"] != first["manifest"].get("realm", {}).get("id"):
                 raise ConflictError("replacement realm identity does not match the live realm")

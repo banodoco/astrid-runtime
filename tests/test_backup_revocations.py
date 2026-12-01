@@ -262,8 +262,31 @@ def test_backup_revocation_journal_identity_and_live_loss_fail_closed(tmp_path):
             (support / name).unlink()
         with pytest.raises(ConflictError, match="revocation journal"):
             status(original)
+        with pytest.raises(ConflictError, match="revocation journal"):
+            original.backup(tmp_path / "must-not-reinitialize")
+        assert not (tmp_path / "must-not-reinitialize").exists()
         # A signed post-feature backup remembers its journal identity even
         # if the entire local journal authority was lost.
         with pytest.raises(ConflictError, match="revocation journal"):
             original.restore(early, tmp_path / "destination")
         assert not (tmp_path / "destination").exists()
+
+
+@pytest.mark.parametrize("reapprove_first", [False, True])
+def test_backup_revocation_prejournal_live_ledger_floor_is_retained(tmp_path, reapprove_first):
+    root, support = tmp_path / "realm", tmp_path / "support"
+    RealmStore.initialize(root).close()
+    early = tmp_path / "early"
+    # Model the existing R16-P35 service before a support journal existed.
+    with closing(RuntimeService(root)) as legacy:
+        first = approve(legacy, "approve")
+        create_backup(legacy.store, early, key_path=support / "backup-auth.key")
+        legacy.revoke_grant(first["grant_id"], "legacy-revoke", identity=ALICE)
+    with closing(RuntimeService(root, support_root=support)) as current:
+        if reapprove_first:
+            assert current.reapprove_grant(first["grant_id"], "renew", identity=ALICE)["generation"] == 2
+        candidate = tmp_path / "restored"
+        current.restore(early, candidate)
+        verify_restore_candidate(candidate)
+        with closing(RuntimeService(candidate, support_root=support)) as restored:
+            assert not status(restored)["authorized"] and status(restored)["generation"] == 1
