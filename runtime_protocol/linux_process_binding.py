@@ -824,6 +824,11 @@ def census(*, include_topology=False, capture_kthreads=False) -> LinuxCensus:
     return result
 
 
+# Release 16 trusts the observer's procfs. Workloads able to change the
+# observer's mounts are outside the custody threat model. Release 17 hardening
+# options include a protected proc mount or per-host cgroup containment.
+# KVM and older vhost workers can serve a custody process even when their
+# kernel lineage is disjoint from it.
 def _is_kthread(pid, topology, flags):
     return bool(flags & 0x00200000) and (pid == 2 or topology[1] == 2) and topology[4] == "live"
 

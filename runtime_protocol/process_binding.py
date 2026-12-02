@@ -153,6 +153,8 @@ def census(*, include_topology=False, capture_kthreads=False):
     return linux_process_binding.census()
 
 
+# Opt in only for process-lineage coverage on an observer-controlled procfs.
+# Callers requiring resource or cgroup containment must leave this disabled.
 def prove_namespace_denied_kthreads(native, *, denied_pids, custody_root_pid, custody_root_birth_id,
                                     custody_process_group, custody_session_id, custody_observation_clock) -> bool:
     """Classify a batch of denied rows for this sample, failing closed on any error."""
