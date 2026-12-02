@@ -165,6 +165,28 @@ def test_stream_and_hash_do_not_hold_sqlite_transaction(service, monkeypatch):
     assert service.store.conn.execute('SELECT COUNT(*) FROM generations').fetchone()[0] == 1
 
 
+def test_image_import_and_legacy_catalog_verified_dimensions(service):
+    project = service.create_project({'name': 'Images', 'slug': 'images'}, idempotency_key='images')['id']
+    imported = service.import_media(project, PNG, media_type='image/png', actor_id='owner',
+                                    idempotency_key='image')['data']
+    generation = service.get_generation(imported['generation_id'])
+    assert (generation['metadata']['params']['width'], generation['metadata']['params']['height']) == (1, 1)
+    # An older import has no stored dimensions. Its exact selection digest must
+    # remain usable while verified reads derive the facts from the same bytes.
+    metadata = generation['metadata']
+    metadata['params']['width'] = metadata['params']['height'] = None
+    service.store.conn.execute('UPDATE generations SET metadata_json=? WHERE id=?',
+                               (json.dumps(metadata), imported['generation_id']))
+    selector = {'asset': 'legacy', 'generation_id': imported['generation_id'],
+                'variant_id': imported['variant_id']}
+    selection = service.get_project_media_selection(project, selector, authorize=lambda: None)
+    before = tuple(service.store.conn.iterdump())
+    verified = service.get_project_verified_media(project, selection, authorize=lambda: None)
+    assert (verified['width'], verified['height']) == (1, 1)
+    assert verified['selection'] == selection
+    assert tuple(service.store.conn.iterdump()) == before
+
+
 @pytest.mark.parametrize(('data', 'media_type'), [(b'not a PNG', 'image/png'), (PNG, 'video/mp4'), (PNG, 'image/jpeg'), (b'#EXTM3U\nhttps://example.com/file', 'video/mp4')])
 def test_ui_media_validation_rejects_undecodable_or_mismatched_data(service, data, media_type):
     project = service.create_project({'name': 'Bad media', 'slug': 'bad'}, idempotency_key='bad-project')['id']
