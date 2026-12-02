@@ -40,7 +40,7 @@ def proc(tmp_path, monkeypatch):
     return tmp_path
 
 
-def sample(proc, monkeypatch, *, error=errno.EACCES):
+def sample(proc, monkeypatch, *, error=errno.EACCES, capture=True):
     directories = {(proc / str(pid)).stat().st_ino for pid in (2, DENIED)}
     native = os.stat
 
@@ -50,7 +50,7 @@ def sample(proc, monkeypatch, *, error=errno.EACCES):
         return native(path, *args, dir_fd=dir_fd, **kwargs)
 
     monkeypatch.setattr(os, "stat", stat)
-    return process_binding.census(include_topology=True)
+    return process_binding.census(include_topology=True, capture_denials=capture)
 
 
 def prove(census, **overrides):
@@ -111,3 +111,10 @@ def test_incomplete_or_contradictory_evidence_keeps_refusal(proc, monkeypatch, c
             return native(name, flags, *args, dir_fd=dir_fd, **kwargs)
         monkeypatch.setattr(os, "open", open_file)
     assert prove(census, **options) is False
+
+
+def test_ordinary_census_retains_refusal_without_collecting_exclusion_evidence(proc, monkeypatch):
+    census = sample(proc, monkeypatch, capture=False)
+    assert DENIED in census.unknown
+    assert not census.namespace_denials
+    assert not prove(census)

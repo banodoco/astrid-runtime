@@ -476,7 +476,7 @@ def _read_census_uid(directory: int) -> int:
         raise _CensusIdentityUnavailable("Linux effective UID observation unavailable") from exc
 
 
-def _read_census_record(root, pid: int, boot: str | None):
+def _read_census_record(root, pid: int, boot: str | None, *, capture_denial=False):
     """Bracket a single incarnation and topology using its proc directory fd."""
     import os
     if type(pid) is not int or pid <= 0:
@@ -500,7 +500,7 @@ def _read_census_record(root, pid: int, boot: str | None):
                     namespace = os.stat("ns/pid", dir_fd=directory).st_ino
                 except OSError as exc:
                     unavailable = _CensusIdentityUnavailable("Linux PID namespace observation unavailable")
-                    if isinstance(exc, PermissionError):
+                    if capture_denial and isinstance(exc, PermissionError):
                         inode = os.fstat(directory)
                         unavailable.proc_directory = (inode.st_dev, inode.st_ino)
                     raise unavailable from exc
@@ -646,7 +646,7 @@ def _read_census_topology(root, pid):
         os.close(directory)
 
 
-def census(*, include_topology=False) -> LinuxCensus:
+def census(*, include_topology=False, capture_denials=False) -> LinuxCensus:
     """Return live identities and separate positive Z witnesses.
 
     Status is relative to the visible proc mount, not proof of global process
@@ -696,7 +696,9 @@ def census(*, include_topology=False) -> LinuxCensus:
             except (OSError, ValueError, UnicodeError):
                 pass
         try:
-            record = _read_census_record(root, pid, boot)
+            record = (_read_census_record(root, pid, boot, capture_denial=True)
+                      if capture_denials and result.topology_scope is not None
+                      else _read_census_record(root, pid, boot))
             if record is None:
                 raise OSError("enumerated process disappeared")
             if record[1] == "dying":

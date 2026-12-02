@@ -141,11 +141,13 @@ def resume_once(authority):
     return _native_call("resume_once", authority)
 
 
-def census(*, include_topology=False):
+def census(*, include_topology=False, capture_denials=False):
     """Linux proc observations; optional topology is never native authority."""
     if not sys.platform.startswith("linux"):
         raise NotImplementedError("Linux proc census is unavailable on this OS")
     from . import linux_process_binding
+    if capture_denials:
+        return linux_process_binding.census(include_topology=True, capture_denials=True)
     if include_topology:
         return linux_process_binding.census(include_topology=True)
     return linux_process_binding.census()
