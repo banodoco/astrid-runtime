@@ -19,6 +19,7 @@ broker refuses it before any signal.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 import errno
 import hashlib
 import json
@@ -398,6 +399,7 @@ class LinuxCensus:
         self.unverified_parents: tuple[int, ...] = ()
         # Optional visible-mount topology, never canonical identity or custody.
         self.topology: dict[int, dict] = {}
+        self._kthread_witnesses = {}
         self.topology_scope: dict | None = None
         # Required for age comparisons, independently of PID coordinates.
         self.topology_clock: dict | None = None
@@ -418,7 +420,7 @@ def _census_boot(root) -> str:
     return boot
 
 
-def _read_census_stat(directory: int, pid: int):
+def _read_census_stat(directory: int, pid: int, *, include_flags=False):
     import os
     with os.fdopen(os.open("stat", os.O_RDONLY | os.O_CLOEXEC, dir_fd=directory), "rb") as stream:
         prefix, separator, suffix = stream.read().rpartition(b")")
@@ -442,7 +444,12 @@ def _read_census_stat(directory: int, pid: int):
         kind = "live"
     else:
         raise OSError("unknown Linux process state")
-    return fields[19].decode("ascii"), ppid, pgid, session, kind
+    topology = (fields[19].decode("ascii"), ppid, pgid, session, kind)
+    if include_flags:
+        if not fields[6].isdigit():
+            raise OSError("malformed Linux process flags")
+        return topology, int(fields[6])
+    return topology
 
 
 def _parse_census_uid(lines) -> int:
@@ -475,7 +482,7 @@ def _read_census_uid(directory: int) -> int:
         raise _CensusIdentityUnavailable("Linux effective UID observation unavailable") from exc
 
 
-def _read_census_record(root, pid: int, boot: str | None):
+def _read_census_record(root, pid: int, boot: str | None, *, capture_kthreads=False):
     """Bracket a single incarnation and topology using its proc directory fd."""
     import os
     if type(pid) is not int or pid <= 0:
@@ -487,7 +494,10 @@ def _read_census_record(root, pid: int, boot: str | None):
         return None
     try:
         try:
-            first = _read_census_stat(directory, pid)
+            if capture_kthreads:
+                first, flags = _read_census_stat(directory, pid, include_flags=True)
+            else:
+                first = _read_census_stat(directory, pid)
             # Nondumpable processes may have root-owned proc directories even
             # while their effective UID is unprivileged. Do not infer identity
             # or authority from that inode metadata.
@@ -498,7 +508,13 @@ def _read_census_record(root, pid: int, boot: str | None):
                 try:
                     namespace = os.stat("ns/pid", dir_fd=directory).st_ino
                 except OSError as exc:
-                    raise _CensusIdentityUnavailable("Linux PID namespace observation unavailable") from exc
+                    unavailable = _CensusIdentityUnavailable("Linux PID namespace observation unavailable")
+                    if (capture_kthreads and isinstance(exc, PermissionError)
+                            and _is_kthread(pid, first, flags)
+                            and _read_census_stat(directory, pid, include_flags=True) == (first, flags)):
+                        inode = os.fstat(directory)
+                        unavailable.kthread_witness = (inode.st_dev, inode.st_ino, first, flags)
+                    raise unavailable from exc
                 if namespace <= 0:
                     raise OSError("Linux PID namespace observation malformed")
             second_uid = _read_census_uid(directory)
@@ -641,7 +657,7 @@ def _read_census_topology(root, pid):
         os.close(directory)
 
 
-def census(*, include_topology=False) -> LinuxCensus:
+def census(*, include_topology=False, capture_kthreads=False) -> LinuxCensus:
     """Return live identities and separate positive Z witnesses.
 
     Status is relative to the visible proc mount, not proof of global process
@@ -691,13 +707,19 @@ def census(*, include_topology=False) -> LinuxCensus:
             except (OSError, ValueError, UnicodeError):
                 pass
         try:
-            record = _read_census_record(root, pid, boot)
+            if capture_kthreads and result.topology_scope is not None:
+                record = _read_census_record(root, pid, boot, capture_kthreads=True)
+            else:
+                record = _read_census_record(root, pid, boot)
             if record is None:
                 raise OSError("enumerated process disappeared")
             if record[1] == "dying":
                 raise OSError("dying process is not a zombie witness")
             records[pid] = record
         except _CensusIdentityUnavailable as exc:
+            witness = getattr(exc, "kthread_witness", None)
+            if witness is not None:
+                result._kthread_witnesses[pid] = witness
             identity_unavailable[pid] = exc.stat_observations
             result.unknown[pid] = str(exc)
         except (OSError, ValueError, UnicodeError) as exc:
@@ -800,6 +822,81 @@ def census(*, include_topology=False) -> LinuxCensus:
     else:
         result.status = "complete"
     return result
+
+
+def _is_kthread(pid, topology, flags):
+    return bool(flags & 0x00200000) and (pid == 2 or topology[1] == 2) and topology[4] == "live"
+
+
+def prove_namespace_denied_kthreads(native, *, denied_pids, custody_root_pid, custody_root_birth_id,
+                                    custody_process_group, custody_session_id, custody_observation_clock):
+    """Revalidate all proposed exclusions together. No handle leaves this call."""
+    root = _proc_root()
+    if not isinstance(native, LinuxCensus) or not isinstance(denied_pids, (set, frozenset, tuple)):
+        return False
+    wanted = set(denied_pids)
+    if not wanted or any(type(pid) is not int or pid <= 0 for pid in wanted):
+        return False
+    clock = observation_clock()
+    if (clock is None or clock != native.topology_clock or clock != custody_observation_clock
+            or native.topology_scope != {"boot_id": clock["boot_id"], "pidns_inode": clock["pidns_inode"]}):
+        return False
+    leader = native.live.get(custody_root_pid)
+    if (not leader or custody_root_pid in wanted or custody_root_pid <= 1
+            or custody_root_pid != custody_session_id or custody_root_pid != custody_process_group
+            or leader["birth_id"] != custody_root_birth_id or leader["pid"] != custody_root_pid
+            or leader["process_group"] != custody_process_group or leader["session_id"] != custody_session_id):
+        return False
+    leader_ticks = native.topology[custody_root_pid]["start_ticks"]
+    if platform.linux_birth_id(leader_ticks, **native.topology_scope) != custody_root_birth_id:
+        return False
+    if any(row["parent_pid"] in wanted for row in native.topology.values()):
+        return False
+
+    with ExitStack() as held:
+        directories = {}
+        poller = select.poll()
+        for pid in sorted(wanted):
+            if (native.unknown.get(pid) != "Linux PID namespace observation unavailable"
+                    or pid in native.live or pid in native.exited or pid in native.unverified_parents):
+                return False
+            dev, ino, stat, flags = native._kthread_witnesses[pid]
+            row = native.topology[pid]
+            if (row["pid"] != pid or stat != (row["start_ticks"], row["parent_pid"], row["process_group"],
+                                               row["session_id"], row["kind"])
+                    or int(stat[0]) <= int(leader_ticks) or not _is_kthread(pid, stat, flags)
+                    or custody_root_pid in stat[1:4]):
+                return False
+            # Open the liveness witness before binding the numeric proc lookup.
+            # If this pidfd names an older occupant, its exit also fails the batch.
+            fd = platform.pidfd_open(pid)
+            held.callback(os.close, fd)
+            poller.register(fd, select.POLLIN)
+            directory = os.open(root / str(pid), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            held.callback(os.close, directory)
+            inode = os.fstat(directory)
+            if (inode.st_dev, inode.st_ino) != (dev, ino):
+                return False
+            if _read_census_stat(directory, pid, include_flags=True) != (stat, flags):
+                return False
+            try:
+                os.stat("ns/pid", dir_fd=directory)
+            except PermissionError:
+                pass
+            else:
+                return False
+            directories[pid] = directory
+        if observation_clock() != clock:
+            return False
+        for pid, directory in directories.items():
+            dev, ino, stat, flags = native._kthread_witnesses[pid]
+            inode = os.stat(root / str(pid), follow_symlinks=False)
+            if ((inode.st_dev, inode.st_ino) != (dev, ino)
+                    or _read_census_stat(directory, pid, include_flags=True) != (stat, flags)):
+                return False
+        # The original kernel objects must all still be live after the final
+        # stat reads. The observation grants no authority to signal any PID.
+        return not poller.poll(0)
 
 
 def zombie_birth(pid: int) -> str | None:

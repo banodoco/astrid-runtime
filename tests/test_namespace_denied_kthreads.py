@@ -1,0 +1,170 @@
+"""Kernel-thread classification uses real stat parsing and a batch liveness check."""
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from runtime_protocol import linux_process_binding as linux
+from runtime_protocol import platform, process_binding
+
+pytestmark = pytest.mark.skipif(not hasattr(os, "O_DIRECTORY") or not hasattr(linux.select, "poll"),
+                                reason="requires Linux-style directory reads and poll")
+BOOT = "b38142f7-84c5-487d-95a4-8180cbff3972"
+FLAGS = 0x4208060
+SCOPE = {"boot_id": BOOT, "pidns_inode": 77}
+CLOCK = {**SCOPE, "time_ns_inode": 14, "boottime_offset_ns": 0}
+
+
+def stat_line(pid, *, ticks=50, parent=2, group=0, session=0, flags=FLAGS):
+    fields = ["I", str(parent), str(group), str(session)] + ["0"] * 16
+    fields[6] = str(flags)
+    fields[19] = str(ticks)
+    return f"{pid} (test worker) {' '.join(fields)}\n"
+
+
+@pytest.fixture
+def sample(tmp_path, monkeypatch):
+    monkeypatch.setattr(linux, "_proc_root", lambda: tmp_path)
+    monkeypatch.setattr(linux, "observation_clock", lambda: dict(CLOCK))
+    monkeypatch.setattr(process_binding, "sys", SimpleNamespace(platform="linux"))
+    birth = platform.linux_birth_id("40", **SCOPE)
+    native = linux.LinuxCensus()
+    native.status = "partial"
+    native.topology_scope, native.topology_clock = SCOPE, CLOCK
+    native.live[90] = dict(pid=90, parent_pid=1, process_group=90, session_id=90, birth_id=birth, uid=100)
+    native.topology[90] = dict(pid=90, parent_pid=1, process_group=90, session_id=90,
+                               start_ticks="40", kind="live")
+    original_stat = os.stat
+    def deny(path, *args, **kwargs):
+        if path == "ns/pid" and kwargs.get("dir_fd") is not None:
+            raise PermissionError()
+        return original_stat(path, *args, **kwargs)
+    monkeypatch.setattr(linux.os, "stat", deny)
+    writers = {}
+    def pidfd(pid):
+        fd, writers[pid] = os.pipe()
+        return fd
+    monkeypatch.setattr(platform, "pidfd_open", pidfd)
+
+    def put(pid, **kw):
+        path = tmp_path / str(pid)
+        path.mkdir(exist_ok=True)
+        (path / "stat").write_text(stat_line(pid, **kw))
+        (path / "status").write_text("Uid:\t0 0 0 0\n")
+        with pytest.raises(linux._CensusIdentityUnavailable) as denial:
+            linux._read_census_record(tmp_path, pid, BOOT, capture_kthreads=True)
+        witness = getattr(denial.value, "kthread_witness", None)
+        if witness is not None:
+            native._kthread_witnesses[pid] = witness
+        ticks, parent, group, session, kind = denial.value.stat_observations[0]
+        native.topology[pid] = dict(pid=pid, parent_pid=parent, process_group=group,
+                                    session_id=session, start_ticks=ticks, kind=kind)
+        native.unknown[pid] = str(denial.value)
+        return path / "stat"
+
+    def prove(*pids):
+        return process_binding.prove_namespace_denied_kthreads(
+            native, denied_pids=frozenset(pids), custody_root_pid=90, custody_root_birth_id=birth,
+            custody_process_group=90, custody_session_id=90, custody_observation_clock=CLOCK)
+    yield SimpleNamespace(put=put, prove=prove, native=native, writers=writers)
+    for fd in writers.values():
+        os.close(fd)
+
+
+@pytest.mark.parametrize("pid,parent,flags,accepted", [
+    (81, 2, FLAGS, True), (2, 0, FLAGS, True), (81, 2, 0x60, False),
+    (81, 1, FLAGS, False), (2, 0, 0, False),
+])
+def test_requires_both_kernel_bit_and_parent(sample, pid, parent, flags, accepted):
+    sample.put(pid, parent=parent, flags=flags)
+    assert sample.prove(pid) is accepted
+
+
+def test_detached_userspace_session_leader_observation_refused(sample):
+    # Observable state from the independent native review after reparenting.
+    sample.put(81, parent=1, group=81, session=81, flags=0x400000)
+    assert not sample.prove(81)
+
+
+@pytest.mark.parametrize("change", ["flags", "ticks", "pid", "reuse", "bad", "no-stat", "denied",
+                                    "wrong-clock", "related-child", "root-birth", "no-witness"])
+def test_close_refuses_inconsistent_observation(sample, monkeypatch, change):
+    path = sample.put(81)
+    if change == "flags":
+        path.write_text(stat_line(81, flags=FLAGS ^ 0x40))
+    elif change == "ticks":
+        path.write_text(stat_line(81, ticks=51))
+    elif change == "pid":
+        path.write_text(stat_line(82))
+    elif change == "reuse":
+        path.parent.rename(path.parent.with_name("old"))
+        path.parent.mkdir()
+        path.write_text(stat_line(81, flags=0, ticks=50))
+    elif change == "bad":
+        path.write_text("malformed")
+    elif change == "no-stat":
+        path.unlink()
+    elif change == "denied":
+        monkeypatch.setattr(linux, "_read_census_stat", lambda *a, **kw: (_ for _ in ()).throw(PermissionError()))
+    elif change == "wrong-clock":
+        monkeypatch.setattr(linux, "observation_clock", lambda: None)
+    elif change == "related-child":
+        sample.native.topology[91] = dict(sample.native.topology[90], parent_pid=81)
+    elif change == "root-birth":
+        sample.native.live[90]["birth_id"] = "wrong"
+    else:
+        sample.native._kthread_witnesses.clear()
+    assert not sample.prove(81)
+
+
+@pytest.mark.parametrize("mutation", ["none", "flag", "start", "userspace", "earlier-exit"])
+def test_batch_rechecks_after_open_and_after_scope_close(sample, monkeypatch, mutation):
+    first = sample.put(81)
+    sample.put(82)
+    original_clock = linux.observation_clock
+    calls = 0
+    def clock():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            if mutation == "flag":
+                first.write_text(stat_line(81, flags=FLAGS ^ 0x40))
+            elif mutation == "start":
+                first.write_text(stat_line(81, ticks=52))
+            elif mutation == "userspace":
+                first.write_text(stat_line(81, flags=0, parent=90, ticks=52))
+        return original_clock()
+    monkeypatch.setattr(linux, "observation_clock", clock)
+    read = linux._read_census_stat
+    def observe(fd, pid, **kw):
+        if calls == 2 and pid == 82 and mutation == "earlier-exit":
+            os.close(sample.writers.pop(81))
+        return read(fd, pid, **kw)
+    monkeypatch.setattr(linux, "_read_census_stat", observe)
+    assert sample.prove(81, 82) is (mutation == "none")
+    assert calls == 2
+
+
+def test_flag_change_during_denial_capture_yields_no_witness(sample, monkeypatch):
+    read = linux._read_census_stat
+    calls = 0
+    def changing(fd, pid, **kwargs):
+        nonlocal calls
+        calls += 1
+        stat, flags = read(fd, pid, **kwargs)
+        return stat, flags if calls == 1 else flags ^ 0x40
+    monkeypatch.setattr(linux, "_read_census_stat", changing)
+    sample.put(81)
+    assert calls == 2 and 81 not in sample.native._kthread_witnesses
+    assert not sample.prove(81)
+
+
+def test_missing_namespace_is_not_a_permission_witness(sample, monkeypatch):
+    real_stat = os.stat
+    def missing(path, *args, **kwargs):
+        if path == "ns/pid" and "dir_fd" in kwargs:
+            raise FileNotFoundError()
+        return real_stat(path, *args, **kwargs)
+    monkeypatch.setattr(os, "stat", missing)
+    sample.put(81)
+    assert not sample.prove(81)

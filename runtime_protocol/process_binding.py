@@ -141,14 +141,31 @@ def resume_once(authority):
     return _native_call("resume_once", authority)
 
 
-def census(*, include_topology=False):
+def census(*, include_topology=False, capture_kthreads=False):
     """Linux proc observations; optional topology is never native authority."""
     if not sys.platform.startswith("linux"):
         raise NotImplementedError("Linux proc census is unavailable on this OS")
     from . import linux_process_binding
+    if include_topology and capture_kthreads:
+        return linux_process_binding.census(include_topology=True, capture_kthreads=True)
     if include_topology:
         return linux_process_binding.census(include_topology=True)
     return linux_process_binding.census()
+
+
+def prove_namespace_denied_kthreads(native, *, denied_pids, custody_root_pid, custody_root_birth_id,
+                                    custody_process_group, custody_session_id, custody_observation_clock) -> bool:
+    """Classify a batch of denied rows for this sample, failing closed on any error."""
+    if not sys.platform.startswith("linux"):
+        return False
+    from . import linux_process_binding
+    try:
+        return linux_process_binding.prove_namespace_denied_kthreads(
+            native, denied_pids=denied_pids, custody_root_pid=custody_root_pid,
+            custody_root_birth_id=custody_root_birth_id, custody_process_group=custody_process_group,
+            custody_session_id=custody_session_id, custody_observation_clock=custody_observation_clock)
+    except Exception:
+        return False
 
 
 def observation_clock():
