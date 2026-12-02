@@ -398,6 +398,7 @@ class LinuxCensus:
         self.unverified_parents: tuple[int, ...] = ()
         # Optional visible-mount topology, never canonical identity or custody.
         self.topology: dict[int, dict] = {}
+        self.namespace_denials: dict[int, tuple[int, int]] = {}
         self.topology_scope: dict | None = None
         # Required for age comparisons, independently of PID coordinates.
         self.topology_clock: dict | None = None
@@ -498,7 +499,11 @@ def _read_census_record(root, pid: int, boot: str | None):
                 try:
                     namespace = os.stat("ns/pid", dir_fd=directory).st_ino
                 except OSError as exc:
-                    raise _CensusIdentityUnavailable("Linux PID namespace observation unavailable") from exc
+                    unavailable = _CensusIdentityUnavailable("Linux PID namespace observation unavailable")
+                    if isinstance(exc, PermissionError):
+                        inode = os.fstat(directory)
+                        unavailable.proc_directory = (inode.st_dev, inode.st_ino)
+                    raise unavailable from exc
                 if namespace <= 0:
                     raise OSError("Linux PID namespace observation malformed")
             second_uid = _read_census_uid(directory)
@@ -699,6 +704,8 @@ def census(*, include_topology=False) -> LinuxCensus:
             records[pid] = record
         except _CensusIdentityUnavailable as exc:
             identity_unavailable[pid] = exc.stat_observations
+            if getattr(exc, "proc_directory", None) is not None:
+                result.namespace_denials[pid] = exc.proc_directory
             result.unknown[pid] = str(exc)
         except (OSError, ValueError, UnicodeError) as exc:
             result.unknown[pid] = str(exc)
@@ -800,6 +807,114 @@ def census(*, include_topology=False) -> LinuxCensus:
     else:
         result.status = "complete"
     return result
+
+
+def _observer_namespace_row(root, pid, row, denied_directory):
+    """Bind status PID coordinates and all topology fields through one proc dirfd."""
+    import os
+    directory = os.open(root / str(pid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        inode = os.fstat(directory)
+        if denied_directory is not None and (inode.st_dev, inode.st_ino) != denied_directory:
+            return False
+        expected = (row["start_ticks"], row["parent_pid"], row["process_group"],
+                    row["session_id"], row["kind"])
+        if _read_census_stat(directory, pid) != expected:
+            return False
+        with os.fdopen(os.open("status", os.O_RDONLY | os.O_CLOEXEC, dir_fd=directory), "rb") as stream:
+            lines = stream.read().splitlines()
+        # With the mount bound to the observer, a single NSpid component
+        # identifies a task in that namespace. Nested or hidden mappings refuse.
+        coordinates = [line.split() for line in lines if line.startswith(b"NSpid:")]
+        if coordinates != [[b"NSpid:", str(pid).encode("ascii")]]:
+            return False
+        return (_read_census_stat(directory, pid) == expected
+                and os.path.samestat(inode, os.stat(root / str(pid), follow_symlinks=False)))
+    finally:
+        os.close(directory)
+
+
+def prove_namespace_denied_disjoint(census, *, denied_pid, custody_root_pid,
+                                    custody_root_birth_id, custody_process_group,
+                                    custody_session_id, custody_observation_clock):
+    """Classify a younger denied row for one exact live private root, without authority."""
+    if not isinstance(census, LinuxCensus) or census.status != "partial":
+        return False
+    try:
+        rows = census.topology
+        scope = census.topology_scope
+        root = _proc_root()
+        if (type(denied_pid) is not int or type(custody_root_pid) is not int or custody_root_pid <= 2
+                or custody_root_pid != custody_process_group or custody_root_pid != custody_session_id
+                or denied_pid == custody_root_pid or denied_pid not in census.namespace_denials
+                or census.unknown.get(denied_pid) != "Linux PID namespace observation unavailable"
+                or not scope or _census_topology_scope(root, _census_boot(root)) != scope):
+            return False
+        if (not census.topology_clock or census.topology_clock != custody_observation_clock
+                or {**scope, **_read_age_eligible_clock(root)} != custody_observation_clock):
+            return False
+        # Every enumerated name must retain topology across both sweeps.
+        # A missing row could hide a child of the candidate.
+        if (rows.keys() != census.unknown.keys() | census.live.keys() | census.exited.keys()
+                or census.unknown.keys() != census.namespace_denials.keys()
+                or any(rows[pid]["parent_pid"] not in census.namespace_denials
+                       for pid in census.unverified_parents)):
+            return False
+        registered = census.live[custody_root_pid]
+        leader = rows[custody_root_pid]
+        if (registered["birth_id"] != custody_root_birth_id
+                or custody_root_birth_id != platform.linux_birth_id(
+                    leader["start_ticks"], boot_id=scope["boot_id"], pidns_inode=scope["pidns_inode"])
+                or (leader["process_group"], leader["session_id"]) != (custody_process_group, custody_session_id)
+                or rows[denied_pid]["kind"] != "live"
+                or int(rows[denied_pid]["start_ticks"]) <= int(leader["start_ticks"])):
+            return False
+
+        children = {}
+        for pid, row in rows.items():
+            parent = row["parent_pid"]
+            if parent:
+                if parent not in rows or int(rows[parent]["start_ticks"]) > int(row["start_ticks"]):
+                    return False
+                children.setdefault(parent, []).append(pid)
+            elif pid not in (1, 2):
+                return False
+
+        # Resolve even detached components. A cycle cannot establish a parent edge.
+        anchored = {0}
+        for pid in rows:
+            path = set()
+            while pid not in anchored:
+                if pid in path:
+                    return False
+                path.add(pid)
+                pid = rows[pid]["parent_pid"]
+            anchored.update(path)
+
+        related = set()
+        pid = denied_pid
+        while pid:
+            if pid in related:
+                return False
+            related.add(pid)
+            pid = rows[pid]["parent_pid"]
+        pending = list(children.get(denied_pid, ()))
+        while pending:
+            pid = pending.pop()
+            if pid in related:
+                return False
+            related.add(pid)
+            pending.extend(children.get(pid, ()))
+        for pid in related:
+            row = rows[pid]
+            if (pid == custody_root_pid or row["process_group"] == custody_process_group
+                    or row["session_id"] == custody_session_id
+                    or not _observer_namespace_row(root, pid, row, census.namespace_denials.get(pid))):
+                return False
+        return (_census_topology_scope(root, _census_boot(root)) == scope
+                and {**scope, **_read_age_eligible_clock(root)} == custody_observation_clock)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return False
 
 
 def zombie_birth(pid: int) -> str | None:

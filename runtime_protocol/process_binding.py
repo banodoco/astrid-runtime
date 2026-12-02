@@ -151,6 +151,36 @@ def census(*, include_topology=False):
     return linux_process_binding.census()
 
 
+def prove_namespace_denied_disjoint(
+    census_snapshot,
+    *,
+    denied_pid,
+    custody_root_pid,
+    custody_root_birth_id,
+    custody_process_group,
+    custody_session_id,
+    custody_observation_clock,
+):
+    """Classify a denied census row as disjoint; never returns authority.
+
+    False means the caller must preserve its current refusal. The Linux
+    provider binds the classification to the sampled proc incarnation,
+    observer PID namespace, full ancestry and visible descendants.
+    """
+    if backend() != "linux":
+        return False
+    from . import linux_process_binding
+    return linux_process_binding.prove_namespace_denied_disjoint(
+        census_snapshot,
+        denied_pid=denied_pid,
+        custody_root_pid=custody_root_pid,
+        custody_root_birth_id=custody_root_birth_id,
+        custody_process_group=custody_process_group,
+        custody_session_id=custody_session_id,
+        custody_observation_clock=custody_observation_clock,
+    )
+
+
 def observation_clock():
     """Capture eligible zero-offset Linux clock for a contemporaneous birth read.
 
