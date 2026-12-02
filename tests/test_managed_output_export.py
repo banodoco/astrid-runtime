@@ -124,7 +124,7 @@ def test_export_defaults_to_downloads_folder_without_overwriting(tmp_path: Path,
         first = service.export_managed_output(
             association["association_id"], {"destination_filename": association["filename"]}, idempotency_key="default-1",
         )["data"]
-        default = home / "Downloads" / "Astrid exports"
+        default = home / "Downloads"
         assert first["destination"] == {"root": str(default.resolve()), "filename": association["filename"]}
         assert (default / association["filename"]).read_bytes() == payload
         second = service.export_managed_output(
@@ -134,6 +134,34 @@ def test_export_defaults_to_downloads_folder_without_overwriting(tmp_path: Path,
         assert (default / second["destination"]["filename"]).read_bytes() == payload
         assert (default / association["filename"]).read_bytes() == payload
         assert len(list(default.iterdir())) == 2
+    finally:
+        service.close()
+
+
+def test_repeated_video_exports_keep_extension_and_preserve_prior_bytes(tmp_path: Path) -> None:
+    root = tmp_path / "realm"
+    export_root = tmp_path / "exports"
+    export_root.mkdir()
+    service, association, _task, payload, _epoch = _settled_service(
+        root, export_root, filename="timeline.mp4",
+    )
+    try:
+        names = []
+        for index in range(1, 4):
+            result = service.export_managed_output(
+                association["association_id"],
+                {"destination_filename": association["filename"]},
+                idempotency_key=f"repeated-video-export-{index}",
+            )["data"]
+            names.append(result["destination"]["filename"])
+
+        assert names == [
+            "timeline.mp4",
+            "timeline-2.mp4",
+            "timeline-3.mp4",
+        ]
+        assert all(name.endswith(".mp4") for name in names)
+        assert all((export_root / name).read_bytes() == payload for name in names)
     finally:
         service.close()
 
@@ -213,7 +241,8 @@ def test_collision_safe_export_reserves_temporary_name_budget_for_long_leaf(tmp_
         second_name = second_export["data"]["destination"]["filename"]
         assert len(second_name.encode("utf-8")) <= first._export_leaf_max_bytes()
         assert second_name != first_name
-        assert second_name.count(association["association_id"]) == 1
+        assert second_name.endswith(".bin")
+        assert second_name.endswith("-2.bin")
         assert (export_root / second_name).read_bytes() == payload
     finally:
         first.close()
@@ -269,7 +298,7 @@ def test_generated_http_export_replay_conflict_and_durable_event(tmp_path: Path)
             destination_filename=output.filename,
             idempotency_key="http-export-overwrite",
         )
-        assert second_export["destination"]["filename"].startswith(f"{output.association_id}--")
+        assert second_export["destination"]["filename"] == "retained-render-2.bin"
         assert (export_root / second_export["destination"]["filename"]).read_bytes() == payload
 
         with pytest.raises(ApiError) as unsafe_name:
