@@ -7983,10 +7983,10 @@ class RuntimeService:
         return association, attempt, data, export_filename
 
     def _ensure_export_root(self) -> Path:
-        """Use the configured export root, else default to ~/Downloads/Astrid exports (created on demand)."""
+        """Use the configured export root, else default to ~/Downloads (created on demand)."""
         if self.export_root is not None:
             return self.export_root
-        default = Path.home() / "Downloads" / "Astrid exports"
+        default = Path.home() / "Downloads"
         try:
             default.mkdir(parents=True, exist_ok=True)
             resolved = default.resolve()
@@ -8049,20 +8049,24 @@ class RuntimeService:
         if len(raw) <= limit:
             return str(value)
         truncated = raw[:limit].decode("utf-8", "ignore")
-        return truncated or "output"
+        return truncated or "output"[:max(1, limit)]
 
-    def _collision_safe_export_filename(self, association_id, filename):
-        """Return a deterministic direct-leaf fallback under the export root."""
-        prefix = f"{association_id}--"
+    def _collision_safe_export_filename(self, filename):
+        """Return an available numbered direct-leaf name under the export root."""
         filename = str(filename)
-        if filename.startswith(prefix):
-            filename = filename[len(prefix):]
-        counter = 1
+        stem, extension = os.path.splitext(filename)
+        counter = 2
         while True:
-            suffix = "" if counter == 1 else f"--{counter}"
-            available = self._export_leaf_max_bytes() - len((prefix + suffix).encode("utf-8"))
-            base = self._truncate_utf8(filename, max(1, available))
-            candidate = f"{prefix}{base}{suffix}"
+            suffix = f"-{counter}"
+            available = self._export_leaf_max_bytes() - len((suffix + extension).encode("utf-8"))
+            if available > 0:
+                base = self._truncate_utf8(stem, available)
+                candidate = f"{base}{suffix}{extension}"
+            else:
+                # If an unusually long extension cannot fit, still allocate a
+                # safe leaf rather than exceed the filesystem's name budget.
+                available = self._export_leaf_max_bytes() - len(suffix.encode("utf-8"))
+                candidate = f"{self._truncate_utf8(filename, max(1, available))}{suffix}"
             if not os.path.lexists(self.export_root / candidate):
                 return candidate
             counter += 1
@@ -8114,9 +8118,7 @@ class RuntimeService:
             len(destination_export_filename.encode("utf-8")) > self._export_leaf_max_bytes()
             or os.path.lexists(export_root / destination_export_filename)
         ):
-            destination_export_filename = self._collision_safe_export_filename(
-                association["association_id"], export_filename
-            )
+            destination_export_filename = self._collision_safe_export_filename(export_filename)
         for _attempt in range(100):
             try:
                 self._materialize_export(destination_export_filename, data)
@@ -8124,9 +8126,7 @@ class RuntimeService:
             except ConflictError as exc:
                 if "destination already exists" not in str(exc):
                     raise
-                destination_export_filename = self._collision_safe_export_filename(
-                    association["association_id"], export_filename
-                )
+                destination_export_filename = self._collision_safe_export_filename(export_filename)
         else:
             raise ConflictError("managed-output export could not allocate a collision-safe destination")
         result = {
