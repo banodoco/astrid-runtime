@@ -8778,8 +8778,20 @@ class RuntimeService:
     def _capability_resource(self, row):
         status = row["status"]
         reason = row["unavailable_reason"]
-        if status == "ready" and not self.store.matching_live_executor(row["id"], row["definition_digest"]):
-            status, reason = "unavailable", "no_live_matching_executor"
+        if status == "ready":
+            if not self.store.matching_live_executor(row["id"], row["definition_digest"], include_storage=False):
+                status, reason = "unavailable", "no_live_matching_executor"
+            else:
+                storage = self.store.storage_preflight(row["id"])
+                if not storage["ok"]:
+                    status = "unavailable"
+                    needed = storage["required_bytes"] + storage["floor_bytes"]
+                    reason = (
+                        "Not enough disk space on the Astrid Runtime volume. "
+                        f"{storage['available_bytes'] / 1e9:.2f} GB free, {needed / 1e9:.2f} GB needed "
+                        f"including the {storage['floor_bytes'] / 1e9:.2f} GB reserve. "
+                        "Free disk space and try again."
+                    )
         return {"capability_id": row["id"], "definition_digest": row["definition_digest"], "status": status, "required_resource_keys": json.loads(row["required_resource_keys_json"]), "estimated_scratch_bytes": row["estimated_scratch_bytes"], "estimated_output_bytes": row["estimated_output_bytes"], "unavailable_reason": reason}
 
     @_verified_mutation
