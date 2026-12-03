@@ -311,3 +311,107 @@ def test_workload_writable_parent_migration_control_refuses(tmp_path, monkeypatc
     monkeypatch.setattr(cg.os, "access", effective_write_access)
     with pytest.raises(cg.CgroupError, match="unprotected cgroup migration boundary"):
         cg._installed_root()
+
+
+@pytest.fixture
+def interrupted_retirement(binding, monkeypatch):
+    """Simulate kernfs rmdir followed by a crash before record unlink."""
+    path, leaf, _record = binding
+    (leaf / 'cgroup.events').write_text('frozen 1\npopulated 0\n')
+    (leaf / 'cgroup.procs').write_text('')
+    original_rmdir = os.rmdir
+    original_unlink = Path.unlink
+
+    def kernfs_rmdir(name, *, dir_fd):
+        assert (os.fstat(dir_fd).st_ino, name) == (leaf.parent.stat().st_ino, leaf.name)
+        for control in leaf.iterdir():
+            original_unlink(control)
+        original_rmdir(name, dir_fd=dir_fd)
+
+    def crash_before_record_unlink(file, *args, **kwargs):
+        if file == path:
+            raise RuntimeError("simulated crash after kernfs rmdir")
+        return original_unlink(file, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cg.os, 'rmdir', kernfs_rmdir)
+        patch.setattr(Path, 'unlink', crash_before_record_unlink)
+        with pytest.raises(RuntimeError, match='simulated crash'):
+            cg.recover(path).close()
+    assert not leaf.exists() and json.loads(path.read_text())['phase'] == 'drained'
+    return path, leaf
+
+
+def test_recover_drained_after_rmdir_and_consume_record(interrupted_retirement):
+    path, _leaf = interrupted_retirement
+    record = json.loads(path.read_text())
+    with pytest.raises(cg.CgroupError, match='differs from requested'):
+        cg.recover(path, expected_pid=record['pid'] + 1)
+    work = cg.recover(path, expected_pid=record['pid'], expected_birth_id=record['birth_id'])
+    assert work.is_closed()
+    assert work.members() == () and work.member_identities() == {}
+    work.send_signal(signal.SIGTERM)
+    work.kill()
+    work.close()
+    assert not path.exists()
+
+
+@pytest.mark.parametrize('change', ['live', 'legacy', 'parent', 'replacement', 'reused-ino', 'boot', 'scope'])
+def test_missing_or_changed_retirement_evidence_refuses(interrupted_retirement, monkeypatch, change):
+    path, leaf = interrupted_retirement
+    record = json.loads(path.read_text())
+    if change == 'live':
+        record['phase'] = 'live'
+    elif change == 'legacy':
+        del record['retirement_parent']
+    elif change == 'parent':
+        record['retirement_parent'][-1] = '00'
+    elif change in ('replacement', 'reused-ino'):
+        leaf.mkdir()
+        if change == 'reused-ino':
+            # A new kernfs generation can occupy the old inode coordinate.
+            st = leaf.stat()
+            record['dev'], record['ino'] = st.st_dev, st.st_ino
+            record['retirement_leaf'][:2] = [st.st_dev, st.st_ino]
+    elif change == 'boot':
+        monkeypatch.setattr(cg, '_boot_id', lambda: 'another-boot')
+    else:
+        monkeypatch.setattr(cg, '_installed_root', lambda: leaf.parent / 'different')
+    path.write_text(json.dumps(record))
+    with pytest.raises(cg.CgroupError):
+        cg.recover(path)
+    assert path.exists()
+
+
+def test_drained_leaf_renamed_does_not_certify_closure(binding):
+    path, leaf, record = binding
+    fd = os.open(leaf.parent, os.O_DIRECTORY)
+    child = os.open(leaf, os.O_DIRECTORY)
+    try:
+        record.update(phase='drained', retirement_parent=cg._directory_identity(fd),
+                      retirement_leaf=cg._directory_identity(child))
+    finally:
+        os.close(fd)
+        os.close(child)
+    path.write_text(json.dumps(record))
+    leaf.rename(leaf.with_name('renamed'))
+    with pytest.raises(cg.CgroupError, match='renamed'):
+        cg.recover(path)
+    assert path.exists()
+
+
+def test_retirement_consumption_refuses_uninspectable_sibling(interrupted_retirement, monkeypatch):
+    path, leaf = interrupted_retirement
+    work = cg.recover(path)
+    (leaf.parent / 'sibling').mkdir()
+    original = os.stat
+
+    def denied(name, *args, **kwargs):
+        if name == 'sibling' and 'dir_fd' in kwargs:
+            raise PermissionError('sibling census unavailable')
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'stat', denied)
+    with pytest.raises(cg.CgroupError, match='sibling census unavailable'):
+        work.close()
+    assert path.exists()

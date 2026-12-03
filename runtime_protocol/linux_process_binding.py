@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 import ctypes
+import stat
 import errno
 import hashlib
 import json
@@ -1356,8 +1357,50 @@ def _setup_hint():
     return 'sudo "$(command -v astrid-custody-setup)" --uid "$(id -u)" (from the nonroot workload account)'
 
 
-def _verified_fd(record):
-    if not Path(record['path']).is_relative_to(_installed_root()):
+class _FileHandle(ctypes.Structure):
+    # Linux MAX_HANDLE_SZ is 128. The kernel fills the type and opaque bytes.
+    _fields_ = [('size', ctypes.c_uint), ('kind', ctypes.c_int),
+                ('data', ctypes.c_ubyte * 128)]
+
+
+def _directory_identity(fd):
+    st = os.fstat(fd)
+    handle = _FileHandle(size=128)
+    mount = ctypes.c_int()
+    libc = ctypes.CDLL(None, use_errno=True)
+    lookup = getattr(libc, 'name_to_handle_at', None)
+    if (lookup is None or lookup(fd, b'.', ctypes.byref(handle), ctypes.byref(mount), 0)
+            or not 0 < handle.size <= len(handle.data)):
+        raise CgroupError('cannot bind cgroup generation for retirement')
+    return [st.st_dev, st.st_ino, mount.value, handle.kind,
+            bytes(handle.data[:handle.size]).hex()]
+
+
+def _confirm_absence(record, directory):
+    # kernfs permits a rename within the same parent. A missing name alone
+    # cannot prove that the originally observed leaf was removed.
+    name = Path(record['path']).name
+    def children():
+        result = {}
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name == name:
+                    raise CgroupError('retired cgroup name exists again')
+                st = os.stat(entry.name, dir_fd=directory, follow_symlinks=False)
+                if stat.S_ISDIR(st.st_mode):
+                    identity = (st.st_dev, st.st_ino)
+                    if identity == (record['dev'], record['ino']):
+                        raise CgroupError('retired child cgroup was renamed')
+                    result[entry.name] = identity
+        return result
+    if children() != children():
+        raise CgroupError('retirement parent changed during observation')
+
+
+@contextmanager
+def _verified_location(record, *, allow_retired=False):
+    path = Path(record['path'])
+    if not path.is_relative_to(_installed_root()):
         raise CgroupError('recorded cgroup is outside the installed custody root')
     from .custody_setup import private_hierarchy, _qualified_container_profile
     binding = None
@@ -1365,12 +1408,31 @@ def _verified_fd(record):
         binding = _qualified_container_profile(os.geteuid()).binding()
     if record.get('container_privilege') != binding:
         raise CgroupError('container privileged profile differs from admission')
-    fd = _open_dir(record['path'])
-    st = os.fstat(fd)
-    if (st.st_dev, st.st_ino) != (record['dev'], record['ino']):
-        os.close(fd)
-        raise CgroupError('recorded child cgroup was replaced')
-    return fd
+    directory = _open_dir(path.parent)
+    try:
+        if 'retirement_parent' in record and record['retirement_parent'] != _directory_identity(directory):
+            raise CgroupError('recorded cgroup parent was replaced')
+        try:
+            fd = os.open(path.name, _DIR, dir_fd=directory)
+        except FileNotFoundError:
+            if not (allow_retired and record.get('phase') == 'drained'
+                    and 'retirement_parent' in record and 'retirement_leaf' in record):
+                raise
+            _check_record_privilege(None, record)
+            _confirm_absence(record, directory)
+            yield directory, None
+            return
+        try:
+            _cgroup_fs(fd)
+            st = os.fstat(fd)
+            if ((st.st_dev, st.st_ino) != (record['dev'], record['ino'])
+                    or ('retirement_leaf' in record and record['retirement_leaf'] != _directory_identity(fd))):
+                raise CgroupError('recorded child cgroup was replaced')
+            yield directory, fd
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory)
 
 
 def _all_pids(fd):
@@ -1392,7 +1454,7 @@ def _check_workload_privilege(fd):
     from .custody_setup import private_hierarchy, verify_workload_privilege, _inspect_container
     try:
         if private_hierarchy():
-            verify_workload_privilege(os.geteuid(), _all_pids(fd))
+            verify_workload_privilege(os.geteuid(), () if fd is None else _all_pids(fd))
             return _inspect_container(os.geteuid())
     except (OSError, RuntimeError, ValueError) as exc:
         raise CgroupError(f'cannot verify container workload privilege: {exc}') from exc
@@ -1430,20 +1492,22 @@ class CgroupWorkload:
         with _locked(self.record_path, end) as parent:
             if _load(self.record_path) != self._record:
                 raise CgroupError('cgroup custody record changed')
-            fd = _verified_fd(self._record)
-            try:
-                with _frozen(fd, end):
-                    _check_record_privilege(fd, self._record)
-                    yield fd, end, parent
-            finally:
-                os.close(fd)
+            with _verified_location(self._record, allow_retired=True) as (_directory, fd):
+                if fd is None:
+                    yield None, end, parent
+                else:
+                    with _frozen(fd, end):
+                        _check_record_privilege(fd, self._record)
+                        yield fd, end, parent
 
     def is_closed(self, *, deadline=None):
         with self._operation(deadline) as (fd, _, _parent):
-            return _events(fd)['populated'] == '0'
+            return fd is None or _events(fd)['populated'] == '0'
 
     def members(self, *, deadline=None):
         with self._operation(deadline) as (fd, _, _parent):
+            if fd is None:
+                return ()
             pids = _all_pids(fd)
             if not pids and _events(fd)['populated'] == '1':
                 raise CgroupError('populated cgroup has no observable members')
@@ -1451,6 +1515,8 @@ class CgroupWorkload:
 
     def member_identities(self, *, deadline=None):
         with self._operation(deadline) as (fd, end, _parent):
+            if fd is None:
+                return {}
             observed = {}
             for pid in _all_pids(fd):
                 identity = platform.process_identity(pid, timeout=_remaining(end))
@@ -1465,6 +1531,8 @@ class CgroupWorkload:
         if signum not in (_signals.SIGTERM, _signals.SIGKILL, _signals.SIGUSR1):
             raise CgroupError('signal is outside the admitted custody set')
         with self._operation(deadline) as (fd, end, _parent), ExitStack() as stack:
+            if fd is None:
+                return
             pids = _all_pids(fd)
             handles = []
             for pid in pids:
@@ -1481,6 +1549,8 @@ class CgroupWorkload:
 
     def kill(self, *, deadline=None):
         with self._operation(deadline) as (fd, end, _parent):
+            if fd is None:
+                return
             _all_pids(fd)
             _write(fd, 'cgroup.kill', '1')
             while _events(fd)['populated'] != '0':
@@ -1489,27 +1559,37 @@ class CgroupWorkload:
     def close(self, *, deadline=None):
         end = _end(deadline)
         with _locked(self.record_path, end) as parent:
-            if _load(self.record_path) != self._record:
-                raise CgroupError('cgroup custody record changed')
-            fd = _verified_fd(self._record)
-            try:
+            self._close_locked(parent, end)
+
+    def _close_locked(self, parent, end):
+        if _load(self.record_path) != self._record:
+            raise CgroupError('cgroup custody record changed')
+        with _verified_location(self._record, allow_retired=True) as (directory, fd):
+            if fd is not None:
                 with _frozen(fd, end):
                     _check_record_privilege(fd, self._record)
                     if _events(fd)['populated'] != '0':
                         raise CgroupError('delegated cgroup descendants remain')
-                    drained = {**self._record, 'phase': 'drained'}
+                    drained = {**self._record, 'phase': 'drained',
+                               'retirement_parent': _directory_identity(directory),
+                               'retirement_leaf': _directory_identity(fd)}
                     _persist(self.record_path, drained, parent, replace=True)
                     self._record = drained
                 with os.scandir(fd) as entries:
-                    # Nested bindings belong to their own observers. Preserve
-                    # the verified empty ancestor for their recovery and retry.
                     if any(entry.is_dir(follow_symlinks=False) for entry in entries):
                         return
-                Path(self._record['path']).rmdir()
-                self.record_path.unlink()
-                os.fsync(parent)
-            finally:
-                os.close(fd)
+                name = Path(self._record['path']).name
+                st = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if (st.st_dev, st.st_ino) != (self._record['dev'], self._record['ino']):
+                    raise CgroupError('recorded child cgroup was replaced')
+                os.rmdir(name, dir_fd=directory)
+        # Resolve the canonical parent again immediately before consuming
+        # the record, including on retries after rmdir succeeded.
+        with _verified_location(self._record, allow_retired=True) as (_directory, fd):
+            if fd is not None:
+                raise CgroupError('retired cgroup name exists again')
+            self.record_path.unlink()
+            os.fsync(parent)
 
 
 def recover(record_path, *, expected_pid=None, expected_birth_id=None, deadline=None):
@@ -1519,8 +1599,8 @@ def recover(record_path, *, expected_pid=None, expected_birth_id=None, deadline=
         if ((expected_pid is not None and expected_pid != record['pid']) or
                 (expected_birth_id is not None and expected_birth_id != record['birth_id'])):
             raise CgroupError('recorded cgroup differs from requested custody root')
-        os.close(_verified_fd(record))
-        return CgroupWorkload(path, record)
+        with _verified_location(record, allow_retired=True):
+            return CgroupWorkload(path, record)
 
 
 # The isolated interpreter has no site hooks or workload-supplied environment.
@@ -1620,8 +1700,8 @@ def _launch_at(root, argv, record_path, options, end):
             published = True
             if _load(record_path) != record:
                 raise CgroupError('durable cgroup root binding failed verification')
-            os.close(_verified_fd(record))
-            os.write(gate_write, b'G')
+            with _verified_location(record):
+                os.write(gate_write, b'G')
             error = _ack(ack_read, end)
             if error:
                 raise _ExecFailed(int(error), argv[0])
@@ -1633,12 +1713,9 @@ def _launch_at(root, argv, record_path, options, end):
             if not published:
                 os.rmdir(leaf.name, dir_fd=root_fd)
             elif isinstance(exc, _ExecFailed) and _events(leaf_fd)['populated'] == '0':
-                # The shim reported exec failure and was reaped. No workload
-                # ran, and the kernel confirms there are no descendants.
-                os.close(_verified_fd(record))
-                os.rmdir(leaf.name, dir_fd=root_fd)
-                record_path.unlink()
-                os.fsync(parent)
+                # The shim reported exec failure and was reaped. Use the same
+                # recoverable retirement if interrupted while cleaning it up.
+                CgroupWorkload(record_path, record)._close_locked(parent, end)
             raise
 
 
