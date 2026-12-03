@@ -47,6 +47,10 @@ class LinuxBindingError(ProcessBindingError):
     """Raised when a Linux process token cannot be proven exactly."""
 
 
+class LinuxTransactionRootExited(LinuxBindingError):
+    """The original transaction pidfd positively reported process exit."""
+
+
 class LinuxPidfdUnavailable(LinuxBindingError):
     """No descriptor was opened; callers may retain their established fallback."""
 
@@ -153,22 +157,33 @@ def _identity(value: Mapping[str, object]) -> dict[str, object]:
     return {key: value[key] for key in _IDENTITY_FIELDS}
 
 
-def _check_pidfd(fd: int, pid: int) -> None:
+def _check_pidfd(fd: int, pid: int, *, transaction=None) -> None:
     """Check the retained kernel reference, including exit before PID reuse."""
     poller = select.poll()
     poller.register(fd, select.POLLIN)
-    if poller.poll(0):
-        raise LinuxBindingError("linux retained process is absent or exited")
+    def require_live():
+        if poller.poll(0):
+            if transaction is not None and transaction.exited():
+                raise LinuxTransactionRootExited("transaction root exited during verification")
+            raise LinuxBindingError("linux retained process is absent or exited")
+
+    require_live()
     try:
         fields = Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
         values = [line.split(":", 1)[1].strip() for line in fields if line.startswith("Pid:")]
+        if values == ["-1"] and transaction is not None and transaction.exited():
+            raise LinuxTransactionRootExited("transaction root was reaped before fdinfo validation")
         if len(values) != 1 or int(values[0]) != pid:
             raise LinuxBindingError("linux peer pidfd names another process")
-        platform.pidfd_send_signal(fd, 0)
+        try:
+            platform.pidfd_send_signal(fd, 0)
+        except ProcessLookupError as exc:
+            if exc.errno == errno.ESRCH and transaction is not None and transaction.exited():
+                raise LinuxTransactionRootExited("transaction root exited before pidfd validation") from exc
+            raise
     except (OSError, ValueError) as exc:
         raise LinuxBindingError("linux retained process authority is unavailable") from exc
-    if poller.poll(0):
-        raise LinuxBindingError("linux retained process is absent or exited")
+    require_live()
 
 
 class PeerHandle:
@@ -312,8 +327,10 @@ class TransactionBoundRoot:
         if self._closed:
             raise LinuxBindingError("transaction root handle is closed")
         self._watch.modify(self._fd, select.EPOLLIN)
-        _check_pidfd(self._fd, self.pid)
+        _check_pidfd(self._fd, self.pid, transaction=self)
         current = platform.process_identity(self.pid)
+        if current is None and self.exited():
+            raise LinuxTransactionRootExited("transaction root exited during verification")
         if (current is None or current.get("birth_id") != self.birth_id
                 or current.get("uid") != self.uid or current.get("pid") != self.pid
                 or current.get("process_group") != process_group
@@ -321,7 +338,7 @@ class TransactionBoundRoot:
                 or process_group != self.pid or session_id != self.pid
                 or observation_clock() != self.clock):
             raise LinuxBindingError("transaction root native identity or clock changed")
-        _check_pidfd(self._fd, self.pid)
+        _check_pidfd(self._fd, self.pid, transaction=self)
         return dict(current)
 
     def signal(self, signum: int, *, linux_exit_deadline=None):
