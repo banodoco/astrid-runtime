@@ -1332,16 +1332,21 @@ def _load(record_path):
 def _installed_root():
     from .custody_setup import hierarchy
     uid = os.geteuid()
-    mount = hierarchy()
+    try:
+        mount = hierarchy()
+    except (OSError, RuntimeError) as exc:
+        raise CgroupError(str(exc)) from exc
     outer = mount / f'astrid-{uid}'
     for directory in (mount, outer):
         fd = _open_dir(directory)
         try:
             stat = os.fstat(fd)
-            control = os.stat('cgroup.procs', dir_fd=fd, follow_symlinks=False)
-            if (uid == 0 or stat.st_uid or stat.st_mode & 0o022 or control.st_uid or
-                    os.access('cgroup.procs', os.W_OK, dir_fd=fd, effective_ids=True)):
+            if uid == 0 or stat.st_uid or stat.st_mode & 0o022:
                 raise CgroupError('unprotected cgroup migration boundary')
+            for name in ('cgroup.procs', 'cgroup.threads'):
+                control = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if control.st_uid or os.access(name, os.W_OK, dir_fd=fd, effective_ids=True):
+                    raise CgroupError('unprotected cgroup migration boundary')
         finally:
             os.close(fd)
     return outer / 'launches'
@@ -1354,6 +1359,12 @@ def _setup_hint():
 def _verified_fd(record):
     if not Path(record['path']).is_relative_to(_installed_root()):
         raise CgroupError('recorded cgroup is outside the installed custody root')
+    from .custody_setup import private_hierarchy, _qualified_container_profile
+    binding = None
+    if private_hierarchy():
+        binding = _qualified_container_profile(os.geteuid()).binding()
+    if record.get('container_privilege') != binding:
+        raise CgroupError('container privileged profile differs from admission')
     fd = _open_dir(record['path'])
     st = os.fstat(fd)
     if (st.st_dev, st.st_ino) != (record['dev'], record['ino']):
@@ -1375,6 +1386,21 @@ def _all_pids(fd):
                 finally:
                     os.close(child)
     return pids
+
+
+def _check_workload_privilege(fd):
+    from .custody_setup import private_hierarchy, verify_workload_privilege, _inspect_container
+    try:
+        if private_hierarchy():
+            verify_workload_privilege(os.geteuid(), _all_pids(fd))
+            return _inspect_container(os.geteuid())
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise CgroupError(f'cannot verify container workload privilege: {exc}') from exc
+
+
+def _check_record_privilege(fd, record):
+    if _check_workload_privilege(fd) != record.get('container_privilege'):
+        raise CgroupError('container privileged profile differs from admission')
 
 
 @contextmanager
@@ -1407,6 +1433,7 @@ class CgroupWorkload:
             fd = _verified_fd(self._record)
             try:
                 with _frozen(fd, end):
+                    _check_record_privilege(fd, self._record)
                     yield fd, end, parent
             finally:
                 os.close(fd)
@@ -1467,6 +1494,7 @@ class CgroupWorkload:
             fd = _verified_fd(self._record)
             try:
                 with _frozen(fd, end):
+                    _check_record_privilege(fd, self._record)
                     if _events(fd)['populated'] != '0':
                         raise CgroupError('delegated cgroup descendants remain')
                     drained = {**self._record, 'phase': 'drained'}
@@ -1582,9 +1610,12 @@ def _launch_at(root, argv, record_path, options, end):
             birth = platform.process_identity(process.pid, timeout=_remaining(end))
             if birth is None or _all_pids(leaf_fd) != {process.pid} or select.select([handle], [], [], 0)[0]:
                 raise CgroupError('failed to bind live gated root to delegated cgroup')
+            privilege = _check_workload_privilege(leaf_fd)
             st = os.fstat(leaf_fd)
             record = dict(version=1, path=str(leaf), dev=st.st_dev, ino=st.st_ino,
                           pid=process.pid, birth_id=birth['birth_id'], boot=_boot_id())
+            if privilege is not None:
+                record['container_privilege'] = privilege
             _persist(record_path, record, parent)
             published = True
             if _load(record_path) != record:

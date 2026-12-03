@@ -1,4 +1,5 @@
 """Delegated custody validation and crash-safe publication controls."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,8 @@ import signal
 import pytest
 
 from runtime_protocol import linux_process_binding as cg
+
+_actual_installed_root = cg._installed_root
 
 
 def test_no_delegation_refuses_before_any_workload_executes(tmp_path):
@@ -25,6 +28,8 @@ def test_no_delegation_refuses_before_any_workload_executes(tmp_path):
 def binding(tmp_path, monkeypatch):
     # Unit fixture supplies kernel status deterministically. Only this fixture
     # bypasses fstatfs, which is exercised directly by the refusal test.
+    from runtime_protocol import custody_setup
+    monkeypatch.setattr(custody_setup, 'private_hierarchy', lambda: False)
     monkeypatch.setattr(cg, '_installed_root', lambda: tmp_path)
     monkeypatch.setattr(cg, '_cgroup_fs', lambda fd: None)
     monkeypatch.setattr(cg, '_boot_id', lambda: '12345678-aaaa-ffff-bbbb-123456789abc')
@@ -100,62 +105,190 @@ def test_exclusive_publication_preserves_original_record(binding):
     assert json.loads(path.read_text()) == record
 
 
-@pytest.mark.parametrize("endpoint", ["user/1234/systemd/private", "user/1234/bus",
-                                     "dbus/system_bus_socket"])
-def test_private_namespace_rejects_visible_manager_endpoints(monkeypatch, tmp_path, endpoint):
+def _thread_status(uid):
+    return (f"Uid: {uid} {uid} {uid} {uid}\nGid: 1234 1234 1234 1234\nGroups: 1234\nNoNewPrivs: 1\n" +
+            "".join(f"{cap}: {0:016x}\n" for cap in ("CapInh", "CapEff", "CapPrm", "CapAmb")))
+
+
+@pytest.fixture
+def container_profile(tmp_path, monkeypatch):
+    from runtime_protocol import custody_setup as setup
+
+    proc, run = tmp_path / "proc", tmp_path / "run"
+    (run / "systemd").mkdir(parents=True)
+    (proc / "1/ns").mkdir(parents=True)
+    (proc / "self").symlink_to(proc / "1")
+    namespaces = []
+    for name in ("pid", "mnt", "user", "cgroup"):
+        ns = proc / "1/ns" / name
+        ns.touch()
+        namespaces.append(ns.stat().st_ino)
+    boot = proc / "sys/kernel/random/boot_id"
+    boot.parent.mkdir(parents=True)
+    boot.write_text("boot-a")
+    task = proc / "1/task/1"
+    task.mkdir(parents=True)
+    (task / "ns").symlink_to(proc / "1/ns")
+    executable = tmp_path / "init"
+    executable.write_bytes(b"qualified image bytes")
+    (task / "exe").symlink_to(executable)
+    (proc / "1/exe").symlink_to(executable)
+    argv = b"/sbin/init\0"
+    (task / "cmdline").write_bytes(argv)
+    (task / "stat").write_bytes(b"1 (init) S " + b"0 " * 18 + b"42")
+    status = _thread_status(0)
+    (task / "status").write_text(status)
+    st = executable.stat()
+    role = setup.PrivilegedRole(1, 1, 42, st.st_dev, st.st_ino,
+                                hashlib.sha256(b"qualified image bytes").hexdigest(),
+                                hashlib.sha256(argv).hexdigest(),
+                                tuple(sorted(status.encode().splitlines())))
+    profile = setup.ContainerProfile("boot-a", tuple(namespaces), 1234, frozenset({1234}), frozenset({role}))
+    monkeypatch.setattr(setup, "_qualified_container_profile", lambda uid: profile)
+    return proc, run
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("systemd-pid1", "PID 1 is systemd"), ("systemd-dir", "/run/systemd/system"),
+    ("privileged", "no image-qualified role"), ("unknown", "cannot verify"),
+    ("exe", "no image-qualified role"), ("argv", "no image-qualified role"),
+    ("boot", "scope changed"), ("missing-role", "cannot verify"),
+])
+@pytest.mark.parametrize("operation", ["launch", "is_closed", "close"])
+def test_private_namespace_privilege_refusal(binding, container_profile, monkeypatch, change, reason, operation):
+    from runtime_protocol import custody_setup as setup
+
+    record_path, leaf, record = binding
+    work = cg.CgroupWorkload(record_path, record)
+    (leaf / "cgroup.events").write_text("frozen 1\npopulated 0\n")
+    proc, run = container_profile
+    # The original observation succeeded. Repeat the same check after a change.
+    setup._inspect_container(1234, proc=proc, run=run)
+    if change == "systemd-dir":
+        (run / "systemd/system").mkdir()
+    elif change == "systemd-pid1":
+        (proc / "1/exe").unlink()
+        (proc / "1/exe").symlink_to("/usr/bin/systemd")
+    elif change == "privileged":
+        import shutil
+        shutil.copytree(proc / "1/task/1", proc / "2/task/2", symlinks=True)
+        (proc / "2/task/2/stat").write_bytes(b"2 (init) S " + b"0 " * 18 + b"42")
+    elif change == "unknown":
+        (proc / "1/task/1/status").unlink()
+    elif change == "missing-role":
+        (proc / "1/task/1").rename(proc / "1/task/4")
+    elif change == "exe":
+        (proc / "1/task/1/exe").write_bytes(b"changed")
+    elif change == "argv":
+        (proc / "1/task/1/cmdline").write_bytes(b"/bin/sh\0")
+    elif change == "boot":
+        (proc / "sys/kernel/random/boot_id").write_text("boot-b")
+
+    monkeypatch.setattr(cg, "_installed_root", _actual_installed_root)
+    monkeypatch.setattr(setup, "hierarchy", lambda: setup._inspect_container(1234, proc=proc, run=run))
+    monkeypatch.setattr(cg, "_current_path", lambda: leaf)
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "tcp:host=localhost")
+    with pytest.raises(cg.CgroupError, match=reason):
+        if operation == "launch":
+            cg.launch(["/usr/bin/false"], record_path=record_path.parent / "new")
+        else:
+            getattr(work, operation)()
+    assert record_path.exists() and leaf.exists() and not (record_path.parent / "new").exists()
+
+
+def test_unqualified_image_refuses_before_walking_proc(tmp_path):
     from runtime_protocol import custody_setup
-
-    for name in ("DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS",
-                 "DBUS_STARTER_ADDRESS", "SYSTEMD_BUS_ADDRESS"):
-        monkeypatch.delenv(name, raising=False)
-    path = tmp_path / endpoint
-    path.parent.mkdir(parents=True)
-    path.touch()
-    monkeypatch.setattr(custody_setup, "Path", lambda path: tmp_path / Path(path).relative_to("/run"))
-    with pytest.raises(RuntimeError, match="endpoint present"):
-        custody_setup._refuse_unverified_container(1234)
-    path.unlink()
-    with pytest.raises(RuntimeError, match="persistent workload IPC"):
-        custody_setup._refuse_unverified_container(1234)
+    with pytest.raises(RuntimeError, match="image policy is unverified"):
+        custody_setup._inspect_container(1234, proc=tmp_path / "missing")
 
 
-@pytest.mark.parametrize("name", ["DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS",
-                                  "DBUS_STARTER_ADDRESS", "SYSTEMD_BUS_ADDRESS"])
-def test_container_rejects_explicit_manager_transports(monkeypatch, name):
-    from runtime_protocol import custody_setup
+@pytest.fixture
+def private_binding(binding, container_profile, monkeypatch):
+    from runtime_protocol import custody_setup as setup
 
-    for key in ("DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS",
-                "DBUS_STARTER_ADDRESS", "SYSTEMD_BUS_ADDRESS"):
-        monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv(name, "unclassified-transport")
-    with pytest.raises(RuntimeError, match=name):
-        custody_setup._refuse_unverified_container(1234)
+    proc, run = container_profile
+    (proc / "thread-self").mkdir()
+    (proc / "thread-self/status").write_text(_thread_status(1234))
+    for tid in (123, 124):
+        task = proc / f"123/task/{tid}"
+        task.mkdir(parents=True)
+        (task / "status").write_text(_thread_status(1234))
+    inspect = setup._inspect_container
+    check = setup.verify_workload_privilege
+    monkeypatch.setattr(setup, "private_hierarchy", lambda: True)
+    monkeypatch.setattr(setup, "_inspect_container", lambda uid: inspect(uid, proc=proc, run=run))
+    monkeypatch.setattr(setup, "verify_workload_privilege", lambda uid, pids: check(uid, pids, proc=proc))
+    monkeypatch.setattr(os, "geteuid", lambda: 1234)
+    path, leaf, record = binding
+    fd = os.open(leaf, os.O_DIRECTORY)
+    try:
+        record["container_privilege"] = cg._check_workload_privilege(fd)
+    finally:
+        os.close(fd)
+    path.write_text(json.dumps(record))
+    return proc, leaf, cg.CgroupWorkload(path, record)
+
+
+@pytest.mark.parametrize(("field", "replacement", "reason"), [
+    ("NoNewPrivs", "", "cannot verify NoNewPrivs"),
+    ("NoNewPrivs", "NoNewPrivs: 0", "lacks NoNewPrivs"),
+    *((name, f"{name}: {1:016x}", "has a capability")
+      for name in ("CapEff", "CapPrm", "CapAmb", "CapInh")),
+    ("Uid", "Uid: 1234 1234 0 1234", "unexpected UIDs"),
+    ("Groups", "Groups: 1234 5000", "additional groups"),
+])
+@pytest.mark.parametrize("operation", ["admission", "is_closed", "close"])
+def test_workload_privilege_refuses_any_thread(private_binding, field, replacement, reason, operation):
+    proc, leaf, work = private_binding
+    task = proc / "123/task/124/status"
+    task.write_text("\n".join(replacement if row.startswith(field + ":") else row
+                              for row in task.read_text().splitlines()))
+    with pytest.raises(cg.CgroupError, match=reason):
+        if operation == "admission":
+            fd = os.open(leaf, os.O_DIRECTORY)
+            try:
+                cg._check_workload_privilege(fd)
+            finally:
+                os.close(fd)
+        else:
+            getattr(work, operation)()
+    assert work.record_path.exists() and leaf.exists()
+
+
+def test_closure_refuses_changed_observer_credentials(private_binding):
+    proc, _leaf, work = private_binding
+    status = proc / "thread-self/status"
+    status.write_text(status.read_text().replace("NoNewPrivs: 1", "NoNewPrivs: 0"))
+    with pytest.raises(cg.CgroupError, match="observer privilege is unverified"):
+        work.is_closed()
+
+
+def test_qualified_profile_rechecks_empty_subtree(private_binding, monkeypatch):
+    from dataclasses import replace
+    from runtime_protocol import custody_setup as setup
+
+    _proc, leaf, work = private_binding
+    assert work.is_closed() is False
+    (leaf / "cgroup.procs").write_text("")
+    (leaf / "cgroup.events").write_text("frozen 1\npopulated 0\n")
+    assert work.is_closed() is True
+    profile = setup._qualified_container_profile(1234)
+    monkeypatch.setattr(setup, "_qualified_container_profile", lambda uid: replace(
+        profile, gids=frozenset({1234, 5678})))
+    with pytest.raises(cg.CgroupError, match="differs from admission"):
+        work.close()
+    assert work.record_path.exists() and leaf.exists()
 
 
 def test_container_requires_nonroot_workload():
     from runtime_protocol import custody_setup
-
     with pytest.raises(RuntimeError, match="nonroot"):
-        custody_setup._refuse_unverified_container(0)
-
-
-def test_container_refuses_uninspectable_manager_path(monkeypatch):
-    from runtime_protocol import custody_setup
-
-    for name in ("DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS",
-                 "DBUS_STARTER_ADDRESS", "SYSTEMD_BUS_ADDRESS"):
-        monkeypatch.delenv(name, raising=False)
-
-    def denied(path):
-        raise PermissionError(path)
-
-    monkeypatch.setattr(Path, "lstat", denied)
-    with pytest.raises(RuntimeError, match="cannot inspect"):
-        custody_setup._refuse_unverified_container(1234)
+        custody_setup._inspect_container(0)
 
 
 @pytest.mark.parametrize("writable", ["hierarchy", "astrid-1234"])
-def test_workload_writable_parent_migration_control_refuses(tmp_path, monkeypatch, writable):
+@pytest.mark.parametrize("control", ["cgroup.procs", "cgroup.threads"])
+def test_workload_writable_parent_migration_control_refuses(tmp_path, monkeypatch, writable, control):
     from types import SimpleNamespace
     from runtime_protocol import custody_setup
 
@@ -166,8 +299,8 @@ def test_workload_writable_parent_migration_control_refuses(tmp_path, monkeypatc
         (directory / "cgroup.procs").touch()
 
     def effective_write_access(name, mode, *, dir_fd, effective_ids):
-        assert name == "cgroup.procs" and mode == os.W_OK and effective_ids
-        return Path(os.readlink(f"/proc/self/fd/{dir_fd}")).name == writable
+        assert mode == os.W_OK and effective_ids
+        return name == control and Path(os.readlink(f"/proc/self/fd/{dir_fd}")).name == writable
 
     monkeypatch.setattr(custody_setup, "hierarchy", lambda: mount)
     monkeypatch.setattr(cg, "_cgroup_fs", lambda fd: None)
