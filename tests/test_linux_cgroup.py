@@ -144,8 +144,9 @@ def container_profile(tmp_path, monkeypatch):
                                 hashlib.sha256(argv).hexdigest(),
                                 tuple(sorted(status.encode().splitlines())))
     profile = setup.ContainerProfile("boot-a", tuple(namespaces), 1234, frozenset({1234}), frozenset({role}))
-    monkeypatch.setattr(setup, "_qualified_container_profile", lambda uid: profile)
-    return proc, run
+    monkeypatch.setattr(setup, "_inspect_container",
+                        lambda uid, **_: setup._inspect_profile(uid, profile, proc=proc, run=run))
+    return proc, run, profile
 
 
 @pytest.mark.parametrize(("change", "reason"), [
@@ -161,7 +162,7 @@ def test_private_namespace_privilege_refusal(binding, container_profile, monkeyp
     record_path, leaf, record = binding
     work = cg.CgroupWorkload(record_path, record)
     (leaf / "cgroup.events").write_text("frozen 1\npopulated 0\n")
-    proc, run = container_profile
+    proc, run, _profile = container_profile
     # The original observation succeeded. Repeat the same check after a change.
     setup._inspect_container(1234, proc=proc, run=run)
     if change == "systemd-dir":
@@ -196,17 +197,19 @@ def test_private_namespace_privilege_refusal(binding, container_profile, monkeyp
     assert record_path.exists() and leaf.exists() and not (record_path.parent / "new").exists()
 
 
-def test_unqualified_image_refuses_before_walking_proc(tmp_path):
+def test_unqualified_image_refuses_before_walking_proc(tmp_path, monkeypatch):
+    from runtime_protocol import custody_witness
+    monkeypatch.setattr(custody_witness, "_DIRECTORY", tmp_path / "missing")
     from runtime_protocol import custody_setup
     with pytest.raises(RuntimeError, match="image policy is unverified"):
-        custody_setup._inspect_container(1234, proc=tmp_path / "missing")
+        custody_setup._inspect_container(1234)
 
 
 @pytest.fixture
 def private_binding(binding, container_profile, monkeypatch):
     from runtime_protocol import custody_setup as setup
 
-    proc, run = container_profile
+    proc, run, _profile = container_profile
     (proc / "thread-self").mkdir()
     (proc / "thread-self/status").write_text(_thread_status(1234))
     for tid in (123, 124):
@@ -264,7 +267,6 @@ def test_closure_refuses_changed_observer_credentials(private_binding):
 
 
 def test_qualified_profile_rechecks_empty_subtree(private_binding, monkeypatch):
-    from dataclasses import replace
     from runtime_protocol import custody_setup as setup
 
     _proc, leaf, work = private_binding
@@ -272,9 +274,7 @@ def test_qualified_profile_rechecks_empty_subtree(private_binding, monkeypatch):
     (leaf / "cgroup.procs").write_text("")
     (leaf / "cgroup.events").write_text("frozen 1\npopulated 0\n")
     assert work.is_closed() is True
-    profile = setup._qualified_container_profile(1234)
-    monkeypatch.setattr(setup, "_qualified_container_profile", lambda uid: replace(
-        profile, gids=frozenset({1234, 5678})))
+    monkeypatch.setattr(setup, "_inspect_container", lambda uid: "different-qualified-policy")
     with pytest.raises(cg.CgroupError, match="differs from admission"):
         work.close()
     assert work.record_path.exists() and leaf.exists()
@@ -415,3 +415,141 @@ def test_retirement_consumption_refuses_uninspectable_sibling(interrupted_retire
     with pytest.raises(cg.CgroupError, match='sibling census unavailable'):
         work.close()
     assert path.exists()
+
+
+@pytest.fixture
+def witness_service(container_profile, monkeypatch):
+    """Exercise root peer credentials and real root-only policy files against fixture proc."""
+    import socket
+    import tempfile
+    from runtime_protocol import custody_witness as witness
+
+    if os.geteuid() != 0:
+        pytest.skip("root-owned witness socket fixture requires Linux root")
+    proc, run, profile = container_profile
+    boot = "ae1149f6-e920-4b7b-94f5-67a90824ce76"
+    (proc / "sys/kernel/random/boot_id").write_text(boot)
+    mountinfo = b"12 3 0:14 / /proc rw - proc proc rw\n"
+    (proc / "self/mountinfo").write_bytes(mountinfo)
+    peer = proc / str(os.getpid())
+    task = peer / "task" / str(os.getpid())
+    task.mkdir(parents=True)
+    (task / "status").write_text(_thread_status(1234))
+    (peer / "ns").symlink_to(proc / "1/ns")
+    role, = profile.roles
+    manifest = {"schema": "astrid.custody-witness.v1", "scope": "all-privileged-roles-visible-in-allocation",
+                "boot_id": boot, "namespaces": list(profile.namespaces), "uid": profile.uid,
+                "gids": sorted(profile.gids), "mountinfo_sha256": hashlib.sha256(mountinfo).hexdigest(),
+                "deployment_policy_sha256": "e"*64,
+                "roles": [[role.pid, role.tid, role.start_ticks, role.exe_dev, role.exe_ino,
+                           role.exe_sha256, role.argv_sha256, [v.hex() for v in role.credentials]]]}
+    with tempfile.TemporaryDirectory(dir="/run") as name:
+        directory = Path(name)
+        directory.chmod(0o711)
+        monkeypatch.setattr(witness, "_DIRECTORY", directory)
+        monkeypatch.setattr(witness, "_PROC", proc)
+        monkeypatch.setattr(witness, "_RUN", run)
+        policy = directory / "effective-policy.json"
+        policy.write_text(json.dumps(manifest))
+        policy.chmod(0o600)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+            listener.bind(str(directory / "witness.sock"))
+            (directory / "witness.sock").chmod(0o666)
+            listener.settimeout(5)
+            listener.listen()
+            yield listener, policy, manifest
+
+
+@pytest.mark.parametrize("change", ["qualified", "stale-boot", "unqualified-role", "bad-mode",
+                                    "unqualified-scope", "filtered-proc", "wrong-nonce", "forged-owner"])
+def test_boot_bound_witness_request(witness_service, change):
+    from concurrent.futures import ThreadPoolExecutor
+    from runtime_protocol import custody_witness as witness
+
+    listener, policy, manifest = witness_service
+    if change == "stale-boot":
+        manifest["boot_id"] = "a"*8 + "-aaaa-aaaa-aaaa-" + "a"*12
+    elif change == "unqualified-role":
+        manifest["roles"][0][5] = "0"*64
+    elif change == "forged-owner":
+        os.chown(policy, 1234, 1234)
+    elif change == "bad-mode":
+        policy.chmod(0o666)
+    elif change == "unqualified-scope":
+        manifest["scope"] = "workload-observed"
+    elif change == "filtered-proc":
+        path = witness._PROC / "self/mountinfo"
+        data = path.read_bytes().rstrip() + b",hidepid=2\n"
+        path.write_bytes(data)
+        manifest["mountinfo_sha256"] = hashlib.sha256(data).hexdigest()
+    policy.write_text(json.dumps(manifest))
+
+    def serve_one():
+        conn, _ = listener.accept()
+        with conn:
+            if change == "wrong-nonce":
+                witness._read(conn)
+                witness._send(conn, {"uid": 1234, "boot": manifest["boot_id"], "ns": manifest["namespaces"],
+                                     "binding": hashlib.sha256(policy.read_bytes()).hexdigest(), "nonce": "0"*64})
+            else:
+                try:
+                    witness._observe(conn)
+                except (ValueError, RuntimeError):
+                    if change == "qualified":
+                        raise
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(serve_one)
+        if change == "qualified":
+            assert witness.inspect_container(1234) == hashlib.sha256(policy.read_bytes()).hexdigest()
+        else:
+            with pytest.raises(RuntimeError, match="image policy is unverified"):
+                witness.inspect_container(1234)
+        future.result(timeout=5)
+
+
+def test_workload_uid_can_query_but_cannot_issue_policy(witness_service):
+    from multiprocessing import get_context
+    from runtime_protocol import custody_witness as witness
+
+    listener, policy, manifest = witness_service
+    proc = witness._PROC
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text()
+    (proc / "sys/kernel/random/boot_id").write_text(boot)
+    manifest["boot_id"] = boot.strip()
+    for ns in (proc / "1/ns").iterdir():
+        ns.unlink()
+        ns.symlink_to(Path("/proc/self/ns") / ns.name)
+    manifest["namespaces"] = list(witness._namespace_ids(Path("/proc/self")))
+    policy.write_text(json.dumps(manifest))
+    binding = hashlib.sha256(policy.read_bytes()).hexdigest()
+
+    def unprivileged_query():
+        os.setgroups([])
+        os.setgid(1234)
+        os.setuid(1234)
+        with pytest.raises(PermissionError):
+            policy.read_bytes()
+        with pytest.raises(PermissionError):
+            policy.open("ab")
+        witness._PROC = Path("/proc")
+        assert witness.inspect_container(1234) == binding
+
+    client = get_context("fork").Process(target=unprivileged_query)
+    client.start()
+    try:
+        conn, _ = listener.accept()
+        with conn:
+            assert witness._peer(conn) == (client.pid, 1234, 1234)
+            peer = proc / str(client.pid)
+            task = peer / "task" / str(client.pid)
+            task.mkdir(parents=True)
+            (peer / "ns").symlink_to(proc / "1/ns")
+            (task / "status").write_text(_thread_status(1234))
+            witness._observe(conn)
+        client.join(6)
+        assert client.exitcode == 0
+    finally:
+        if client.is_alive():
+            client.terminate()
+        client.join()

@@ -98,13 +98,6 @@ class ContainerProfile:
         return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
 
 
-def _qualified_container_profile(uid):
-    # This must come from independent image qualification and a privileged
-    # boot witness. Learning roles from the process list would authorize the
-    # very process this boundary is meant to detect.
-    raise RuntimeError("container privileged image policy is unverified")
-
-
 @contextmanager
 def _pinned(directory):
     fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
@@ -158,10 +151,9 @@ def _namespace_ids(path):
     return tuple((path / "ns" / ns).stat().st_ino for ns in ("pid", "mnt", "user", "cgroup"))
 
 
-def _inspect_container(uid, *, proc=Path("/proc"), run=Path("/run")):
+def _inspect_profile(uid, profile, *, proc=Path("/proc"), run=Path("/run")):
     if type(uid) is not int or not 0 < uid < 2**32 - 1:
         raise RuntimeError("container custody requires a distinct nonroot workload UID")
-    profile = _qualified_container_profile(uid)
     try:
         if (uid != profile.uid or (proc / "sys/kernel/random/boot_id").read_text().strip() != profile.boot_id
                 or _namespace_ids(proc / "self") != profile.namespaces
@@ -208,6 +200,13 @@ def _inspect_container(uid, *, proc=Path("/proc"), run=Path("/run")):
         return profile.binding()
     except OSError as exc:
         raise RuntimeError(f"cannot verify container privilege: {exc}") from exc
+
+
+def _inspect_container(uid):
+    if type(uid) is not int or not 0 < uid < 2**32 - 1:
+        raise RuntimeError("container custody requires a distinct nonroot workload UID")
+    from .custody_witness import inspect_container
+    return inspect_container(uid)
 
 
 def hierarchy(uid=None):

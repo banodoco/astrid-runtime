@@ -1402,12 +1402,6 @@ def _verified_location(record, *, allow_retired=False):
     path = Path(record['path'])
     if not path.is_relative_to(_installed_root()):
         raise CgroupError('recorded cgroup is outside the installed custody root')
-    from .custody_setup import private_hierarchy, _qualified_container_profile
-    binding = None
-    if private_hierarchy():
-        binding = _qualified_container_profile(os.geteuid()).binding()
-    if record.get('container_privilege') != binding:
-        raise CgroupError('container privileged profile differs from admission')
     directory = _open_dir(path.parent)
     try:
         if 'retirement_parent' in record and record['retirement_parent'] != _directory_identity(directory):
@@ -1428,6 +1422,7 @@ def _verified_location(record, *, allow_retired=False):
             if ((st.st_dev, st.st_ino) != (record['dev'], record['ino'])
                     or ('retirement_leaf' in record and record['retirement_leaf'] != _directory_identity(fd))):
                 raise CgroupError('recorded child cgroup was replaced')
+            _check_record_privilege(fd, record)
             yield directory, fd
         finally:
             os.close(fd)
