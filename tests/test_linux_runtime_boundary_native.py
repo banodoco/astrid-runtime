@@ -43,6 +43,7 @@ parser.add_argument('--owner-lock', required=True)
 parser.add_argument('--root', required=True)
 parser.add_argument('--realm-id', required=True)
 parser.add_argument('--ignore-term', action='store_true')
+parser.add_argument('--release-15-owner', action='store_true')
 args, _ = parser.parse_known_args()
 if args.ignore_term:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -79,14 +80,16 @@ token.chmod(0o600)
 marker = {key: record[key] for key in ('pid', 'process_birth_id', 'runtime_instance_id', 'realm_root')}
 marker['realm_id'] = args.realm_id
 Path(args.owner_lock).write_text(json.dumps(marker))
-listener = OwnerPeerListener(instance_id)
+# A Release 15 owner predates, and so never binds, the owner-peer rendezvous.
+listener = None if args.release_15_owner else OwnerPeerListener(instance_id)
 try:
     temp = support / 'discovery.tmp'
     temp.write_text(json.dumps(record))
     os.replace(temp, support / 'discovery.json')
     server.serve_forever()
 finally:
-    listener.close()
+    if listener is not None:
+        listener.close()
     server.server_close()
 '''
 
@@ -97,7 +100,8 @@ def started_owner(tmp_path, monkeypatch, request):
     monkeypatch.setenv("ASTRID_RUNTIME_ADMISSION_TIMEOUT_SECONDS", "5")
     boundary = LocalRuntimeBoundary(wait_seconds=5)
     support = tmp_path / "support"
-    extra = ("--ignore-term",) if getattr(request, "param", False) else ()
+    param = getattr(request, "param", False)
+    extra = tuple(param) if isinstance(param, tuple) else (("--ignore-term",) if param else ())
     profile = SourceProfile(
         profile="astrid", runtime_checkout=str(tmp_path), source_checkout=str(tmp_path),
         runtime_command=(sys.executable, "-c", _SERVICE, *extra),
@@ -323,3 +327,160 @@ def test_owned_boundary_stop_delivers_native_term_and_closes(started_owner, deli
     assert process.returncode == -signal.SIGTERM
     with pytest.raises(LinuxBindingError, match="closed"):
         authority.verify()
+
+
+# Release 15 owners never bind the owner-peer rendezvous (row 3 of the
+# Release 15 -> 16 update). Only the systemd manager itself is emulated here:
+# the kernel pidfd, birth identity, discovery, lock, health and authenticated
+# endpoint fences are all real.
+class _EmulatedUserSystemd:
+    def __init__(self, monkeypatch, *, main_pid, unit="astrid.service", active="active", load="loaded"):
+        self.control_group = f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/{unit}"
+        self.main_pid, self.unit, self.active, self.load = main_pid, unit, active, load
+        self.shown = []
+        real_run = native_owner_peer.subprocess.run
+        monkeypatch.setattr(native_owner_peer, "_service_control_group", lambda pid: self.control_group)
+
+        def run(argv, **kwargs):
+            if argv[:3] != ["systemctl", "--user", "show"]:
+                return real_run(argv, **kwargs)
+            self.shown.append(argv[3])
+            stdout = "".join(f"{key}={value}\n" for key, value in (
+                ("MainPID", self.main_pid() if callable(self.main_pid) else self.main_pid),
+                ("ControlGroup", self.control_group), ("ActiveState", self.active), ("LoadState", self.load)))
+            return native_owner_peer.subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+        monkeypatch.setattr(native_owner_peer.subprocess, "run", run)
+
+
+def _detached_release_15_stop(started_owner):
+    boundary, support, result = started_owner
+    process = boundary._process
+    custody = process._runtime_native_custody
+    target = custody.identity
+    boundary.release_owner_custody()
+    # The selected owner really serves no rendezvous, as Release 15 does not.
+    with pytest.raises(native_owner_peer.OwnerPeerAbsent):
+        native_owner_peer.retain_owner_peer(result["runtime_instance_id"], expected=target)
+    detached = LocalRuntimeBoundary(wait_seconds=5)
+    detached.prepare_restart(source_profile=boundary._source, realm_id=boundary._realm_id,
+                             realm_root=boundary._realm_root, support_root=support, pid=process.pid)
+    kwargs = dict(endpoint=result["endpoint"], pid=process.pid,
+                  instance_id=result["runtime_instance_id"], process_birth_id=target["birth_id"],
+                  realm_id=boundary._realm_id, owner_lock=support / "instance.lock",
+                  discovery_path=support / "discovery.json", require_health=False)
+    protected = (custody.path, kwargs["owner_lock"], kwargs["discovery_path"])
+    return process, target, detached, kwargs, protected
+
+
+@pytest.mark.needs_real_pidfd
+@pytest.mark.parametrize("started_owner", [("--release-15-owner", "--ignore-term")], indirect=True)
+def test_release_15_owner_without_peer_is_stopped_when_systemd_attests_its_main_pid(
+    started_owner, delivered_signals, monkeypatch,
+):
+    process, target, detached, kwargs, _ = _detached_release_15_stop(started_owner)
+    systemd = _EmulatedUserSystemd(monkeypatch, main_pid=process.pid)
+    stopped = detached.stop_owner(**kwargs)
+    assert stopped["state"] == "stopped"
+    # The manager is asked before and again after the pidfd is held.
+    assert systemd.shown == ["astrid.service", "astrid.service"]
+    assert [(pid, signum) for pid, _, signum in delivered_signals] == [
+        (process.pid, platform.TERM), (process.pid, platform.KILL)]
+    assert all({key: observed[key] for key in target} == target
+               for _, observed, _ in delivered_signals)
+    assert process.wait(timeout=10) == -signal.SIGKILL
+
+
+@pytest.mark.needs_real_pidfd
+@pytest.mark.parametrize("started_owner", [("--release-15-owner",)], indirect=True)
+@pytest.mark.parametrize("systemd_state", [
+    "other-main-pid", "no-main-pid", "inactive", "not-loaded", "attestation-changes", "real-host"])
+def test_release_15_owner_without_peer_is_refused_unless_ownership_is_proven(
+    started_owner, delivered_signals, monkeypatch, systemd_state,
+):
+    process, _, detached, kwargs, protected = _detached_release_15_stop(started_owner)
+    if systemd_state == "other-main-pid":
+        _EmulatedUserSystemd(monkeypatch, main_pid=os.getpid())
+    elif systemd_state == "no-main-pid":
+        _EmulatedUserSystemd(monkeypatch, main_pid=0)
+    elif systemd_state == "inactive":
+        _EmulatedUserSystemd(monkeypatch, main_pid=process.pid, active="failed")
+    elif systemd_state == "not-loaded":
+        _EmulatedUserSystemd(monkeypatch, main_pid=process.pid, load="not-found")
+    elif systemd_state == "attestation-changes":
+        answers = iter([process.pid, os.getpid()])
+        _EmulatedUserSystemd(monkeypatch, main_pid=lambda: next(answers))
+    # "real-host": this test's child is never a systemd unit's main process.
+    before = {path: path.read_bytes() for path in protected}
+    with pytest.raises(BootstrapError, match="native Linux Runtime owner authority unavailable") as refusal:
+        detached.stop_owner(**kwargs)
+    assert "legacy ownership was not proven" in str(refusal.value)
+    assert "Release 15" in str(refusal.value)
+    assert {path: path.read_bytes() for path in protected} == before
+    assert delivered_signals == [] and process.poll() is None
+
+
+@pytest.mark.needs_real_pidfd
+def test_answering_wrong_peer_never_falls_back_to_service_attestation(
+    started_owner, delivered_signals, monkeypatch,
+):
+    boundary, support, result = started_owner
+    process = boundary._process
+    target = process._runtime_native_custody.identity
+    boundary.release_owner_custody()
+    detached = LocalRuntimeBoundary(wait_seconds=5)
+    detached.prepare_restart(source_profile=boundary._source, realm_id=boundary._realm_id,
+                             realm_root=boundary._realm_root, support_root=support, pid=process.pid)
+    systemd = _EmulatedUserSystemd(monkeypatch, main_pid=process.pid)
+    address = native_owner_peer._address
+    missing = uuid.uuid4().hex
+    impostor = native_owner_peer.OwnerPeerListener(missing)
+    try:
+        monkeypatch.setattr(native_owner_peer, "_address", lambda _: address(missing))
+        with pytest.raises(BootstrapError, match="native Linux Runtime owner authority unavailable") as refusal:
+            detached.stop_owner(endpoint=result["endpoint"], pid=process.pid,
+                                instance_id=result["runtime_instance_id"], process_birth_id=target["birth_id"],
+                                realm_id=boundary._realm_id, owner_lock=support / "instance.lock",
+                                discovery_path=support / "discovery.json")
+    finally:
+        impostor.close()
+    assert "legacy ownership" not in str(refusal.value)
+    assert systemd.shown == []
+    assert delivered_signals == [] and process.poll() is None
+
+
+@pytest.mark.parametrize(("control_group", "fields", "reason"), [
+    ("/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/astrid.service",
+     {"MainPID": "{pid}", "ActiveState": "active", "LoadState": "loaded"}, None),
+    ("/system.slice/astrid.service",
+     {"MainPID": "{pid}", "ActiveState": "active", "LoadState": "loaded"}, "not the main process of this user"),
+    ("/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/app-term.scope",
+     {"MainPID": "{pid}", "ActiveState": "active", "LoadState": "loaded"}, "not the main process of this user"),
+    ("/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/astrid.service",
+     {"MainPID": "1", "ActiveState": "active", "LoadState": "loaded"}, "does not report it"),
+    ("/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/astrid.service",
+     {"MainPID": "{pid}", "ActiveState": "active", "LoadState": "loaded", "ControlGroup": "/elsewhere"},
+     "does not report it"),
+])
+def test_systemd_user_service_main_attestation(monkeypatch, control_group, fields, reason):
+    pid, uid = os.getpid(), os.getuid()
+    group = control_group.format(uid=uid)
+    monkeypatch.setattr(native_owner_peer, "_service_control_group", lambda _: group)
+    reported = {"ControlGroup": group, **{key: value.format(pid=pid) for key, value in fields.items()}}
+
+    def run(argv, **kwargs):
+        assert argv[:4] == ["systemctl", "--user", "show", group.rsplit("/", 1)[1]]
+        return native_owner_peer.subprocess.CompletedProcess(
+            argv, 0, stdout="".join(f"{k}={v}\n" for k, v in reported.items()), stderr="")
+
+    monkeypatch.setattr(native_owner_peer.subprocess, "run", run)
+    if reason is None:
+        assert native_owner_peer.systemd_user_service_main(pid) == {
+            "unit": "astrid.service", "control_group": group, "main_pid": pid}
+    else:
+        with pytest.raises(native_owner_peer.process_binding.ProcessBindingError, match=reason):
+            native_owner_peer.systemd_user_service_main(pid)
+
+
+def test_service_control_group_reads_the_kernel_record():
+    assert native_owner_peer._service_control_group(os.getpid()).startswith("/")

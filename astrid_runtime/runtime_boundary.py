@@ -1199,8 +1199,18 @@ class LocalRuntimeBoundary:
                     with ExitStack() as retained:
                         native = None
                         if sys.platform == "linux":
-                            from runtime_protocol.native_owner_peer import retain_owner_peer
-                            native = retained.enter_context(retain_owner_peer(expected_instance, expected=identity))
+                            from runtime_protocol.native_owner_peer import (
+                                OwnerPeerAbsent, retain_legacy_service_owner, retain_owner_peer,
+                            )
+                            try:
+                                native = retained.enter_context(retain_owner_peer(expected_instance, expected=identity))
+                            except OwnerPeerAbsent as absent:
+                                # A Release 15 owner never binds the rendezvous.
+                                # Its systemd user manager must attest this exact
+                                # PID as a running unit's main process; every fence
+                                # above and in the custody signal still applies.
+                                native = retained.enter_context(
+                                    retain_legacy_service_owner(absent, expected=identity))
                         custody = NativeProcessCustody(support, identity, authority=native)
                         custody.signal(platform.TERM, validate=lambda: validate_before_signal(require_health=require_health))
                         deadline = time.monotonic() + shutdown_grace
