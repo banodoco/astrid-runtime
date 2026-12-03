@@ -1,7 +1,7 @@
 """Scoped imports for the explicit Astrid shutdown composition root."""
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from importlib import import_module
 from importlib.abc import MetaPathFinder
 from importlib.machinery import PathFinder
@@ -60,16 +60,7 @@ def selected_shutdown_owner(source_checkout: str):
         helper = getattr(product, "prepare_pack_host_shutdown", None)
         if not callable(helper) or getattr(helper, "__module__", None) != product.__name__:
             raise BootstrapError(f"Selected Agent at {selected.root} does not define prepare_pack_host_shutdown")
-        prepared = getattr(product, "prepared_pack_host_shutdown", None)
-        if prepared is None:
-            yield helper
-        else:
-            if not callable(prepared) or getattr(prepared, "__module__", None) != product.__name__:
-                raise BootstrapError("Selected Agent shutdown context is invalid")
-            with ExitStack() as transaction:
-                def prepare(**selection):
-                    return transaction.enter_context(prepared(**selection))
-                yield prepare
+        yield helper
     finally:
         sys.meta_path.remove(selected)
 
