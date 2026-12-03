@@ -204,3 +204,31 @@ def test_bound_root_closing_observation_precedes_final_liveness_poll(sample, mon
     assert not process_binding.prove_namespace_denied_kthreads(
         native, denied_pids=(81,), custody_root_pid=90, custody_root_birth_id=root.birth_id,
         custody_process_group=90, custody_session_id=90, custody_observation_clock=CLOCK, bound_root=root)
+
+
+@pytest.mark.parametrize("fault", ["none", "same-tick", "userspace", "conflicting-root",
+                                   "closing-absence", "denied-exit-during-close"])
+def test_bound_absent_root_batch_keeps_each_obligation(sample, monkeypatch, fault):
+    native = sample.native
+    birth = native.live.pop(90)["birth_id"]
+    del native.topology[90]
+    sample.put(81, ticks=40 if fault == "same-tick" else 50, parent=2 if fault != "userspace" else 1)
+    root = object.__new__(linux.TransactionBoundRoot)
+    root.pid, root.birth_id, root.clock = 90, birth, CLOCK
+    root._proc_witness = (1, 1, (("40", 1, 90, 90, "live"), 0))
+    if fault == "conflicting-root":
+        native.topology[90] = dict(native.topology[81], pid=90)
+    calls = []
+    def check(snapshot):
+        assert snapshot is native
+        calls.append(True)
+        if len(calls) == 2 and fault == "denied-exit-during-close":
+            os.close(sample.writers.pop(81))
+        return len(calls) < 2 or fault != "closing-absence"
+    monkeypatch.setattr(root, "verify_reaped", check)
+    assert process_binding.prove_namespace_denied_kthreads(
+        native, denied_pids=(81,), custody_root_pid=90, custody_root_birth_id=birth,
+        custody_process_group=90, custody_session_id=90, custody_observation_clock=CLOCK,
+        bound_root=root) is (fault == "none")
+    if fault == "none":
+        assert len(calls) == 2

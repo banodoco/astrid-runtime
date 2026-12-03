@@ -380,6 +380,70 @@ class TransactionBoundRoot:
         except (OSError, ValueError, LinuxBindingError):
             return False
 
+    def verify_reaped(self, native) -> bool:
+        """Corroborate omission of the original signalled private leader."""
+        if (self._closed or not self.term_sent or not self.exited()
+                or not isinstance(native, LinuxCensus) or native.status not in {"complete", "partial"}
+                or native.topology_clock != self.clock or observation_clock() != self.clock):
+            return False
+        if any(self.pid in collection for collection in (
+                native.live, native.exited, native.unknown, native.unverified_parents,
+                native.topology, native._kthread_witnesses)):
+            return False
+        # A live or exited row without topology might still have a private
+        # relation. Require both forms of the provider's observation to agree.
+        if not (native.live.keys() | native.exited.keys() | native.unknown.keys()
+                | set(native.unverified_parents)) <= native.topology.keys():
+            return False
+        for rows in (native.live, native.topology):
+            for pid, row in rows.items():
+                if row.get("pid") != pid or any(
+                        type(row.get(field)) is not int or row[field] < 0 or row[field] == self.pid
+                        for field in ("parent_pid", "process_group", "session_id")):
+                    return False
+        # The proc directory pins the original inode for the life of the
+        # transaction. Its (device, inode) cookie refers to that inode. The
+        # separate bind-time epoll watch authenticates the pidfd's open file
+        # description and supplies the exit observation.
+        directory = os.fstat(self._proc_dir)
+        if (directory.st_dev, directory.st_ino) != self._proc_witness[:2]:
+            return False
+        observer = os.getpid()
+        before = (platform.process_group(observer), platform.session_id(observer))
+        if min(before) <= 0:
+            return False
+        for query in (platform.process_group, platform.session_id):
+            try:
+                query(self.pid)
+            except OSError as exc:
+                if exc.errno != errno.ESRCH:
+                    return False
+            else:
+                return False
+        proc = _proc_root()
+        try:
+            self_stat = os.stat(proc / "self")
+            reader = os.stat(proc / str(observer), follow_symlinks=False)
+            if self_stat.st_dev != directory.st_dev or not os.path.samestat(reader, self_stat):
+                return False
+            listed = _census_pids(proc)
+            if observer not in listed or self.pid in listed:
+                return False
+            try:
+                os.stat(proc / str(self.pid), follow_symlinks=False)
+            except FileNotFoundError as exc:
+                if exc.errno != errno.ENOENT:
+                    return False
+            else:
+                return False
+            if (not os.path.samestat(os.stat(proc / "self"), self_stat)
+                    or not os.path.samestat(os.stat(proc / str(observer), follow_symlinks=False), self_stat)):
+                return False
+        except OSError:
+            return False
+        after = (platform.process_group(observer), platform.session_id(observer))
+        return after == before and observation_clock() == self.clock and self.exited()
+
     def close(self):
         if not self._closed:
             self._closed = True
@@ -1004,10 +1068,12 @@ def prove_namespace_denied_kthreads(native, *, denied_pids, custody_root_pid, cu
             or native.topology_scope != {"boot_id": clock["boot_id"], "pidns_inode": clock["pidns_inode"]}):
         return False
     leader = native.live.get(custody_root_pid)
-    exited_root = (isinstance(bound_root, TransactionBoundRoot) and bound_root.pid == custody_root_pid
-                   and bound_root.birth_id == custody_root_birth_id
-                   and bound_root.clock == custody_observation_clock
-                   and bound_root.verify_zombie(native))
+    root_verifier = None
+    if (not leader and isinstance(bound_root, TransactionBoundRoot) and bound_root.pid == custody_root_pid
+            and bound_root.birth_id == custody_root_birth_id and bound_root.clock == custody_observation_clock):
+        root_verifier = (bound_root.verify_zombie if custody_root_pid in native.topology
+                         else bound_root.verify_reaped)
+    exited_root = root_verifier is not None and root_verifier(native)
     if exited_root and any(custody_root_pid in (row["parent_pid"], row["process_group"], row["session_id"])
                            for row in native.live.values()):
         return False
@@ -1018,10 +1084,13 @@ def prove_namespace_denied_kthreads(native, *, denied_pids, custody_root_pid, cu
                             or leader["session_id"] != custody_session_id))):
         return False
     leader_topology = native.topology.get(custody_root_pid)
-    if (not isinstance(leader_topology, Mapping)
-            or leader_topology.get("kind") != ("exited" if exited_root else "live")):
-        return False
-    leader_ticks = leader_topology["start_ticks"]
+    if exited_root and leader_topology is None:
+        leader_ticks = bound_root._proc_witness[2][0][0]
+    else:
+        if (not isinstance(leader_topology, Mapping)
+                or leader_topology.get("kind") != ("exited" if exited_root else "live")):
+            return False
+        leader_ticks = leader_topology["start_ticks"]
     if platform.linux_birth_id(leader_ticks, **native.topology_scope) != custody_root_birth_id:
         return False
     if any(row["parent_pid"] in wanted for row in native.topology.values()):
@@ -1070,7 +1139,7 @@ def prove_namespace_denied_kthreads(native, *, denied_pids, custody_root_pid, cu
                 return False
         # The original kernel objects must all still be live after the final
         # stat reads. The observation grants no authority to signal any PID.
-        if exited_root and not bound_root.verify_zombie(native):
+        if exited_root and not root_verifier(native):
             return False
         return not poller.poll(0)
 

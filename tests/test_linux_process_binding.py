@@ -462,3 +462,157 @@ def test_transaction_root_only_falls_back_for_unsupported_pidfd(monkeypatch, err
         lpb.TransactionBoundRoot.open_before_authentication(
             42, birth_id="test", uid=100, process_group=42, session_id=42, expected_clock={})
     assert isinstance(caught.value, lpb.LinuxPidfdUnavailable) is (error == errno.ENOSYS)
+
+
+def test_bound_reaped_root_requires_kernel_absence_and_unrelated_topology(monkeypatch):
+    import copy
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             start_new_session=True)
+    root = None
+    try:
+        pid = child.pid
+        identity = platform.process_identity(pid)
+        clock = lpb.observation_clock()
+        root = lpb.TransactionBoundRoot.open_before_authentication(
+            pid, birth_id=identity["birth_id"], uid=identity["uid"], process_group=pid, session_id=pid,
+            expected_clock=clock)
+        native = lpb.LinuxCensus()
+        native.status, native.topology_clock = "partial", clock
+        assert not root.verify_reaped(native)
+        root.signal(platform.TERM)
+        child.wait(timeout=8)
+        assert root.verify_reaped(native)
+        proc = lpb._proc_root()
+        for listed in ({pid, os.getpid()}, set()):
+            with monkeypatch.context() as mp:
+                mp.setattr(lpb, "_census_pids", lambda path: listed)
+                assert not root.verify_reaped(native)
+        real_stat = os.stat
+        for fault in ("positive-pid", "denied-pid", "observer-mismatch", "missing-observer"):
+            with monkeypatch.context() as mp:
+                def read_stat(path, *args, **kwargs):
+                    if path == proc / str(pid):
+                        if fault == "positive-pid":
+                            return real_stat(proc / "self")
+                        if fault == "denied-pid":
+                            raise PermissionError(errno.EACCES, "unavailable")
+                    if path == proc / str(os.getpid()):
+                        if fault == "observer-mismatch":
+                            return real_stat(proc)
+                        if fault == "missing-observer":
+                            raise FileNotFoundError(errno.ENOENT, "unavailable")
+                    return real_stat(path, *args, **kwargs)
+                mp.setattr(lpb.os, "stat", read_stat)
+                assert not root.verify_reaped(native)
+        for field in ("parent_pid", "process_group", "session_id"):
+            sample = copy.deepcopy(native)
+            sample.topology[1] = {"pid": 1, "parent_pid": 0, "process_group": 1, "session_id": 1, field: pid}
+            assert not root.verify_reaped(sample)
+        for collection in ("live", "exited", "topology", "unknown", "_kthread_witnesses"):
+            sample = copy.deepcopy(native)
+            getattr(sample, collection)[pid] = {}
+            assert not root.verify_reaped(sample)
+        sample = copy.deepcopy(native)
+        sample.unknown[1] = "missing topology"
+        assert not root.verify_reaped(sample)
+        sample = copy.deepcopy(native)
+        sample.unverified_parents = (pid,)
+        assert not root.verify_reaped(sample)
+        for name in ("process_group", "session_id"):
+            query = getattr(platform, name)
+            with monkeypatch.context() as mp:
+                mp.setattr(platform, name, lambda p: 1 if p == pid else query(p))
+                assert not root.verify_reaped(native)
+            with monkeypatch.context() as mp:
+                def denied(p):
+                    if p == pid:
+                        raise PermissionError(errno.EPERM, "denied")
+                    return query(p)
+                mp.setattr(platform, name, denied)
+                assert not root.verify_reaped(native)
+            with monkeypatch.context() as mp:
+                mp.setattr(platform, name, lambda p: 0 if p == os.getpid() else query(p))
+                assert not root.verify_reaped(native)
+        with monkeypatch.context() as mp:
+            mp.setattr(lpb, "observation_clock", lambda: None)
+            assert not root.verify_reaped(native)
+    finally:
+        if root is not None:
+            root.close()
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+
+def test_real_reaped_bound_root_reaches_checked_batch_with_original_birth(monkeypatch, tmp_path):
+    # The root, its transaction fd, epoch, TERM, kernel absence and provider
+    # exit checks are real. A synthetic proc row is used for the denied batch
+    # since this test user cannot create a kernel thread.
+    from runtime_protocol import process_binding
+    from tests.test_namespace_denied_kthreads import stat_line
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    root = None
+    writers = []
+    try:
+        pid = child.pid
+        clock = lpb.observation_clock()
+        identity = platform.process_identity(pid)
+        root = lpb.TransactionBoundRoot.open_before_authentication(
+            pid, birth_id=identity["birth_id"], uid=identity["uid"], process_group=pid, session_id=pid,
+            expected_clock=clock)
+        root.signal(platform.TERM)
+        child.wait(timeout=8)
+        native = lpb.LinuxCensus()
+        native.status = "partial"
+        native.topology_clock = clock
+        native.topology_scope = {k: clock[k] for k in ("boot_id", "pidns_inode")}
+        candidate = pid + 1
+        ticks = int(root._proc_witness[2][0][0]) + 1
+        row = tmp_path / str(candidate)
+        row.mkdir()
+        (row / "stat").write_text(stat_line(candidate, ticks=ticks))
+        (row / "status").write_text("Uid:\t0 0 0 0\n")
+        real_stat = os.stat
+        def deny(path, *args, **kw):
+            if path == "ns/pid" and kw.get("dir_fd") is not None:
+                raise PermissionError()
+            return real_stat(path, *args, **kw)
+        monkeypatch.setattr(lpb.os, "stat", deny)
+        with pytest.raises(lpb._CensusIdentityUnavailable) as captured:
+            lpb._read_census_record(tmp_path, candidate, clock["boot_id"], capture_kthreads=True)
+        native.unknown[candidate] = str(captured.value)
+        native._kthread_witnesses[candidate] = captured.value.kthread_witness
+        native.topology[candidate] = dict(pid=candidate, parent_pid=2, process_group=0, session_id=0,
+                                          start_ticks=str(ticks), kind="live")
+        proc = lpb._proc_root()
+        # Clock reads continue to use the real mount.
+        def clock_now():
+            return {**lpb._census_topology_scope(proc, lpb._census_boot(proc)), **lpb._read_age_eligible_clock(proc)}
+        monkeypatch.setattr(lpb, "observation_clock", clock_now)
+        monkeypatch.setattr(lpb, "_proc_root", lambda: tmp_path)
+        verify_reaped = root.verify_reaped
+        def verify_against_real_proc(snapshot):
+            with monkeypatch.context() as mp:
+                mp.setattr(lpb, "_proc_root", lambda: proc)
+                return verify_reaped(snapshot)
+        monkeypatch.setattr(root, "verify_reaped", verify_against_real_proc)
+        def batch_fd(other):
+            assert other == candidate
+            reader, writer = os.pipe()
+            writers.append(writer)
+            return reader
+        monkeypatch.setattr(platform, "pidfd_open", batch_fd)
+        assert process_binding.prove_namespace_denied_kthreads(
+            native, denied_pids=(candidate,), custody_root_pid=pid, custody_root_birth_id=identity["birth_id"],
+            custody_process_group=pid, custody_session_id=pid, custody_observation_clock=clock,
+            bound_root=root)
+    finally:
+        for writer in writers:
+            os.close(writer)
+        if root is not None:
+            root.close()
+        if child.poll() is None:
+            child.kill()
+            child.wait()
