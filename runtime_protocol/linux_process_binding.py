@@ -338,6 +338,53 @@ def retain_child(child, *, reap_guard, expected=None) -> PeerHandle:
             os.close(fd)
 
 
+def retain_service_main(expected, *, attest) -> PeerHandle:
+    """Pin a pre-rendezvous Runtime owner that its own service manager attests.
+
+    Only for a Release 15 (or earlier) Runtime owner, which never binds the
+    owner-peer rendezvous. ``attest(pid)`` must return the caller's own
+    service manager's record that this exact PID is the main process of one
+    running unit (the manager launched, supervises and reaps it), or raise.
+    The attestation is read before and again after the pidfd is held, and the
+    held pidfd must name the expected incarnation, so a reused PID or a
+    replaced unit refuses. This is deliberately not a general retain_pid API.
+    """
+    if not callable(attest):
+        raise LinuxBindingError("linux service-manager attestation is unavailable")
+    identity = _identity(expected)
+    pid = int(identity["pid"])
+    fd = None
+    handle = None
+    try:
+        before = attest(pid)
+        if not before:
+            raise LinuxBindingError("linux service manager does not attest the expected owner")
+        fd = platform.pidfd_open(pid)
+        os.set_inheritable(fd, False)
+        _check_pidfd(fd, pid)
+        observed = _observe(pid)
+        if _identity(observed) != identity:
+            raise LinuxBindingError("linux retained process differs from expected incarnation")
+        if attest(pid) != before:
+            raise LinuxBindingError("linux service manager attestation changed while retaining the owner")
+        _check_pidfd(fd, pid)
+        handle = PeerHandle(fd, observed, origin="service-main")
+        fd = None
+        handle.verify(expected)
+        return handle
+    except (OSError, NotImplementedError) as exc:
+        if handle is not None:
+            handle.close()
+        raise LinuxBindingError("linux service-main pidfd is unavailable") from exc
+    except BaseException:
+        if handle is not None:
+            handle.close()
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def peer_token(connection) -> dict[str, object]:
     """Compatible token observation. The returned dictionary is not custody."""
     with retain_peer(connection) as handle:

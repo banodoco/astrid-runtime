@@ -64,7 +64,10 @@ def editing(tmp_path, request):
         track = api.capture_track_create(api.bundle_from_document(current(editing)), "parent", {
             "id": "visual", "kind": "visual"})
         commit(editing, body(editing, [track]), "track")
-        commit(editing, body(editing, [patch(editing, ["registry", "opaque"], ["A", "B"])]), "ordered")
+        # Registry-level ``meta`` is the Agent-admitted extension namespace that
+        # Runtime does not own; the ordered value proves it survives every mirror.
+        commit(editing, body(editing, [patch(editing, ["registry", "meta"],
+                                             {"runtime-test": {"opaque": ["A", "B"]}})]), "ordered")
         commit(editing, body(editing, [birth(editing, "anchor")]), "anchor")
         if request.param == "both":
             payload = copy.deepcopy(current(editing)["parent_revision"]["payload"])
@@ -138,7 +141,8 @@ def test_every_asset_read_mutation_conflicts_or_refuses(editing, mirror, mutatio
     original = copy.deepcopy(registry)
     changed = copy.deepcopy(registry)
     if mutation == "value":
-        changed["assets"][editing.pin["asset"]]["opaque"] = [None, False]
+        # Editor-owned asset metadata the readers drop: a value Runtime does not own.
+        changed["assets"][editing.pin["asset"]]["pixel_provenance"] = {"runtime-test": [None, False]}
     elif mutation == "null":
         changed["assets"] = None
     elif mutation == "type":
@@ -148,7 +152,7 @@ def test_every_asset_read_mutation_conflicts_or_refuses(editing, mirror, mutatio
     elif mutation == "remove":
         changed.pop("assets")
     elif mutation == "reorder":
-        changed["opaque"] = ["B", "A"]
+        changed["meta"]["runtime-test"]["opaque"] = ["B", "A"]
     elif mutation == "registry-null":
         changed = None
     elif mutation == "registry-type":
