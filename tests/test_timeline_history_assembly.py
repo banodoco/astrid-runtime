@@ -82,6 +82,8 @@ def test_provider_history_lookup_authenticates_each_graph_node_once(editing, mon
     def read_only(self, context, port):
         assert isinstance(port, RequestCommitPort)
         calls.clear()
+        # Count a deliberately cold traversal, not a retained warm proof.
+        commits.clear_replay_memo()
         entry = port.history_entry(target)
         observed.append(entry)
         assert set(calls) == {value["receipt"]["receipt_id"] for value in accepted}
@@ -158,26 +160,32 @@ def test_unverified_dependencies_cannot_escape_the_graph(editing, monkeypatch, a
     target = accepted[-1]["receipt"]["receipt_id"]
     seed = accepted[0]["receipt"]["receipt_id"]
     original = commits._inverse_stage_history
+    attacks = []
 
     def attacked(project, timeline, records, **kwargs):
         history = original(project, timeline, records, **kwargs)
         if history and attack == "queued-row":
+            attacks.append(attack)
             # The dependency has been read but not yet authenticated. Its live
             # row must still match when the worklist reaches it.
             from tests.history_forgery import forge_history_row
             forge_history_row(editing.service.store.conn,
                 "UPDATE timeline_commit_history SET metadata_json='{}' WHERE publication_id=?", (seed,))
         elif not history and attack == "indirect-cycle":
+            attacks.append(attack)
             commits.history_entry(project, timeline, target)
         return history
 
     monkeypatch.setattr(commits, "_inverse_stage_history", attacked)
+    # The attack targets collection of uncached dependencies.
+    commits.clear_replay_memo()
     with commits.verification_scope():
         with pytest.raises(RuntimeErrorBase):
             commits.history_entry(editing.project, editing.timeline, target)
         assert commits._verification.current["traversal"] is None
         assert not commits._verification.current["active"]
         assert not commits._verification.current["verified"]
+        assert attacks == [attack]
 
 
 def test_reopened_runtime_rechecks_ancestors_before_exact_retry(editing, monkeypatch):
@@ -216,7 +224,7 @@ def test_reopened_runtime_rechecks_ancestors_before_exact_retry(editing, monkeyp
     "metadata", "parent", "event", "file", "abi", "ledger", "records",
     "source", "closure", "owner", "realm", "sequence", "pin", "queued-cycle", "deleted-row",
 ])
-def test_provider_refuses_inputs_changed_after_ancestor_check(editing, monkeypatch, boundary, mutation):
+def test_provider_refuses_inputs_changed_after_ancestor_check(editing, monkeypatch, boundary, mutation, cold_collection=False):
     accepted = inverse_chain(editing, 4)
     commits, _ = editing.service._timeline_commits()
     conn = editing.service.store.conn
@@ -233,6 +241,7 @@ def test_provider_refuses_inputs_changed_after_ancestor_check(editing, monkeypat
     def mutate():
         if mutated:
             return
+        changes_before = conn.total_changes
         if mutation in {"metadata", "abi", "records"}:
             column = "records_json" if mutation == "records" else "metadata_json"
             value = json.loads(edge[column])
@@ -254,7 +263,10 @@ def test_provider_refuses_inputs_changed_after_ancestor_check(editing, monkeypat
                          (accepted[0]["receipt"]["event_ids"][-1],))
         elif mutation == "file":
             media = accepted[0]["data"]["canonical_document"]["dependency_manifest"]["media"][0]["media_id"]
-            editing.service.cas.path_for(media.removeprefix("sha256:")).write_bytes(b"changed after check")
+            path = editing.service.cas.path_for(media.removeprefix("sha256:"))
+            previous = path.read_bytes()
+            path.write_bytes(b"changed after check")
+            assert path.read_bytes() != previous
         elif mutation == "ledger":
             conn.execute("UPDATE command_idempotency SET request_hash='forged' WHERE txn_id=?", (seed,))
         elif mutation == "source":
@@ -275,12 +287,30 @@ def test_provider_refuses_inputs_changed_after_ancestor_check(editing, monkeypat
                          (edge["previous_revision_id"],))
         else:
             conn.execute("DELETE FROM command_idempotency WHERE txn_id=?", (seed,))
+        if mutation != "file":
+            assert conn.total_changes > changes_before
         mutated.append(seed)
 
     def after_ancestor(row, history, *args, **kwargs):
         result = original(row, history, *args, **kwargs)
         if history["publication_id"] == seed:
             mutate()
+        return result
+
+    warm_view = commits._history_entry_view
+    warm_verified = []
+
+    def counted_warm_record(row, history, *args, **kwargs):
+        if history["publication_id"] == target:
+            warm_verified.append(target)
+        return original(row, history, *args, **kwargs)
+
+    def after_warm_view(*args, **kwargs):
+        result = warm_view(*args, **kwargs)
+        if args[2] == target and commits._verification.current["traversal"] is None:
+            assert warm_verified == []
+            mutate()
+            assert mutated == [seed]
         return result
 
     pin_read = input_store.reachable_document_input_pins
@@ -297,9 +327,17 @@ def test_provider_refuses_inputs_changed_after_ancestor_check(editing, monkeypat
         assert isinstance(port, RequestCommitPort)
         if boundary == "pins":
             monkeypatch.setattr(input_store, "reachable_document_input_pins", after_pins)
+        elif boundary == "collection" and cold_collection:
+            monkeypatch.setattr(commits, "_verify_accepted_record", after_ancestor)
+            commits.clear_replay_memo()
+        elif boundary == "collection":
+            # Warm records skip graph collection: inject after the cached
+            # target view and before its enclosing evaluation's final fences.
+            assert (editing.project, editing.timeline, target) in commits._history_state["records"]
+            monkeypatch.setattr(commits, "_verify_accepted_record", counted_warm_record)
+            monkeypatch.setattr(commits, "_history_entry_view", after_warm_view)
         else:
-            monkeypatch.setattr(commits, "_verify_accepted_record" if boundary == "collection" else "_verify_accepted_replay",
-                                after_ancestor)
+            monkeypatch.setattr(commits, "_verify_accepted_replay", after_ancestor)
         if boundary == "replay":
             # Exercise the existing mid-replay mutation on a cold D88b memo.
             # Collection and pin cases still exercise the warm read path.
@@ -321,7 +359,7 @@ def test_provider_refuses_inputs_changed_after_ancestor_check(editing, monkeypat
 
 @pytest.mark.parametrize("boundary", ["collection", "replay", "pins"])
 @pytest.mark.parametrize("mutation", ["content", "binding", "link"])
-def test_provider_refuses_retained_inputs_changed_after_check(retained, monkeypatch, boundary, mutation):
+def test_provider_refuses_retained_inputs_changed_after_check(retained, monkeypatch, boundary, mutation, cold_collection=False):
     case = retained
     request = inputs.body(case.film, inputs.head(case.service, case.film), [inputs.captured_move(case)])
     request.update(label="Retained input freshness", steps=[{
@@ -339,8 +377,8 @@ def test_provider_refuses_retained_inputs_changed_after_check(retained, monkeypa
     original = getattr(owner, method)
     mutated, refused = [], []
 
-    def after_check(*args, **kwargs):
-        result = original(*args, **kwargs)
+    def after_check(*args, _warm_injection=False, **kwargs):
+        result = None if _warm_injection else original(*args, **kwargs)
         if not mutated:
             conn = case.service.store.conn
             if mutation == "content":
@@ -356,12 +394,34 @@ def test_provider_refuses_retained_inputs_changed_after_check(retained, monkeypa
             mutated.append(True)
         return result
 
+    warm_pins = input_store.reachable_document_input_pins
+    warm_record = commits._verify_accepted_record
+    warm_verified = []
+
+    def counted_warm_record(row, history, *args, **kwargs):
+        if history["publication_id"] == target:
+            warm_verified.append(target)
+        return warm_record(row, history, *args, **kwargs)
+
+    def after_warm_pins(*args, **kwargs):
+        result = warm_pins(*args, **kwargs)
+        assert any(pin["content_digest"] == case.pin["content_digest"] for pin in result)
+        assert warm_verified == []
+        after_check(_warm_injection=True)
+        assert mutated == [True]
+        return result
+
     class ReadComplete(RuntimeErrorBase):
         pass
 
     def read_only(self, context, port):
-        monkeypatch.setattr(owner, method, after_check)
-        if boundary == "replay":
+        if boundary == "collection" and not cold_collection:
+            assert (case.film.project_id, case.film.timeline_id, target) in commits._history_state["records"]
+            monkeypatch.setattr(commits, "_verify_accepted_record", counted_warm_record)
+            monkeypatch.setattr(input_store, "reachable_document_input_pins", after_warm_pins)
+        else:
+            monkeypatch.setattr(owner, method, after_check)
+        if boundary == "replay" or cold_collection:
             commits.clear_replay_memo()
         with pytest.raises(RuntimeErrorBase):
             port.history_entry(target)
@@ -376,7 +436,7 @@ def test_provider_refuses_retained_inputs_changed_after_check(retained, monkeypa
 
 
 @pytest.mark.parametrize("boundary", ["history", "closure", "head"])
-def test_provider_refuses_mutation_after_dependent_history_reads(editing, monkeypatch, boundary):
+def test_provider_refuses_mutation_after_dependent_history_reads(editing, monkeypatch, boundary, cold_head=False):
     import runtime_protocol.timeline_catalog as catalog
 
     accepted = inverse_chain(editing, 2)
@@ -402,7 +462,26 @@ def test_provider_refuses_mutation_after_dependent_history_reads(editing, monkey
         pass
 
     def read_only(self, context, port):
-        monkeypatch.setattr(owner, method, after_read)
+        if boundary == "head" and cold_head:
+            monkeypatch.setattr(owner, method, after_read)
+            commits.clear_replay_memo()
+        elif boundary == "head":
+            assert (editing.project, editing.timeline) in commits._history_state["heads"]
+            # Cached heads skip catalog-tail verification. Inject after the
+            # live head view while its enclosing read still owns its fence.
+            warm_head = commits._head_entry
+            def after_warm_head(*args, **kwargs):
+                assert (editing.project, editing.timeline) in commits._history_state["heads"]
+                result = warm_head(*args, **kwargs)
+                if not mutated:
+                    from tests.history_forgery import forge_history_row
+                    forge_history_row(editing.service.store.conn,
+                        "UPDATE timeline_commit_history SET metadata_json='{}' WHERE publication_id=?", (seed,))
+                    mutated.append(seed)
+                return result
+            monkeypatch.setattr(commits, "_head_entry", after_warm_head)
+        else:
+            monkeypatch.setattr(owner, method, after_read)
         with pytest.raises(RuntimeErrorBase):
             if boundary == "history":
                 port.history(through)
@@ -457,3 +536,92 @@ def test_provider_read_freshness_isolated_after_refusal_and_between_requests(edi
             editing.commit(editing.body([real.inverse(target)]), f"isolated-fresh-read-{ordinal}")
         assert getattr(commits._verification, "current", None) is None
     assert len(scopes) == 2 and scopes[0] is not scopes[1]
+
+
+@pytest.mark.parametrize("mutation", [
+    "metadata", "parent", "event", "file", "abi", "ledger", "records", "source",
+    "closure", "owner", "realm", "sequence", "pin", "queued-cycle", "deleted-row",
+])
+def test_cold_graph_collection_still_refuses_after_ancestor(editing, monkeypatch, mutation):
+    test_provider_refuses_inputs_changed_after_ancestor_check(
+        editing, monkeypatch, "collection", mutation, cold_collection=True)
+
+
+@pytest.mark.parametrize("mutation", ["content", "binding", "link"])
+def test_cold_graph_collection_still_refuses_retained_input_mutations(retained, monkeypatch, mutation):
+    test_provider_refuses_retained_inputs_changed_after_check(
+        retained, monkeypatch, "collection", mutation, cold_collection=True)
+
+
+def test_cold_catalog_tail_still_refuses_late_head_mutation(editing, monkeypatch):
+    test_provider_refuses_mutation_after_dependent_history_reads(
+        editing, monkeypatch, "head", cold_head=True)
+
+
+def test_cold_graph_traversal_and_warm_reuse_both_return_same_receipt(editing, monkeypatch):
+    accepted = inverse_chain(editing, 4)
+    target = accepted[-1]["receipt"]["receipt_id"]
+    commits, _ = editing.service._timeline_commits()
+    original = commits._verify_accepted_record
+    verified = []
+
+    def counted(row, edge, **kwargs):
+        verified.append(edge["publication_id"])
+        return original(row, edge, **kwargs)
+
+    monkeypatch.setattr(commits, "_verify_accepted_record", counted)
+    commits.clear_replay_memo()
+    cold = commits.history_entry(editing.project, editing.timeline, target)
+    assert target in verified
+    verified.clear()
+    warm = commits.history_entry(editing.project, editing.timeline, target)
+    assert warm["receipt"] == cold["receipt"] == accepted[-1]["receipt"]
+    assert verified == []
+
+
+# Counterfactuals are confined to these tests: prove the refusal assertions
+# actually fail when their decisive fence is removed, with real mutations.
+@pytest.mark.parametrize("mutation", [
+    "metadata", "parent", "event", "abi", "ledger", "records", "source",
+    "closure", "owner", "sequence", "pin", "queued-cycle", "deleted-row",
+])
+def test_warm_row_mutation_needs_version_fence(editing, monkeypatch, mutation):
+    from runtime_protocol.timeline_commit_store import TimelineCommitStore
+    with monkeypatch.context() as disabled:
+        disabled.setattr(TimelineCommitStore, "_check_history_version", lambda self, **kwargs: None)
+        with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+            test_provider_refuses_inputs_changed_after_ancestor_check(
+                editing, disabled, "collection", mutation)
+
+
+@pytest.mark.parametrize("mutation", ["content", "binding"])
+def test_warm_retained_mutation_needs_version_fence(retained, monkeypatch, mutation):
+    from runtime_protocol.timeline_commit_store import TimelineCommitStore
+    with monkeypatch.context() as disabled:
+        disabled.setattr(TimelineCommitStore, "_check_history_version", lambda self, **kwargs: None)
+        with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+            test_provider_refuses_retained_inputs_changed_after_check(
+                retained, disabled, "collection", mutation)
+
+
+def test_warm_file_mutation_needs_object_fence(editing, monkeypatch):
+    from runtime_protocol.timeline_commit_store import TimelineCommitStore
+    with monkeypatch.context() as disabled:
+        disabled.setattr(TimelineCommitStore, "_check_history_objects", lambda self, **kwargs: None)
+        with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+            test_provider_refuses_inputs_changed_after_ancestor_check(
+                editing, disabled, "collection", "file")
+
+
+def test_warm_realm_mutation_still_refused_without_version_fence(editing, monkeypatch):
+    from runtime_protocol.timeline_commit_store import TimelineCommitStore
+    with monkeypatch.context() as disabled:
+        disabled.setattr(TimelineCommitStore, "_check_history_version", lambda self, **kwargs: None)
+        test_provider_refuses_inputs_changed_after_ancestor_check(editing, disabled, "collection", "realm")
+
+
+def test_warm_deleted_retained_link_still_refused_without_version_fence(retained, monkeypatch):
+    from runtime_protocol.timeline_commit_store import TimelineCommitStore
+    with monkeypatch.context() as disabled:
+        disabled.setattr(TimelineCommitStore, "_check_history_version", lambda self, **kwargs: None)
+        test_provider_refuses_retained_inputs_changed_after_check(retained, disabled, "collection", "link")
