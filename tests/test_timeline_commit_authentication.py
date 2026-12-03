@@ -954,7 +954,7 @@ def created_child_public(tmp_path, astrid_importable, request):
             overlay = capture_track_create(bundle, "parent", {"id": "overlay", "kind": "visual"})
             bundle = execute(bundle, [overlay]).bundle
             parent_media = capture_media(bundle, {"id": "parent-image", "clipType": "image", "asset": pin["asset"],
-                "track": "overlay", "at": 0, "hold": 3, "opaque": [None, False]}, pin, verified_media=[verified])
+                "track": "overlay", "at": 0, "hold": 3, "meta": {"runtime-test": {"opaque": [None, False]}}}, pin, verified_media=[verified])
             bundle = execute(bundle, [parent_media], verified_media=[verified]).bundle
             prefix = [overlay, parent_media]
         birth = capture_occurrence_create(bundle, "new", "new-shot", name="Opening", track="picture", on=0, duration=10)
@@ -962,7 +962,7 @@ def created_child_public(tmp_path, astrid_importable, request):
         track = capture_track_create(born, "occurrence:new", {"id": "picture", "kind": "visual"})
         tracked = execute(born, [track]).bundle
         held = {"id": "held", "clipType": "image", "asset": pin["asset"], "track": "picture",
-                "at": 0, "hold": 2, "opaque": [None, False]}
+                "at": 0, "hold": 2, "meta": {"runtime-test": {"opaque": [None, False]}}}
         media = capture_occurrence_add_media(tracked, "occurrence:new", held, pin, verified_media=[verified])
         yield runtime, project, source, build_request([*prefix, birth, track, media]), held, document, publish
     finally:
@@ -1281,7 +1281,7 @@ def test_created_child_promotion_keeps_prior_parent_media_and_mirror_writes(crea
     parent = canonical["parent_revision"]["payload"]
     assert parent["clips"] == parent["config"]["clips"] == [{
         "id": "parent-image", "clipType": "image", "asset": held["asset"], "track": "overlay",
-        "at": 0, "hold": 3, "opaque": [None, False]}]
+        "at": 0, "hold": 3, "meta": {"runtime-test": {"opaque": [None, False]}}}]
     assert canonical["dependency_manifest"]["media"]
     assert len(runtime.list_timeline_commits(project, "film", authorize=lambda: None)["items"]) == 3
 

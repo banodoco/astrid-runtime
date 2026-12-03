@@ -1136,6 +1136,22 @@ class LocalRuntimeBoundary:
             except OSError as exc:
                 raise BootstrapError("Runtime restart refused: owner process disappeared.") from exc
 
+        def recorded_owner_identity() -> Mapping[str, Any] | None:
+            """The startup identity the selected owner recorded and serves, when both agree."""
+            from .identity import normalize_startup_identity, validate_live_owner_identity
+            try:
+                discovery = self._read_discovery_file(discovery_path)
+                if any(str(discovery.get(key)) != str(value) for key, value in {
+                        "pid": expected_pid, "process_birth_id": expected_birth,
+                        "runtime_instance_id": expected_instance}.items()):
+                    return None
+                recorded = normalize_startup_identity(discovery.get("identity"))
+                served = validate_live_owner_identity(
+                    self._http_health_payload(endpoint), instance_id=expected_instance)
+            except (BootstrapError, OSError, ValueError):
+                return None
+            return recorded if recorded == served else None
+
         def validate_escalation_target() -> None:
             # TERM deliberately revokes readiness and removes discovery while
             # the same daemon may still be draining. Those absent surfaces do
@@ -1199,8 +1215,19 @@ class LocalRuntimeBoundary:
                     with ExitStack() as retained:
                         native = None
                         if sys.platform == "linux":
-                            from runtime_protocol.native_owner_peer import retain_owner_peer
-                            native = retained.enter_context(retain_owner_peer(expected_instance, expected=identity))
+                            from runtime_protocol.native_owner_peer import (
+                                OwnerPeerAbsent, retain_legacy_service_owner, retain_owner_peer,
+                            )
+                            try:
+                                native = retained.enter_context(retain_owner_peer(expected_instance, expected=identity))
+                            except OwnerPeerAbsent as absent:
+                                # A Release 15 owner never binds the rendezvous,
+                                # but a missing one alone identifies nothing: this
+                                # re-raises the refusal unless the owner's own
+                                # records say Release 15 and its manager and kernel
+                                # then prove it. Every fence above still applies.
+                                native = retained.enter_context(retain_legacy_service_owner(
+                                    absent, expected=identity, recorded_identity=recorded_owner_identity()))
                         custody = NativeProcessCustody(support, identity, authority=native)
                         custody.signal(platform.TERM, validate=lambda: validate_before_signal(require_health=require_health))
                         deadline = time.monotonic() + shutdown_grace
