@@ -152,3 +152,29 @@ def test_container_refuses_uninspectable_manager_path(monkeypatch):
     monkeypatch.setattr(Path, "lstat", denied)
     with pytest.raises(RuntimeError, match="cannot inspect"):
         custody_setup._refuse_unverified_container(1234)
+
+
+@pytest.mark.parametrize("writable", ["hierarchy", "astrid-1234"])
+def test_workload_writable_parent_migration_control_refuses(tmp_path, monkeypatch, writable):
+    from types import SimpleNamespace
+    from runtime_protocol import custody_setup
+
+    mount = tmp_path / "hierarchy"
+    outer = mount / "astrid-1234"
+    outer.mkdir(parents=True)
+    for directory in (mount, outer):
+        (directory / "cgroup.procs").touch()
+
+    def effective_write_access(name, mode, *, dir_fd, effective_ids):
+        assert name == "cgroup.procs" and mode == os.W_OK and effective_ids
+        return Path(os.readlink(f"/proc/self/fd/{dir_fd}")).name == writable
+
+    monkeypatch.setattr(custody_setup, "hierarchy", lambda: mount)
+    monkeypatch.setattr(cg, "_cgroup_fs", lambda fd: None)
+    # Model root-owned controls with a workload ACL granting effective write.
+    monkeypatch.setattr(cg.os, "geteuid", lambda: 1234)
+    monkeypatch.setattr(cg.os, "fstat", lambda fd: SimpleNamespace(st_uid=0, st_mode=0o755))
+    monkeypatch.setattr(cg.os, "stat", lambda *a, **kw: SimpleNamespace(st_uid=0))
+    monkeypatch.setattr(cg.os, "access", effective_write_access)
+    with pytest.raises(cg.CgroupError, match="unprotected cgroup migration boundary"):
+        cg._installed_root()
