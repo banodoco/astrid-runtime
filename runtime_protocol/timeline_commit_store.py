@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 import logging
+import operator
 import os
 import re
 import sqlite3
@@ -17,9 +18,11 @@ import sys
 import threading
 import time
 from collections import ChainMap, deque
+from collections.abc import MutableMapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import wraps
 from typing import cast
+from types import MappingProxyType
 
 from . import cancellation
 from . import platform as runtime_platform
@@ -40,6 +43,206 @@ _TEXT_BINDING_REF = re.compile(r"occurrence:([^/]+)/text-binding:(prompt|voiceov
 _LOGGER = logging.getLogger(__name__)
 
 
+def _event_vector_node(items):
+    """Make one immutable radix node, containing at most 32 references."""
+    return tuple(items)
+
+
+def _event_vector_path(depth, value):
+    if depth == 0:
+        return _event_vector_node((value,))
+    return _event_vector_node((_event_vector_path(depth - 1, value),))
+
+
+def _event_vector_append(node, depth, index, value):
+    if depth == 0:
+        if (index & 31) != len(node):
+            raise IndexError("event prefix append is not contiguous")
+        return _event_vector_node((*node, value))
+    slot = (index >> (5 * depth)) & 31
+    children = list(node)
+    if slot == len(children):
+        children.append(_event_vector_path(depth - 1, value))
+    elif slot < len(children):
+        children[slot] = _event_vector_append(children[slot], depth - 1, index, value)
+    else:
+        raise IndexError("event prefix append is not contiguous")
+    return _event_vector_node(children)
+
+
+class _EventPrefix(Sequence):
+    """Immutable indexed prefix; snapshots share old radix nodes safely."""
+
+    __slots__ = ("_root", "_depth", "_length")
+
+    def __init__(self, root=(), depth=0, length=0):
+        self._root, self._depth, self._length = root, depth, length
+
+    def __len__(self):
+        return self._length
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return _EventPrefixSlice(self, range(self._length)[index])
+        index = operator.index(index)
+        if index < 0:
+            index += self._length
+        if not 0 <= index < self._length:
+            raise IndexError("event prefix index out of range")
+        node = self._root
+        for depth in range(self._depth, 0, -1):
+            node = node[(index >> (5 * depth)) & 31]
+        return node[index & 31]
+
+    def append(self, value):
+        # SQLite event rows contain scalar values. Keep a private immutable
+        # copy so a shared root cannot expose mutable retained proof data.
+        value = MappingProxyType(dict(value))
+        if self._length == 1 << (5 * (self._depth + 1)):
+            root = _event_vector_node((self._root, _event_vector_path(self._depth, value)))
+            return _EventPrefix(root, self._depth + 1, self._length + 1)
+        root = _event_vector_append(self._root, self._depth, self._length, value)
+        return _EventPrefix(root, self._depth, self._length + 1)
+
+
+class _EventPrefixSlice(Sequence):
+    """Read-only slice view; no old event references are copied."""
+
+    __slots__ = ("_prefix", "_indices")
+
+    def __init__(self, prefix, indices):
+        self._prefix, self._indices = prefix, indices
+
+    def __len__(self):
+        return len(self._indices)
+
+    def __getitem__(self, index):
+        selected = self._indices[index]
+        if isinstance(selected, range):
+            return _EventPrefixSlice(self._prefix, selected)
+        return self._prefix[selected]
+
+
+def _history_map_node(items):
+    """Allocate one bounded immutable hash-trie branch."""
+    return tuple(items)
+
+
+class _HistoryLeaf:
+    __slots__ = ("digest", "items")
+
+    def __init__(self, digest, items):
+        self.digest, self.items = digest, items
+
+
+def _history_map_leaf(digest, items):
+    """Allocate an immutable collision bucket; each pair retains key and value."""
+    return _HistoryLeaf(digest, tuple(items))
+
+
+class _HistoryBranch:
+    __slots__ = ("children",)
+
+    def __init__(self, children):
+        self.children = children
+
+
+def _history_map_insert(node, key, value, digest, shift=0):
+    if node is None:
+        return _history_map_leaf(digest, ((key, value),)), True
+    if isinstance(node, _HistoryLeaf):
+        if node.digest == digest:
+            pairs = list(node.items)
+            for index, (old_key, _) in enumerate(pairs):
+                if old_key is key or old_key == key:
+                    pairs[index] = (old_key, value)
+                    return _history_map_leaf(digest, pairs), False
+            pairs.append((key, value))
+            return _history_map_leaf(digest, pairs), True
+        old_slot, new_slot = (node.digest >> shift) & 31, (digest >> shift) & 31
+        children = [None] * 32
+        if old_slot == new_slot:
+            children[old_slot], added = _history_map_insert(node, key, value, digest, shift + 5)
+        else:
+            children[old_slot], children[new_slot] = node, _history_map_leaf(digest, ((key, value),))
+            added = True
+        return _HistoryBranch(_history_map_node(children)), added
+    slot = (digest >> shift) & 31
+    child, added = _history_map_insert(node.children[slot], key, value, digest, shift + 5)
+    children = list(node.children)
+    children[slot] = child
+    return _HistoryBranch(_history_map_node(children)), added
+
+
+def _history_map_delete(node, key, digest, shift=0):
+    if node is None:
+        raise KeyError(key)
+    if isinstance(node, _HistoryLeaf):
+        if node.digest == digest:
+            for index, (old_key, _) in enumerate(node.items):
+                if old_key is key or old_key == key:
+                    pairs = node.items[:index] + node.items[index + 1:]
+                    return _history_map_leaf(digest, pairs) if pairs else None
+        raise KeyError(key)
+    slot = (digest >> shift) & 31
+    child = _history_map_delete(node.children[slot], key, digest, shift + 5)
+    children = list(node.children)
+    children[slot] = child
+    present = [item for item in children if item is not None]
+    if not present:
+        return None
+    if len(present) == 1 and isinstance(present[0], _HistoryLeaf):
+        return present[0]
+    return _HistoryBranch(_history_map_node(children))
+
+
+class _PersistentHistoryMap(MutableMapping):
+    """Forkable hash trie: bounded paths; equal-hash collisions use a bucket."""
+    __slots__ = ("_root", "_size")
+
+    def __init__(self, root=None, size=0):
+        self._root, self._size = root, size
+
+    def __getitem__(self, key):
+        digest = hash(key) & ((1 << 64) - 1)
+        node, shift = self._root, 0
+        while isinstance(node, _HistoryBranch):
+            node = node.children[(digest >> shift) & 31]
+            shift += 5
+        if node is not None and node.digest == digest:
+            for old_key, value in node.items:
+                if old_key is key or old_key == key:
+                    return value
+        raise KeyError(key)
+
+    def __setitem__(self, key, value):
+        root, added = _history_map_insert(self._root, key, value, hash(key) & ((1 << 64) - 1))
+        self._root = root
+        self._size += added
+
+    def __delitem__(self, key):
+        self._root = _history_map_delete(self._root, key, hash(key) & ((1 << 64) - 1))
+        self._size -= 1
+
+    def __iter__(self):
+        pending = [self._root]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, _HistoryBranch):
+                pending.extend(child for child in node.children if child is not None)
+            elif node is not None:
+                yield from (key for key, _ in node.items)
+
+    def __len__(self):
+        return self._size
+
+    def copy(self):
+        return _PersistentHistoryMap(self._root, self._size)
+
+    def clear(self):
+        self._root, self._size = None, 0
+
+
 class _RetainedMap(ChainMap):
     """Layered cache whose clear discards the complete local view."""
 
@@ -53,13 +256,13 @@ class _RetainedProofSet:
     """Forkable set of replay keys, with local whole-set invalidation."""
 
     def __init__(self, layers=None):
-        self._layers = layers if layers is not None else _RetainedMap({})
+        self._layers = layers if layers is not None else _PersistentHistoryMap()
 
     def __contains__(self, key):
         return key in self._layers
 
     def __bool__(self):
-        return any(self._layers.maps)
+        return bool(self._layers)
 
     def __len__(self):
         return len(self._layers)
@@ -68,10 +271,10 @@ class _RetainedProofSet:
         return iter(self._layers)
 
     def update(self, keys):
-        self._layers.maps[0].update((key, None) for key in keys)
+        self._layers.update((key, None) for key in keys)
 
     def clear(self):
-        self._layers = _RetainedMap({})
+        self._layers = _PersistentHistoryMap()
 
     def fork(self):
         live, isolated = _fork_retained_history(self._layers)
@@ -86,6 +289,8 @@ def _fork_retained_history(source):
     the old top layer; readers and the live verifier get independent writable
     layers. Bound lookup depth for a long sequence of actual cache extensions.
     """
+    if isinstance(source, _PersistentHistoryMap):
+        return source.copy(), source.copy()
     layers = source.maps if isinstance(source, ChainMap) else [source]
     if len(layers) > 1 and not layers[0]:
         layers = layers[1:]
@@ -438,8 +643,9 @@ class TimelineCommitStore:
     def clear_replay_memo(self):
         with self.store._mutex:
             self._replay_memo.clear()
-            self._history_state = {key: {} for key in
-                                   ("records", "entries", "closures", "heads", "chains", "chain_tails", "events", "objects")}
+            self._history_state = {key: _PersistentHistoryMap() for key in
+                                   ("records", "entries", "closures", "chains", "chain_tails", "events")}
+            self._history_state.update(heads={}, objects={})
             self._replay_generation += 1
 
     def _physical_version(self):
@@ -1134,7 +1340,16 @@ class TimelineCommitStore:
         from .timeline_commit_baseline import _json, _require
 
         scope = (project_id, timeline_id)
-        prefix = self._history_state["events"].get(scope, [])
+        prefix = self._history_state["events"].get(scope)
+        if prefix is None:
+            prefix = _EventPrefix()
+        elif not isinstance(prefix, _EventPrefix):
+            # Older in-process test doubles may supply a list. A normal live
+            # verifier creates only immutable prefixes from the first event.
+            previous = prefix
+            prefix = _EventPrefix()
+            for event in previous:
+                prefix = prefix.append(event)
         query = "SELECT * FROM timeline_events WHERE timeline_id=? AND id>? ORDER BY id"
         parameters = (timeline_id, prefix[-1]["id"] if prefix else 0)
         if through is not None:
@@ -1152,9 +1367,10 @@ class TimelineCommitStore:
             _require(payload.get("project_id") == project_id, "event_project_mismatch")
             previous = event["event_hash"]
         if events:
-            # Retained prefixes can be shared with an in-flight isolated read.
-            # Publish a new list rather than changing a captured prefix.
-            prefix = [*prefix, *(dict(event) for event in events)]
+            # Each append copies only bounded radix paths; earlier readers
+            # retain their immutable root and cannot see the extension.
+            for event in events:
+                prefix = prefix.append(event)
             self._history_state["events"][scope] = prefix
         return prefix
 
