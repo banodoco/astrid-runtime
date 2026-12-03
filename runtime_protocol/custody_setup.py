@@ -7,6 +7,10 @@ import tempfile
 
 
 def hierarchy():
+    # Linux reserves CGROUP_NS_INIT_INO for the initial cgroup namespace.
+    # A private namespace can display '/' for an arbitrary host subtree.
+    if Path("/proc/self/ns/cgroup").stat().st_ino != 0xEFFFFFFB:
+        raise RuntimeError("host cgroup ancestry is hidden by a private cgroup namespace")
     # Support both unified systems and the hybrid layout on older desktops.
     for mount in (Path("/sys/fs/cgroup"), Path("/sys/fs/cgroup/unified")):
         for line in Path("/proc/self/mountinfo").read_text().splitlines():
