@@ -596,9 +596,11 @@ def test_process_startup_identity_reads_the_kernel_environment_record(monkeypatc
                             ({"ASTRID_INSTALL_RELEASE": "15", "ASTRID_INSTALL_MANAGED_BY": "pinokio"},
                              {"release": 15, "managed_by": "pinokio"}),
                             ({}, None), ({"ASTRID_INSTALL_RELEASE": "15x"}, None)):
-        child = real_subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
-                                      env={**environment, **stamp})
+        child = real_subprocess.Popen([sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(30)"],
+                                      env={**environment, **stamp}, stdout=real_subprocess.PIPE, text=True)
         try:
+            # Until the new image is running, the kernel's environment record is still empty.
+            assert child.stdout.readline() == "ready\n"
             # Changing the parent's environment now cannot alter the child's record.
             monkeypatch.setenv("ASTRID_INSTALL_RELEASE", "15")
             if expected is None:
@@ -610,3 +612,4 @@ def test_process_startup_identity_reads_the_kernel_environment_record(monkeypatc
             monkeypatch.delenv("ASTRID_INSTALL_RELEASE")
             child.kill()
             child.wait(timeout=10)
+            child.stdout.close()
