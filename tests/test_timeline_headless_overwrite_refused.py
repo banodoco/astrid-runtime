@@ -24,8 +24,8 @@ from runtime_protocol.util import canonical_json
 
 AUTHORED = {
     "config": {"fps": 24, "extension": {"keep": [None, False, {"__proto__": 1}]}},
-    "registry": {"assets": {"a": {"object_id": "x", "type": "video"}}},
-    "clips": [{"id": "edited", "asset": "a", "at": 0, "duration": 3}],
+    "registry": {"assets": {"a": {"media_id": "x", "type": "video"}}},
+    "clips": [{"id": "edited", "asset": "a", "at": 0, "hold": 3}],
     "occurrences": [],
 }
 EMPTY = {"config": {}, "registry": {}, "clips": [], "occurrences": []}
@@ -109,7 +109,7 @@ def _commit(runtime, project, key, *, base, replacement, declare_track=False):
         ],
         "args": {"changes": changes},
     }
-    media_id = replacement["registry"]["assets"]["a"]["object_id"]
+    media_id = replacement["registry"]["assets"]["a"]["media_id"]
     admission = {
         "schema_version": 1, "op": "media.admit", "version": "1", "select": None,
         "args": {"inputs": [{"pin": {"media_id": media_id, "content_digest": media_id}}]},
@@ -301,8 +301,8 @@ def test_cas_correct_republish_after_reading_the_head_is_accepted(service):
     # Current commit probes substitute Runtime's genuine CAS identity.
     # Historical shells and legacy requests keep the original literal "x".
     expected = copy.deepcopy(AUTHORED)
-    assert expected["registry"]["assets"]["a"]["object_id"] == "x"
-    expected["registry"]["assets"]["a"]["object_id"] = media_id
+    assert expected["registry"]["assets"]["a"]["media_id"] == "x"
+    expected["registry"]["assets"]["a"]["media_id"] = media_id
     # Match the standard Agent document_fixture's authored visual track.
     assert "tracks" not in expected["config"]
     assert "track" not in expected["clips"][0]
@@ -311,7 +311,7 @@ def test_cas_correct_republish_after_reading_the_head_is_accepted(service):
     original = copy.deepcopy(expected)
     assert original["config"].pop("tracks") == [{"id": "picture", "kind": "visual"}]
     assert original["clips"][0].pop("track") == "picture"
-    original["registry"]["assets"]["a"]["object_id"] = "x"
+    original["registry"]["assets"]["a"]["media_id"] = "x"
     assert json.dumps(original) == json.dumps(AUTHORED)
     first = runtime.create_timeline(project, "main", idempotency_key="repair-cas")
     head = runtime.get_project_timeline(project, "main")
@@ -397,9 +397,9 @@ def test_original_trackless_authored_payload_with_verified_media_is_invalid_unto
     assert media_id == "sha256:" + hashlib.sha256(media).hexdigest()
     assert runtime.cas.read(media_id.removeprefix("sha256:")) == media
     trackless = copy.deepcopy(AUTHORED)
-    trackless["registry"]["assets"]["a"]["object_id"] = media_id
+    trackless["registry"]["assets"]["a"]["media_id"] = media_id
     original = copy.deepcopy(trackless)
-    original["registry"]["assets"]["a"]["object_id"] = "x"
+    original["registry"]["assets"]["a"]["media_id"] = "x"
     assert json.dumps(original) == json.dumps(AUTHORED)
     runtime.create_timeline(project, "main", idempotency_key="repair-trackless")
     head = runtime.get_project_timeline(project, "main")

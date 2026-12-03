@@ -46,10 +46,11 @@ def runtime(tmp_path, astrid_importable, monkeypatch):
 
 def command(identity="stable-track"):
     row: dict[str, Any] = {"id": identity, "kind": "visual"}
+    # Runtime must carry the Agent-admitted extension namespaces it does not own.
     if identity == "stable-track":
-        row["opaque"] = [None, False]
+        row["meta"] = {"runtime-test": {"opaque": [None, False]}}
     else:
-        row["unknown"] = {"literal": identity, "value": None}
+        row["app"] = {"runtime-test": {"unknown": {"literal": identity, "value": None}}}
     return {"schema_version": 1, "op": "track.create", "version": "1",
             "select": "parent", "args": {"row": row}}
 
@@ -185,7 +186,7 @@ def test_omission_does_not_authorize_changed_commands_or_allocation_facts(mutati
     elif mutation == "write-before":
         record["writes"][0]["before"] = {"state": "present", "value": {}}
     else:
-        record["writes"][0]["after"]["value"]["opaque"] = [None, True]
+        record["writes"][0]["after"]["value"]["meta"]["runtime-test"]["opaque"] = [None, True]
     with pytest.raises(CommitRejected):
         validate_claims(submitted, records)
 
@@ -204,7 +205,7 @@ def test_mutated_provider_allocations_refuse_without_writes(runtime, monkeypatch
         record = value["records"]["commands"][0]
         reached.append(True)
         if mutation == "command":
-            record["command"]["args"]["row"]["opaque"] = [None, True]
+            record["command"]["args"]["row"]["meta"]["runtime-test"]["opaque"] = [None, True]
         elif mutation == "claim":
             record["command"]["created"] = ["parent/track:foreign"]
         elif mutation == "fact":

@@ -185,7 +185,8 @@ def test_http_target_mutations_require_idempotency_key(tmp_path: Path, astrid_im
         )
         bundle = open_authoring_bundle(parent, shot_revisions=[], internal_timeline_revisions=[])
         command = capture_track_create(
-            bundle, "parent", {"id": "picture", "kind": "visual", "role": "output", "opaque": [None, False]},
+            bundle, "parent", {"id": "picture", "kind": "visual", "role": "output",
+                               "meta": {"runtime-test": {"opaque": [None, False]}}},
         )
         commit_body = cast(CommitRequest, {
             "api_version": 1, "project_id": project.project_id, "timeline_id": "strict-timeline",
