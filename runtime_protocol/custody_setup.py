@@ -6,11 +6,35 @@ import subprocess
 import tempfile
 
 
-def hierarchy():
+def _refuse_unverified_container(uid):
+    """Report concrete admission blockers without treating a snapshot as proof."""
+    if not 0 < uid < 2**32 - 1:
+        raise RuntimeError("container custody requires a distinct nonroot workload UID")
+    # Setup runs as root. Inspect the requested account's conventional endpoints,
+    # but never connect with the installer's credentials or activate a service.
+    for variable in ("DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS",
+                     "DBUS_STARTER_ADDRESS", "SYSTEMD_BUS_ADDRESS"):
+        if variable in os.environ:
+            raise RuntimeError(f"container manager reachability unverified: {variable} is set")
+    runtime = Path(f"/run/user/{uid}")
+    for endpoint in (runtime / "systemd/private", runtime / "bus",
+                     Path("/run/dbus/system_bus_socket")):
+        try:
+            endpoint.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise RuntimeError(f"cannot inspect container endpoint {endpoint}") from exc
+        raise RuntimeError(f"container manager or bus endpoint present: {endpoint}")
+    raise RuntimeError("container manager reachability unverified: "
+                       "persistent workload IPC and network restrictions required")
+
+
+def hierarchy(uid=None):
     # Linux reserves CGROUP_NS_INIT_INO for the initial cgroup namespace.
     # A private namespace can display '/' for an arbitrary host subtree.
     if Path("/proc/self/ns/cgroup").stat().st_ino != 0xEFFFFFFB:
-        raise RuntimeError("host cgroup ancestry is hidden by a private cgroup namespace")
+        _refuse_unverified_container(os.geteuid() if uid is None else uid)
     # Support both unified systems and the hybrid layout on older desktops.
     for mount in (Path("/sys/fs/cgroup"), Path("/sys/fs/cgroup/unified")):
         for line in Path("/proc/self/mountinfo").read_text().splitlines():
@@ -29,7 +53,7 @@ def main():
     uid = args.uid
     if os.geteuid() != 0 or not 0 < uid < 2**32 - 1:
         parser.error("run as root and specify the nonroot workload UID")
-    mount = hierarchy()
+    mount = hierarchy(uid)
     parent = mount / "cgroup.procs"
     if parent.stat().st_uid != 0 or parent.stat().st_mode & 0o022:
         parser.error("hierarchy migration control must be protected")

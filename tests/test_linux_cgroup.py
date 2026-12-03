@@ -98,3 +98,57 @@ def test_exclusive_publication_preserves_original_record(binding):
         with pytest.raises(FileExistsError):
             cg._persist(path, {'replacement': True}, parent)
     assert json.loads(path.read_text()) == record
+
+
+@pytest.mark.parametrize("endpoint", ["user/1234/systemd/private", "user/1234/bus",
+                                     "dbus/system_bus_socket"])
+def test_private_namespace_rejects_visible_manager_endpoints(monkeypatch, tmp_path, endpoint):
+    from runtime_protocol import custody_setup
+
+    for name in ("DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS",
+                 "DBUS_STARTER_ADDRESS", "SYSTEMD_BUS_ADDRESS"):
+        monkeypatch.delenv(name, raising=False)
+    path = tmp_path / endpoint
+    path.parent.mkdir(parents=True)
+    path.touch()
+    monkeypatch.setattr(custody_setup, "Path", lambda path: tmp_path / Path(path).relative_to("/run"))
+    with pytest.raises(RuntimeError, match="endpoint present"):
+        custody_setup._refuse_unverified_container(1234)
+    path.unlink()
+    with pytest.raises(RuntimeError, match="persistent workload IPC"):
+        custody_setup._refuse_unverified_container(1234)
+
+
+@pytest.mark.parametrize("name", ["DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS",
+                                  "DBUS_STARTER_ADDRESS", "SYSTEMD_BUS_ADDRESS"])
+def test_container_rejects_explicit_manager_transports(monkeypatch, name):
+    from runtime_protocol import custody_setup
+
+    for key in ("DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS",
+                "DBUS_STARTER_ADDRESS", "SYSTEMD_BUS_ADDRESS"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(name, "unclassified-transport")
+    with pytest.raises(RuntimeError, match=name):
+        custody_setup._refuse_unverified_container(1234)
+
+
+def test_container_requires_nonroot_workload():
+    from runtime_protocol import custody_setup
+
+    with pytest.raises(RuntimeError, match="nonroot"):
+        custody_setup._refuse_unverified_container(0)
+
+
+def test_container_refuses_uninspectable_manager_path(monkeypatch):
+    from runtime_protocol import custody_setup
+
+    for name in ("DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS",
+                 "DBUS_STARTER_ADDRESS", "SYSTEMD_BUS_ADDRESS"):
+        monkeypatch.delenv(name, raising=False)
+
+    def denied(path):
+        raise PermissionError(path)
+
+    monkeypatch.setattr(Path, "lstat", denied)
+    with pytest.raises(RuntimeError, match="cannot inspect"):
+        custody_setup._refuse_unverified_container(1234)
