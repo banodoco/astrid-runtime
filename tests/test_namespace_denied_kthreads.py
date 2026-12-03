@@ -168,3 +168,39 @@ def test_missing_namespace_is_not_a_permission_witness(sample, monkeypatch):
     monkeypatch.setattr(os, "stat", missing)
     sample.put(81)
     assert not sample.prove(81)
+
+
+@pytest.mark.parametrize("closing_valid", [False, True])
+def test_bound_root_is_revalidated_at_batch_close(sample, monkeypatch, closing_valid):
+    sample.put(81)
+    native = sample.native
+    birth = native.live.pop(90)["birth_id"]
+    native.exited[90] = birth
+    native.topology[90]["kind"] = "exited"
+    root = object.__new__(linux.TransactionBoundRoot)
+    root.pid, root.birth_id, root.clock = 90, birth, CLOCK
+    checks = iter([True, closing_valid])
+    monkeypatch.setattr(root, "verify_zombie", lambda snapshot: snapshot is native and next(checks))
+    assert process_binding.prove_namespace_denied_kthreads(
+        native, denied_pids=(81,), custody_root_pid=90, custody_root_birth_id=birth,
+        custody_process_group=90, custody_session_id=90, custody_observation_clock=CLOCK,
+        bound_root=root) is closing_valid
+    assert list(checks) == []
+
+
+def test_bound_root_closing_observation_precedes_final_liveness_poll(sample, monkeypatch):
+    sample.put(81)
+    native = sample.native
+    root = object.__new__(linux.TransactionBoundRoot)
+    root.pid, root.birth_id, root.clock = 90, native.live.pop(90)["birth_id"], CLOCK
+    native.exited[90] = root.birth_id
+    native.topology[90]["kind"] = "exited"
+    def verify(snapshot):
+        assert snapshot is native
+        if 81 in sample.writers:
+            os.close(sample.writers.pop(81))
+        return True
+    monkeypatch.setattr(root, "verify_zombie", verify)
+    assert not process_binding.prove_namespace_denied_kthreads(
+        native, denied_pids=(81,), custody_root_pid=90, custody_root_birth_id=root.birth_id,
+        custody_process_group=90, custody_session_id=90, custody_observation_clock=CLOCK, bound_root=root)

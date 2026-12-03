@@ -72,6 +72,56 @@ def test_exited_child_is_refused_without_signal():
         lpb.token(child.pid)
 
 
+def test_transaction_bound_root_opens_before_auth_and_signals_retained_incarnation():
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             start_new_session=True)
+    root = None
+    try:
+        identity = platform.process_identity(child.pid)
+        root = lpb.TransactionBoundRoot.open_before_authentication(
+            child.pid, birth_id=identity["birth_id"], uid=identity["uid"],
+            process_group=child.pid, session_id=child.pid,
+            expected_clock=lpb.observation_clock(),
+        )
+        assert root.verify(process_group=child.pid, session_id=child.pid)["pid"] == child.pid
+        assert not root.exited()
+        root.signal(platform.TERM)
+        assert child.wait(timeout=10) == -platform.TERM
+        assert root.exited()
+    finally:
+        if root is not None:
+            root.close()
+        if child.poll() is None:
+            child.kill(); child.wait()
+
+
+def test_transaction_root_exit_requires_same_proc_directory_zombie_witness():
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             start_new_session=True)
+    root = None
+    try:
+        identity = platform.process_identity(child.pid)
+        root = lpb.TransactionBoundRoot.open_before_authentication(
+            child.pid, birth_id=identity["birth_id"], uid=identity["uid"],
+            process_group=child.pid, session_id=child.pid,
+            expected_clock=lpb.observation_clock(),
+        )
+        root.signal(platform.TERM)
+        deadline = time.monotonic() + 5
+        while not root.exited() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert root.exited()
+        native = lpb.census(include_topology=True, capture_kthreads=True)
+        assert root.verify_zombie(native)
+        native.exited[child.pid] = "proc-start-ticks:1;boot:wrong;pidns:1"
+        assert not root.verify_zombie(native)
+    finally:
+        if root is not None:
+            root.close()
+        if child.poll() is None:
+            child.wait(timeout=10)
+
+
 def test_namespace_zero_or_missing_is_refused():
     with pytest.raises(lpb.LinuxBindingError):
         lpb._parse_birth("proc-start-ticks:123")
@@ -401,3 +451,14 @@ s=socket.socket(fileno=int(sys.argv[2])); s.sendmsg([b"x"],[(socket.SOL_SOCKET,s
         if b is not None:
             b.close()
         shutil.rmtree(short_root, ignore_errors=True)
+
+
+@pytest.mark.parametrize("error", [errno.ENOSYS, errno.ESRCH, errno.EMFILE])
+def test_transaction_root_only_falls_back_for_unsupported_pidfd(monkeypatch, error):
+    def unavailable(pid):
+        raise OSError(error, "unavailable")
+    monkeypatch.setattr(platform, "pidfd_open", unavailable)
+    with pytest.raises(lpb.LinuxBindingError) as caught:
+        lpb.TransactionBoundRoot.open_before_authentication(
+            42, birth_id="test", uid=100, process_group=42, session_id=42, expected_clock={})
+    assert isinstance(caught.value, lpb.LinuxPidfdUnavailable) is (error == errno.ENOSYS)

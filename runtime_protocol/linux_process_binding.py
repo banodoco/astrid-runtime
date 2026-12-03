@@ -47,6 +47,10 @@ class LinuxBindingError(ProcessBindingError):
     """Raised when a Linux process token cannot be proven exactly."""
 
 
+class LinuxPidfdUnavailable(LinuxBindingError):
+    """No descriptor was opened; callers may retain their established fallback."""
+
+
 def _split64(value: int) -> tuple[int, int]:
     if value < 0 or value > 0xFFFFFFFFFFFFFFFF:
         raise LinuxBindingError("linux process token field is out of range")
@@ -232,6 +236,158 @@ class PeerHandle:
     def __enter__(self):
         if self._closed:
             raise LinuxBindingError("linux retained process authority is closed")
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+
+class TransactionBoundRoot:
+    """Provider-owned pidfd bound before a caller's fresh authentication.
+
+    This is transaction-local identity for the occupant accepted by the
+    caller's subsequent native checks. It deliberately makes no original
+    launch claim. The descriptor must stay private and be closed by its owner.
+    """
+
+    def __init__(self, fd: int, pid: int, birth_id: str, uid: int, clock: Mapping[str, object]):
+        self._fd, self.pid, self.birth_id, self.uid = fd, pid, birth_id, uid
+        self.clock = dict(clock)
+        self._closed = False
+        self.term_sent = False
+        self._watch = select.epoll()
+        try:
+            self._watch.register(fd, select.EPOLLIN)
+            self._proc_dir, self._proc_witness = self._capture_proc_witness(pid)
+        except BaseException:
+            self._watch.close()
+            raise
+
+    @staticmethod
+    def _capture_proc_witness(pid):
+        """Pin the proc directory and complete live stat while pidfd is live."""
+        root = _proc_root()
+        directory = os.open(root / str(pid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            inode = os.fstat(directory)
+            stat = _read_census_stat(directory, pid, include_flags=True)
+            if stat[0][4] != "live":
+                raise LinuxBindingError("transaction root was not live at proc witness capture")
+            return directory, (inode.st_dev, inode.st_ino, stat)
+        except BaseException:
+            os.close(directory)
+            raise
+
+    @classmethod
+    def open_before_authentication(cls, pid: int, *, birth_id: str, uid: int,
+                                   process_group: int, session_id: int,
+                                   expected_clock: Mapping[str, object] | None = None):
+        """Open first; only then observe and authenticate the live occupant."""
+        if (type(pid) is not int or pid <= 1 or type(uid) is not int or uid < 0
+                or process_group != pid or session_id != pid
+                or not isinstance(expected_clock, Mapping)):
+            raise LinuxBindingError("transaction root selectors are invalid")
+        try:
+            fd = platform.pidfd_open(pid)
+        except OSError as exc:
+            if exc.errno == errno.ENOSYS:
+                raise LinuxPidfdUnavailable("transaction pidfds are unsupported") from exc
+            raise LinuxBindingError("transaction root pidfd binding failed") from exc
+        root = None
+        try:
+            clock = observation_clock()
+            if clock is None or dict(expected_clock) != clock:
+                raise LinuxBindingError("transaction root clock is unavailable or changed")
+            root = cls(fd, pid, birth_id, uid, clock)
+            root.verify(process_group=process_group, session_id=session_id)
+            return root
+        except BaseException:
+            if root is None:
+                os.close(fd)
+            else:
+                root.close()
+            raise
+
+    def verify(self, *, process_group: int, session_id: int):
+        if self._closed:
+            raise LinuxBindingError("transaction root handle is closed")
+        self._watch.modify(self._fd, select.EPOLLIN)
+        _check_pidfd(self._fd, self.pid)
+        current = platform.process_identity(self.pid)
+        if (current is None or current.get("birth_id") != self.birth_id
+                or current.get("uid") != self.uid or current.get("pid") != self.pid
+                or current.get("process_group") != process_group
+                or current.get("session_id") != session_id
+                or process_group != self.pid or session_id != self.pid
+                or observation_clock() != self.clock):
+            raise LinuxBindingError("transaction root native identity or clock changed")
+        _check_pidfd(self._fd, self.pid)
+        return dict(current)
+
+    def signal(self, signum: int, *, linux_exit_deadline=None):
+        if signum not in (platform.TERM, platform.KILL):
+            raise LinuxBindingError("transaction root signal is not admitted")
+        if linux_exit_deadline is not None and (signum != platform.TERM
+                or type(linux_exit_deadline) not in (int, float)):
+            raise LinuxBindingError("transaction root TERM deadline is invalid")
+        self.verify(process_group=self.pid, session_id=self.pid)
+        platform.pidfd_send_signal(self._fd, signum)
+        if signum == platform.TERM:
+            self.term_sent = True
+        if linux_exit_deadline is not None:
+            import time
+            poller = select.poll()
+            poller.register(self._fd, select.POLLIN)
+            remaining_ms = int(max(0.0, linux_exit_deadline - time.monotonic()) * 1000)
+            if remaining_ms:
+                poller.poll(min(remaining_ms, 2**31 - 1))
+
+    def exited(self) -> bool:
+        if self._closed:
+            raise LinuxBindingError("transaction root handle is closed")
+        self._watch.modify(self._fd, select.EPOLLIN)
+        events = self._watch.poll(0)
+        if not events:
+            return False
+        if events not in ([(self._fd, select.EPOLLIN)], [(self._fd, select.EPOLLIN | select.EPOLLHUP)]):
+            raise LinuxBindingError("transaction pidfd returned an invalid event")
+        self._watch.modify(self._fd, select.EPOLLIN)
+        return True
+
+    def verify_zombie(self, native) -> bool:
+        """Corroborate this pidfd's exit with its exact unreaped proc incarnation."""
+        if (self._closed or not self.term_sent or not self.exited() or not isinstance(native, LinuxCensus)
+                or self.pid in native.live or self.pid in native.unknown or self.pid in native.unverified_parents):
+            return False
+        birth = native.exited.get(self.pid)
+        row = native.topology.get(self.pid)
+        if (birth != self.birth_id or row is None or row.get("kind") != "exited"
+                or row.get("pid") != self.pid or row.get("process_group") != self.pid
+                or row.get("session_id") != self.pid or row.get("start_ticks") != self._proc_witness[2][0][0]):
+            return False
+        try:
+            directory = os.open(_proc_root() / str(self.pid), os.O_RDONLY | os.O_DIRECTORY
+                                | os.O_CLOEXEC | os.O_NOFOLLOW)
+            try:
+                inode = os.fstat(directory)
+                current = _read_census_stat(directory, self.pid)
+                original = self._proc_witness[2][0]
+                return ((inode.st_dev, inode.st_ino) == self._proc_witness[:2]
+                        and current[0] == original[0] and current[2:4] == (self.pid, self.pid)
+                        and current[1] == row.get("parent_pid") and current[4] == "exited" and self.exited())
+            finally:
+                os.close(directory)
+        except (OSError, ValueError, LinuxBindingError):
+            return False
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            os.close(self._fd)
+            os.close(self._proc_dir)
+            self._watch.close()
+
+    def __enter__(self):
         return self
 
     def __exit__(self, *_exc):
@@ -834,7 +990,8 @@ def _is_kthread(pid, topology, flags):
 
 
 def prove_namespace_denied_kthreads(native, *, denied_pids, custody_root_pid, custody_root_birth_id,
-                                    custody_process_group, custody_session_id, custody_observation_clock):
+                                    custody_process_group, custody_session_id, custody_observation_clock,
+                                    bound_root=None):
     """Revalidate all proposed exclusions together. No handle leaves this call."""
     root = _proc_root()
     if not isinstance(native, LinuxCensus) or not isinstance(denied_pids, (set, frozenset, tuple)):
@@ -847,12 +1004,24 @@ def prove_namespace_denied_kthreads(native, *, denied_pids, custody_root_pid, cu
             or native.topology_scope != {"boot_id": clock["boot_id"], "pidns_inode": clock["pidns_inode"]}):
         return False
     leader = native.live.get(custody_root_pid)
-    if (not leader or custody_root_pid in wanted or custody_root_pid <= 1
-            or custody_root_pid != custody_session_id or custody_root_pid != custody_process_group
-            or leader["birth_id"] != custody_root_birth_id or leader["pid"] != custody_root_pid
-            or leader["process_group"] != custody_process_group or leader["session_id"] != custody_session_id):
+    exited_root = (isinstance(bound_root, TransactionBoundRoot) and bound_root.pid == custody_root_pid
+                   and bound_root.birth_id == custody_root_birth_id
+                   and bound_root.clock == custody_observation_clock
+                   and bound_root.verify_zombie(native))
+    if exited_root and any(custody_root_pid in (row["parent_pid"], row["process_group"], row["session_id"])
+                           for row in native.live.values()):
         return False
-    leader_ticks = native.topology[custody_root_pid]["start_ticks"]
+    if ((not leader and not exited_root) or custody_root_pid in wanted or custody_root_pid <= 1
+            or custody_root_pid != custody_session_id or custody_root_pid != custody_process_group
+            or (leader and (leader["birth_id"] != custody_root_birth_id or leader["pid"] != custody_root_pid
+                            or leader["process_group"] != custody_process_group
+                            or leader["session_id"] != custody_session_id))):
+        return False
+    leader_topology = native.topology.get(custody_root_pid)
+    if (not isinstance(leader_topology, Mapping)
+            or leader_topology.get("kind") != ("exited" if exited_root else "live")):
+        return False
+    leader_ticks = leader_topology["start_ticks"]
     if platform.linux_birth_id(leader_ticks, **native.topology_scope) != custody_root_birth_id:
         return False
     if any(row["parent_pid"] in wanted for row in native.topology.values()):
@@ -901,6 +1070,8 @@ def prove_namespace_denied_kthreads(native, *, denied_pids, custody_root_pid, cu
                 return False
         # The original kernel objects must all still be live after the final
         # stat reads. The observation grants no authority to signal any PID.
+        if exited_root and not bound_root.verify_zombie(native):
+            return False
         return not poller.poll(0)
 
 
