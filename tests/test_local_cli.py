@@ -165,3 +165,26 @@ def test_down_cli_json_preserves_complete_bootstrap_refusal_details(monkeypatch,
     assert cli.main(["down", "--data-root", str(paths.app_support), "--json"]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["error"] == {"message": details["message"], "details": details}
+
+
+def test_selected_shutdown_context_cleans_up_if_fence_refuses(selected_agent_stub):
+    from astrid_runtime.selected_source import selected_shutdown_owner
+
+    marker = selected_agent_stub / "context-closed"
+    with (selected_agent_stub / "astrid/services.py").open("a") as stub:
+        stub.write("""
+from contextlib import contextmanager
+from pathlib import Path
+@contextmanager
+def prepared_pack_host_shutdown(**kw):
+    try:
+        yield lambda: None
+    finally:
+        Path(kw["marker"]).write_text("closed")
+""")
+    with pytest.raises(RuntimeError, match="fence refused"):
+        with selected_shutdown_owner(str(selected_agent_stub)) as prepare:
+            assert callable(prepare(marker=marker))
+            assert not marker.exists()
+            raise RuntimeError("fence refused")
+    assert marker.read_text() == "closed"
