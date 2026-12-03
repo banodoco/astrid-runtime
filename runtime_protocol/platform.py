@@ -1423,12 +1423,19 @@ def signal_observed_group(pgid: int, signum, *, leader=None) -> None:
         raise ProcessLookupError(errno.ESRCH, "no process in the group could be signalled")
 
 
-def signal_process(expected, signum):
+def signal_process(expected, signum, *, linux_exit_deadline=None):
     """Signal one incarnation via pidfd / retained Windows handle, never a bare PID.
 
     The one exception is sandbox process control on Linux when pidfd_open is
     unavailable (ENOSYS); see _signal_checked_pid.
+    linux_exit_deadline optionally waits on the signalled TERM pidfd within
+    the caller's existing monotonic grace. It supplies no cleanup receipt.
     """
+    if linux_exit_deadline is not None:
+        import math
+        if (sys.platform != "linux" or signum != TERM
+                or type(linux_exit_deadline) not in (int, float) or not math.isfinite(linux_exit_deadline)):
+            raise ValueError("a Linux TERM exit wait requires a finite monotonic deadline")
     if not expected:
         raise ProcessLookupError("missing process identity")
     pid = int(expected["pid"])
@@ -1485,6 +1492,15 @@ def signal_process(expected, signum):
         if observed is None or any(observed.get(k) != expected.get(k) for k in ("pid", "uid", "birth_id")):
             raise OSError("process incarnation changed")
         pidfd_send_signal(fd, signum)
+        if linux_exit_deadline is not None and signum == TERM:
+            # Use the signalled kernel object for timing only. The caller
+            # still verifies group membership after this bounded wait.
+            import select
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            remaining_ms = int(max(0.0, linux_exit_deadline - time.monotonic()) * 1000)
+            if remaining_ms:
+                poller.poll(min(remaining_ms, 2**31 - 1))
     finally:
         os.close(fd)
 
