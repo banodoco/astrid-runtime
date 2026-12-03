@@ -1348,7 +1348,7 @@ def _installed_root():
 
 
 def _setup_hint():
-    return 'sudo astrid-custody-setup --uid "$(id -u)" (from the nonroot workload account)'
+    return 'sudo "$(command -v astrid-custody-setup)" --uid "$(id -u)" (from the nonroot workload account)'
 
 
 def _verified_fd(record):
