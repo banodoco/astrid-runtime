@@ -20,7 +20,9 @@ def hierarchy():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--uid", required=True, type=int)
-    uid = parser.parse_args().uid
+    parser.add_argument("--restore", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    uid = args.uid
     if os.geteuid() != 0 or not 0 < uid < 2**32 - 1:
         parser.error("run as root and specify the nonroot workload UID")
     mount = hierarchy()
@@ -53,6 +55,27 @@ def main():
                        check=True, env={"PATH": "/usr/bin:/bin"})
         binary.chmod(0o4755)
         os.replace(binary, dest / f"admit-{uid}")
+    # cgroupfs is volatile. Boot restoration uses root-owned source copies,
+    # independent of the account's virtualenv and the caller's environment.
+    if not args.restore and Path("/run/systemd/system").is_dir():
+        with tempfile.TemporaryDirectory(dir=dest) as tmp:
+            for name in ("custody_setup.py", "custody_admit.c"):
+                copy = Path(tmp) / name
+                copy.write_bytes(Path(__file__).with_name(name).read_bytes())
+                copy.chmod(0o644)
+                os.replace(copy, dest / name)
+        unit = Path(f"/etc/systemd/system/astrid-custody-{uid}.service")
+        content = (
+            "[Unit]\nDescription=Restore Astrid workload delegation\nBefore=systemd-user-sessions.service\n"
+            "[Service]\nType=oneshot\n"
+            f"ExecStart=/usr/bin/python3 -I -S {dest}/custody_setup.py --restore --uid {uid}\n"
+            "[Install]\nWantedBy=multi-user.target\n"
+        )
+        with tempfile.NamedTemporaryFile(mode="w", dir=unit.parent, delete=False) as stream:
+            stream.write(content)
+        os.chmod(stream.name, 0o644)
+        os.replace(stream.name, unit)
+        subprocess.run(["/usr/bin/systemctl", "enable", unit.name], check=True)
     print(delegated)
 
 
