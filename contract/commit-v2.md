@@ -1262,18 +1262,21 @@ survives; the original base stays pub-0 and the actual predecessor is pub-1:
 }
 ```
 
-For commit and media-import HTTP errors, Runtime adds `details.outcome` without
-changing the transport status, error code, message or existing detail fields.
-If a legacy error has non-object details, the unchanged details are retained and
-the outcome is placed at the outer envelope instead. `unavailable` means retry the identical request and idempotency key without
-assuming whether it took effect; it includes `head_busy`, `runtime_unavailable`,
-`dependency_unavailable` and failures where a safe classification cannot be
-established. `moved` requires a conflict with complete, different base and
-current head pairs; `refused` is terminal for the submitted request. A preview
-is not an acceptance; successful commit/import envelopes keep their existing
-acceptance and receipt semantics. A client of an older Runtime may receive no
-`outcome` and must use its documented compatibility fallback. Do not classify
-an unknown 409, malformed pair or contradictory typed reply as head movement.
+For determinable commit and media-import HTTP errors, Runtime adds
+`details.outcome` without changing the transport status, error code, message or
+existing detail fields. `unavailable` means retry the identical request and
+idempotency key without assuming whether it took effect; it includes `head_busy`,
+`runtime_unavailable`, and `dependency_unavailable`. `moved` requires a conflict
+with complete, different base and current head pairs; `refused` is terminal for
+the submitted request. A preview is not an acceptance; successful commit/import
+envelopes retain their existing acceptance and receipt semantics.
+
+The four-outcome contract is not yet complete: a naked 409, a conflict lacking a
+complete changed head pair, HTTP 403/408/429, non-object details and preexisting
+provider outcomes preserve their old wire shape pending RS1's classification.
+Clients must continue the existing compatibility handling when `outcome` is
+absent and must not infer head movement from an incomplete or contradictory
+reply. No existing error is reclassified to complete this field artificially.
 
 Failures keep the existing `http_status`/`code`/`message`/`details` error shape
 and have no acceptance receipt. The structured semantic `code`, `path` (JSON

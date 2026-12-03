@@ -693,10 +693,12 @@ class RuntimeHandler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _commit_import_outcome(status, details):
-        """Classify only evidence the reply actually carries; uncertainty keeps custody."""
+        """Classify supported replies; None preserves an unresolved legacy shape."""
+        if status in (403, 408, 429):
+            return None
         details = details if isinstance(details, dict) else {}
         reason = details.get("reason")
-        if status >= 500 or status in (401, 403, 408, 429) or reason in (
+        if status >= 500 or status == 401 or reason in (
                 "head_busy", "runtime_unavailable", "dependency_unavailable"):
             return "unavailable"
         if reason == "idempotency_mismatch":
@@ -709,28 +711,26 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                    for pin in (base, current)):
                 if any(base[k] != current[k] for k in keys):
                     return "moved"
-            return "unavailable"
+            return None
         if details.get("status") in ("invalid", "refused") or status in (400, 404, 410, 413, 422):
             return "refused"
-        return "unavailable"
+        return None
 
     def _add_commit_import_outcome(self, payload, status):
         if not self._is_commit_or_import_error():
             return payload
         details = payload.get("details")
+        # Do not reinterpret a provider's existing typed outcome before RS1,
+        # including one that disagrees with other reply fields.
+        if isinstance(details, dict) and "outcome" in details:
+            return payload
+        # A non-object legacy detail cannot safely gain a details.outcome.
+        if details is not None and not isinstance(details, dict):
+            return payload
         outcome = self._commit_import_outcome(status, details)
-        # Conflicting provider metadata must never turn an ambiguous response
-        # into a retryable moved-head result or a definitive refusal.
-        if isinstance(details, dict) and "outcome" in details and details["outcome"] != outcome:
-            outcome = "unavailable"
-        if details is None:
-            payload["details"] = {"outcome": outcome}
-        elif isinstance(details, dict):
-            payload["details"] = {**details, "outcome": outcome}
-        else:
-            # Keep an unusual legacy details payload intact; the outcome remains
-            # explicit at the envelope level for consumers that understand it.
-            payload["outcome"] = outcome
+        if outcome is None:
+            return payload
+        payload["details"] = {**(details or {}), "outcome": outcome}
         return payload
 
     def _error(self, exc):

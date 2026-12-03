@@ -38,9 +38,6 @@ def test_error_outcomes_keep_legacy_details_and_security_codes():
         (HeadBusyError("busy"), "unavailable", 409),
         (TimelineCommitUnavailable(), "unavailable", 503),
         (AuthorizationError("no auth"), "unavailable", 401),
-        (ConflictError("unknown"), "unavailable", 409),
-        (ConflictError("same", details={**details, "current": base}), "unavailable", 409),
-        (ConflictError("contradictory", details={**details, "outcome": "refused"}), "unavailable", 409),
         (RuntimeError("hidden"), "unavailable", 500),
     ]
     for exc, outcome, status in cases:
@@ -54,13 +51,6 @@ def test_error_outcomes_keep_legacy_details_and_security_codes():
                     assert payload["details"][key] == value
         if not isinstance(exc, RuntimeError) or hasattr(exc, "code"):
             assert payload["code"] == exc.code
-
-
-def test_non_mapping_details_are_preserved_with_an_explicit_envelope_outcome():
-    status, payload = error_reply(ConflictError("odd detail", details=["legacy"]))
-    assert status == 409
-    assert payload["details"] == ["legacy"]
-    assert payload["outcome"] == "unavailable"
 
 
 def test_media_import_errors_are_typed_without_affecting_other_routes():
@@ -108,3 +98,26 @@ def test_import_auth_failure_is_unavailable_without_calling_import():
     handler._error(caught.value)
     assert handler.reply[0] == 401
     assert handler.reply[1]["details"]["outcome"] == "unavailable"
+
+
+def test_ambiguous_responses_keep_pre_change_wire_payload():
+    from runtime_protocol.errors import RuntimeErrorBase
+
+    base = {"revision_id": "r0", "publication_id": "p0"}
+    current = {"revision_id": "r1", "publication_id": "p1"}
+    cases = [
+        ConflictError("untyped"),
+        ConflictError("unchanged", details={"status": "conflict", "base": base, "current": base}),
+        ConflictError("contradictory", details={"status": "conflict", "base": base,
+                                                "current": current, "outcome": "refused"}),
+        ConflictError("odd detail", details=["legacy"]),
+    ]
+    for status in (403, 408, 429):
+        error = RuntimeErrorBase("legacy status")
+        error.status = status
+        cases.append(error)
+    for error in cases:
+        previous_payload = {**error.as_dict(), "request_id": "request-1"}
+        status, payload = error_reply(error)
+        assert status == error.status
+        assert payload == previous_payload
