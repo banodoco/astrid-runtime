@@ -16,7 +16,7 @@ import sqlite3
 import sys
 import threading
 import time
-from collections import deque
+from collections import ChainMap, deque
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import wraps
 from typing import cast
@@ -38,6 +38,60 @@ _PRIVATE_EXECUTION = "_sequential_execution"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _TEXT_BINDING_REF = re.compile(r"occurrence:([^/]+)/text-binding:(prompt|voiceover_script|transcript)(?::([a-z][a-z0-9-]{0,63}))?\Z")
 _LOGGER = logging.getLogger(__name__)
+
+
+class _RetainedMap(ChainMap):
+    """Layered cache whose clear discards the complete local view."""
+
+    def clear(self):
+        # ChainMap.clear normally clears only the first layer. That could
+        # resurrect inherited proofs or an old head after a reset.
+        self.maps = [{}]
+
+
+class _RetainedProofSet:
+    """Forkable set of replay keys, with local whole-set invalidation."""
+
+    def __init__(self, layers=None):
+        self._layers = layers if layers is not None else _RetainedMap({})
+
+    def __contains__(self, key):
+        return key in self._layers
+
+    def __bool__(self):
+        return any(self._layers.maps)
+
+    def __len__(self):
+        return len(self._layers)
+
+    def __iter__(self):
+        return iter(self._layers)
+
+    def update(self, keys):
+        self._layers.maps[0].update((key, None) for key in keys)
+
+    def clear(self):
+        self._layers = _RetainedMap({})
+
+    def fork(self):
+        live, isolated = _fork_retained_history(self._layers)
+        self._layers = live
+        return _RetainedProofSet(isolated)
+
+
+def _fork_retained_history(source):
+    """Fork append-only cache layers without copying their retained entries.
+
+    Call while the live store mutex is held. Neither returned mapping mutates
+    the old top layer; readers and the live verifier get independent writable
+    layers. Bound lookup depth for a long sequence of actual cache extensions.
+    """
+    layers = source.maps if isinstance(source, ChainMap) else [source]
+    if len(layers) > 1 and not layers[0]:
+        layers = layers[1:]
+    if len(layers) >= 64:
+        layers = [dict(ChainMap(*layers))]
+    return _RetainedMap({}, *layers), _RetainedMap({}, *layers)
 
 
 def reject(reason, message=None, *, status=409, diagnostic_reason=None, safe_details=None):
@@ -364,7 +418,7 @@ class TimelineCommitStore:
         self.validate_prepared = validate_prepared
         self.validate_event = validate_event
         self._verification = threading.local()
-        self._replay_memo = set()
+        self._replay_memo = _RetainedProofSet()
         self._replay_generation = 0
         self._replay_store_version = None
         self._history_state = {}
@@ -1079,7 +1133,8 @@ class TimelineCommitStore:
     def _event_prefix(self, project_id, timeline_id, *, through=None):
         from .timeline_commit_baseline import _json, _require
 
-        prefix = self._history_state["events"].setdefault((project_id, timeline_id), [])
+        scope = (project_id, timeline_id)
+        prefix = self._history_state["events"].get(scope, [])
         query = "SELECT * FROM timeline_events WHERE timeline_id=? AND id>? ORDER BY id"
         parameters = (timeline_id, prefix[-1]["id"] if prefix else 0)
         if through is not None:
@@ -1096,7 +1151,11 @@ class TimelineCommitStore:
                      "timeline_event_chain_mismatch")
             _require(payload.get("project_id") == project_id, "event_project_mismatch")
             previous = event["event_hash"]
-        prefix.extend(dict(event) for event in events)
+        if events:
+            # Retained prefixes can be shared with an in-flight isolated read.
+            # Publish a new list rather than changing a captured prefix.
+            prefix = [*prefix, *(dict(event) for event in events)]
+            self._history_state["events"][scope] = prefix
         return prefix
 
     def _accepted_replay(self, row, edge, data, metadata, records, previous, events, *, allow_archived):
@@ -1320,13 +1379,20 @@ class TimelineCommitStore:
                     snapshot_version=version,
                 )
                 reader._replay_store_version = version
-                reader._replay_memo = self._replay_memo.copy()
-                reader._history_state = {name: values.copy() for name, values in self._history_state.items()}
-                # Event prefix lists are the only retained values updated in
-                # place. All other cached values are read-only or replaced.
-                reader._history_state["events"] = {
-                    key: events.copy() for key, events in self._history_state["events"].items()
-                }
+                reader._replay_memo = self._replay_memo.fork()
+                reader._history_state = {}
+                # Retained records, entries, closures, chain proofs and event
+                # prefixes grow with history. Fork immutable older layers;
+                # each side receives its own writable layer. Heads remain a
+                # small independently copied map and all objects remain in
+                # the final physical identity confirmation below.
+                for name, values in self._history_state.items():
+                    if name in ("heads", "objects"):
+                        reader._history_state[name] = values.copy()
+                    else:
+                        live, isolated = _fork_retained_history(values)
+                        self._history_state[name] = live
+                        reader._history_state[name] = isolated
 
             with reader.verification_scope():
                 with reader.history_read_scope():
@@ -1436,6 +1502,13 @@ class TimelineCommitStore:
 
     @_evaluation
     def history_entry(self, project_id, timeline_id, publication_id, *, allow_archived=False):
+        return self._history_entry(project_id, timeline_id, publication_id,
+                                   allow_archived=allow_archived)
+
+    def _history_entry(self, project_id, timeline_id, publication_id, *, allow_archived=False):
+        # The public entry point supplies its own evaluation boundary. Page
+        # readers already hold one around the entire page, so they can reuse
+        # the same checks without sampling the store version twice per item.
         entry = self._history_entry_view(project_id, timeline_id, publication_id,
                                          allow_archived=allow_archived)
         if (getattr(self.store, "_read_cas_object", None) is not None
@@ -1533,7 +1606,12 @@ class TimelineCommitStore:
                       after_publication_id=None, cursor=None, limit, _entry_views=False):
         if bound["revision_id"] != through["revision_id"]:
             reject("history_unavailable", diagnostic_reason="store_history_bound_revision_mismatch")
-        read_entry = self._history_entry_view if _entry_views else self.history_entry
+        # A direct private call has no enclosing evaluation, so preserve the
+        # per-entry public boundary there. Normal page callers already hold a
+        # read transaction and the page-level final confirmation.
+        enclosed = getattr(self._verification, "current", None) is not None and self._reading
+        read_entry = (self._history_entry_view if _entry_views else
+                      self._history_entry if enclosed else self.history_entry)
         after = read_entry(project_id, timeline_id, after_publication_id) if after_publication_id else None
         low = after["receipt"]["project_seq"][0] if after else 0
         high = bound["receipt"]["project_seq"][0]
