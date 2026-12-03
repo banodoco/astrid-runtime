@@ -6191,6 +6191,15 @@ class RuntimeService:
                 media_type=prepared["request"]["media_type"], original_name=prepared["request"]["original_name"],
                 expected_digest=prepared["request"]["expected_digest"],
                 idempotency_key=self._media_import_subkey(prepared["operation_id"], "object"))
+            # A digest can already exist with a different media type. Generic
+            # ingest retains its original object metadata; the import must not
+            # publish a catalog variant claiming a contradictory type. Check
+            # after ingest so the durable receipt remains available for recovery.
+            if ingested["data"]["media_type"] != prepared["request"]["media_type"]:
+                raise ConflictError(
+                    "import metadata does not match existing object",
+                    details={"status": "refused", "reason": "media_metadata_mismatch"},
+                )
             verified = self.cas.existing_identity(data.digest, data.size)
             if verified is None:
                 raise ConflictError("imported CAS object is missing")

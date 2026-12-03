@@ -34,6 +34,7 @@ def test_error_outcomes_keep_legacy_details_and_security_codes():
     cases = [
         (ConflictError("moved", details=details), "moved", 409),
         (ConflictError("refused", details={"status": "refused", "reason": "idempotency_mismatch"}), "refused", 409),
+        (ConflictError("metadata", details={"status": "refused", "reason": "media_metadata_mismatch"}), "refused", 409),
         (ValidationError("invalid"), "refused", 422),
         (HeadBusyError("busy"), "unavailable", 409),
         (TimelineCommitUnavailable(), "unavailable", 503),
