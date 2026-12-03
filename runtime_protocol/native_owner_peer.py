@@ -20,8 +20,9 @@ from . import process_binding
 class OwnerPeerAbsent(process_binding.ProcessBindingError):
     """Nothing listens at the owner's rendezvous address.
 
-    A Release 15 (or earlier) Runtime owner never binds this listener. This
-    is not authority; it only selects the legacy service-manager proof below.
+    A Release 15 (or earlier) Runtime owner never binds this listener, but
+    neither does a damaged or foreign one. This is not authority and does not
+    identify a Release 15 owner; see retain_legacy_service_owner.
     """
 
 
@@ -107,19 +108,61 @@ def retain_owner_peer(instance_id: str, *, expected):
 _SYSTEMD_ACTIVE_STATES = frozenset({"active", "reloading", "deactivating"})
 
 
-def _service_control_group(pid: int) -> str:
-    """The cgroup path the kernel reports for ``pid`` (unified, else the name=systemd one)."""
-    try:
-        lines = Path(f"/proc/{int(pid)}/cgroup").read_text(encoding="utf-8").splitlines()
-    except (OSError, ValueError, UnicodeDecodeError) as exc:
-        raise process_binding.ProcessBindingError(f"its control group is unreadable: {exc}") from exc
+def _control_group_from_record(record: str) -> str:
+    """The one systemd unit path in a ``/proc/<pid>/cgroup`` record, else refuse.
+
+    The unified (``0::``) path wins; a hybrid host's ``name=systemd`` path is
+    used only when the unified one is absent or the bare root, as inside a
+    cgroup namespace. Anything else names no single unit.
+    """
+    lines = record.splitlines()
     unified = [line.split("::", 1)[1] for line in lines if line.startswith("0::")]
     named = [line.split(":", 2)[2] for line in lines if line.count(":") >= 2 and line.split(":", 2)[1] == "name=systemd"]
     # systemd mirrors one unit path into each hierarchy it manages.
     paths = unified if unified and unified != ["/"] else named
-    if len(paths) != 1 or not paths[0].startswith("/"):
+    if len(paths) != 1 or not paths[0].startswith("/") or paths[0] == "/":
         raise process_binding.ProcessBindingError("its control group is not a single systemd hierarchy")
     return paths[0]
+
+
+def _service_control_group(pid: int) -> str:
+    """The cgroup path the kernel reports for ``pid`` (unified, else the name=systemd one)."""
+    try:
+        record = Path(f"/proc/{int(pid)}/cgroup").read_text(encoding="utf-8")
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        raise process_binding.ProcessBindingError(f"its control group is unreadable: {exc}") from exc
+    return _control_group_from_record(record)
+
+
+# The only owner the legacy handoff below may ever stop: the unmanaged
+# Linux service a Release 15 installer launches. That installer stamps
+# ASTRID_INSTALL_RELEASE=15 into the unit's environment; the daemon captures
+# it at startup, records it in its discovery file and serves it from health.
+RELEASE_15_OWNER_IDENTITY = {"release": 15, "managed_by": None}
+_STARTUP_STAMP = ("ASTRID_INSTALL_RELEASE", "ASTRID_INSTALL_MANAGED_BY")
+
+
+def process_startup_identity(pid: int) -> dict[str, object]:
+    """The installer stamp in the kernel's copy of ``pid``'s initial environment."""
+    from .startup_identity import capture_startup_identity
+    try:
+        raw = Path(f"/proc/{int(pid)}/environ").read_bytes()
+    except (OSError, ValueError) as exc:
+        raise process_binding.ProcessBindingError(f"its startup environment is unreadable: {exc}") from exc
+    stamp = {}
+    for item in raw.split(b"\0"):
+        name, separator, value = item.partition(b"=")
+        key = name.decode("ascii", "replace")
+        if separator and key in _STARTUP_STAMP:
+            if key in stamp:
+                raise process_binding.ProcessBindingError(f"its startup environment repeats {key}")
+            stamp[key] = value.decode("utf-8", "replace")
+    if "ASTRID_INSTALL_RELEASE" not in stamp:
+        raise process_binding.ProcessBindingError("its startup environment carries no installed release")
+    try:
+        return capture_startup_identity(environ=stamp)
+    except ValueError as exc:
+        raise process_binding.ProcessBindingError(f"its startup environment is malformed: {exc}") from exc
 
 
 def systemd_user_service_main(pid: int) -> dict[str, object]:
@@ -162,22 +205,39 @@ def systemd_user_service_main(pid: int) -> dict[str, object]:
     return {"unit": unit, "control_group": control_group, "main_pid": pid}
 
 
-def retain_legacy_service_owner(absent: OwnerPeerAbsent, *, expected, attest=None):
-    """Retain a Release 15 owner, which serves no rendezvous, through its service manager.
+def retain_legacy_service_owner(absent: OwnerPeerAbsent, *, expected, recorded_identity, attest=None):
+    """Retain a positively identified Release 15 owner, which serves no rendezvous.
 
-    Release 15 stopped its own owner with a birth-checked pidfd after the
-    caller's identity fences. Release 16 keeps those fences and additionally
-    requires the user's systemd manager to attest the exact PID as a running
-    unit's main process. Without that proof, the stop keeps refusing.
+    ``recorded_identity`` is the startup identity the selected owner itself
+    recorded in its discovery file and serves from health, agreeing. Unless it
+    is exactly a Release 15 install's, ``absent`` is re-raised unchanged: a
+    missing rendezvous alone never selects this path. For a Release 15 owner,
+    the user's systemd manager must attest the exact PID as a running unit's
+    main process, and the kernel's copy of that process's initial environment
+    must carry the same Release 15 stamp. Both are read before and again after
+    the pidfd is held. Release 15 stopped its own owner with a birth-checked
+    pidfd after the caller's identity fences; those fences still run.
     """
     if not isinstance(absent, OwnerPeerAbsent):
         raise process_binding.ProcessBindingError("native Linux Runtime owner authority unavailable")
+    if recorded_identity != RELEASE_15_OWNER_IDENTITY:
+        raise absent
+    service = attest if attest is not None else systemd_user_service_main
+
+    def release_15_service_main(pid):
+        record = service(pid)
+        stamp = process_startup_identity(pid)
+        if stamp != RELEASE_15_OWNER_IDENTITY:
+            raise process_binding.ProcessBindingError(
+                f"its startup environment is not a Release 15 install's (release={stamp.get('release')}, "
+                f"managed_by={stamp.get('managed_by')})"
+            )
+        return {**record, "startup_identity": stamp}
+
     try:
-        return process_binding.retain_service_main(
-            expected, attest=attest if attest is not None else systemd_user_service_main,
-        )
+        return process_binding.retain_service_main(expected, attest=release_15_service_main)
     except process_binding.ProcessBindingError as exc:
         raise process_binding.ProcessBindingError(
-            f"{absent} (the owner serves no owner-peer rendezvous, as a Release 15 Runtime does not; "
+            f"{absent} (the owner records Release 15, which serves no owner-peer rendezvous; "
             f"legacy ownership was not proven: {exc})"
         ) from exc

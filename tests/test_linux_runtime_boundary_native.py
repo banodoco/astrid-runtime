@@ -36,6 +36,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from runtime_protocol import platform
 from runtime_protocol.native_owner_peer import OwnerPeerListener
+from runtime_protocol.startup_identity import capture_startup_identity
 
 parser = argparse.ArgumentParser(add_help=False)
 parser.add_argument('--support-root', required=True)
@@ -43,8 +44,14 @@ parser.add_argument('--owner-lock', required=True)
 parser.add_argument('--root', required=True)
 parser.add_argument('--realm-id', required=True)
 parser.add_argument('--ignore-term', action='store_true')
-parser.add_argument('--release-15-owner', action='store_true')
+parser.add_argument('--no-rendezvous', action='store_true')
+parser.add_argument('--claim-identity')
+parser.add_argument('--discovery-identity')
 args, _ = parser.parse_known_args()
+# Like the daemon: the installer's stamp in this process's own environment,
+# unless a test makes the published records claim something else.
+startup_identity = (json.loads(args.claim_identity) if args.claim_identity
+                    else capture_startup_identity(environ=dict(os.environ)))
 if args.ignore_term:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 instance_id = uuid.uuid4().hex
@@ -56,7 +63,8 @@ class Health(BaseHTTPRequestHandler):
                 return
             value = {'realm_id': args.realm_id, 'runtime_instance_id': instance_id}
         else:
-            value = {'status': 'ok', 'protocol': 'workspace.v1', 'runtime_instance_id': instance_id}
+            value = {'status': 'ok', 'protocol': 'workspace.v1', 'runtime_instance_id': instance_id,
+                     'identity': startup_identity}
         body = json.dumps(value).encode()
         self.send_response(200)
         self.send_header('Content-Length', str(len(body)))
@@ -71,6 +79,7 @@ support = Path(args.support_root)
 record = {'pid': pid, 'process_birth_id': identity['birth_id'],
           'endpoint': 'http://127.0.0.1:%s' % server.server_port,
           'runtime_instance_id': instance_id, 'active_realm': args.realm_id,
+          'identity': json.loads(args.discovery_identity) if args.discovery_identity else startup_identity,
           'realm_root': str(Path(args.root).resolve())}
 credentials = support / 'credentials'
 credentials.mkdir(mode=0o700, exist_ok=True)
@@ -81,7 +90,7 @@ marker = {key: record[key] for key in ('pid', 'process_birth_id', 'runtime_insta
 marker['realm_id'] = args.realm_id
 Path(args.owner_lock).write_text(json.dumps(marker))
 # A Release 15 owner predates, and so never binds, the owner-peer rendezvous.
-listener = None if args.release_15_owner else OwnerPeerListener(instance_id)
+listener = None if args.no_rendezvous else OwnerPeerListener(instance_id)
 try:
     temp = support / 'discovery.tmp'
     temp.write_text(json.dumps(record))
@@ -102,6 +111,12 @@ def started_owner(tmp_path, monkeypatch, request):
     support = tmp_path / "support"
     param = getattr(request, "param", False)
     extra = tuple(param) if isinstance(param, tuple) else (("--ignore-term",) if param else ())
+    # NAME=value items are the installer stamp in the owner's environment.
+    for name in ("ASTRID_INSTALL_RELEASE", "ASTRID_INSTALL_MANAGED_BY"):
+        monkeypatch.delenv(name, raising=False)
+    for item in [item for item in extra if "=" in item and not item.startswith("-")]:
+        monkeypatch.setenv(*item.split("=", 1))
+    extra = tuple(item for item in extra if "=" not in item or item.startswith("-"))
     profile = SourceProfile(
         profile="astrid", runtime_checkout=str(tmp_path), source_checkout=str(tmp_path),
         runtime_command=(sys.executable, "-c", _SERVICE, *extra),
@@ -374,7 +389,7 @@ def _detached_release_15_stop(started_owner):
 
 
 @pytest.mark.needs_real_pidfd
-@pytest.mark.parametrize("started_owner", [("--release-15-owner", "--ignore-term")], indirect=True)
+@pytest.mark.parametrize("started_owner", [("--no-rendezvous", "ASTRID_INSTALL_RELEASE=15", "--ignore-term")], indirect=True)
 def test_release_15_owner_without_peer_is_stopped_when_systemd_attests_its_main_pid(
     started_owner, delivered_signals, monkeypatch,
 ):
@@ -392,7 +407,7 @@ def test_release_15_owner_without_peer_is_stopped_when_systemd_attests_its_main_
 
 
 @pytest.mark.needs_real_pidfd
-@pytest.mark.parametrize("started_owner", [("--release-15-owner",)], indirect=True)
+@pytest.mark.parametrize("started_owner", [("--no-rendezvous", "ASTRID_INSTALL_RELEASE=15")], indirect=True)
 @pytest.mark.parametrize("systemd_state", [
     "other-main-pid", "no-main-pid", "inactive", "not-loaded", "attestation-changes", "real-host"])
 def test_release_15_owner_without_peer_is_refused_unless_ownership_is_proven(
@@ -416,6 +431,61 @@ def test_release_15_owner_without_peer_is_refused_unless_ownership_is_proven(
         detached.stop_owner(**kwargs)
     assert "legacy ownership was not proven" in str(refusal.value)
     assert "Release 15" in str(refusal.value)
+    assert {path: path.read_bytes() for path in protected} == before
+    assert delivered_signals == [] and process.poll() is None
+
+
+# Scope: a missing rendezvous alone never selects the legacy handoff. Only an
+# owner whose own discovery record and health both say Release 15 does; all
+# others keep the exact pre-handoff refusal and systemd is never consulted.
+_R15_CLAIM = '--claim-identity={"release": 15, "managed_by": null}'
+
+
+@pytest.mark.needs_real_pidfd
+@pytest.mark.parametrize("started_owner", [
+    pytest.param(("--no-rendezvous", "ASTRID_INSTALL_RELEASE=16"), id="release-16-owner-missing-socket"),
+    pytest.param(("--no-rendezvous",), id="unstamped-owner"),
+    pytest.param(("--no-rendezvous", "ASTRID_INSTALL_RELEASE=14"), id="release-14-owner"),
+    pytest.param(("--no-rendezvous", "ASTRID_INSTALL_RELEASE=15", "ASTRID_INSTALL_MANAGED_BY=pinokio"),
+                 id="pinokio-release-15-owner"),
+    pytest.param(("--no-rendezvous", "ASTRID_INSTALL_RELEASE=15",
+                  '--discovery-identity={"release": 16, "managed_by": null}'),
+                 id="release-15-health-but-discovery-disagrees"),
+    pytest.param(("--no-rendezvous", "ASTRID_INSTALL_RELEASE=16",
+                  '--discovery-identity={"release": 15, "managed_by": null}'),
+                 id="discovery-alone-claims-release-15"),
+], indirect=True)
+def test_owner_not_identified_as_release_15_keeps_the_exact_missing_peer_refusal(
+    started_owner, delivered_signals, monkeypatch,
+):
+    process, _, detached, kwargs, protected = _detached_release_15_stop(started_owner)
+    systemd = _EmulatedUserSystemd(monkeypatch, main_pid=process.pid)
+    before = {path: path.read_bytes() for path in protected}
+    with pytest.raises(BootstrapError) as refusal:
+        detached.stop_owner(**kwargs)
+    # Byte-for-byte the refusal Release 16 gave before the legacy handoff existed.
+    assert str(refusal.value) == (
+        "Runtime native cleanup refused: native Linux Runtime owner authority unavailable: "
+        "[Errno 111] Connection refused")
+    assert systemd.shown == []
+    assert {path: path.read_bytes() for path in protected} == before
+    assert delivered_signals == [] and process.poll() is None
+
+
+@pytest.mark.needs_real_pidfd
+@pytest.mark.parametrize("started_owner", [("--no-rendezvous", "ASTRID_INSTALL_RELEASE=16", _R15_CLAIM)],
+                         indirect=True)
+def test_release_15_records_without_a_release_15_process_stamp_are_refused(
+    started_owner, delivered_signals, monkeypatch,
+):
+    # Discovery and health both claim Release 15, and systemd attests the PID,
+    # but the kernel's record of the process's own startup stamp says 16.
+    process, _, detached, kwargs, protected = _detached_release_15_stop(started_owner)
+    _EmulatedUserSystemd(monkeypatch, main_pid=process.pid)
+    before = {path: path.read_bytes() for path in protected}
+    with pytest.raises(BootstrapError, match="legacy ownership was not proven") as refusal:
+        detached.stop_owner(**kwargs)
+    assert "startup environment is not a Release 15 install's (release=16" in str(refusal.value)
     assert {path: path.read_bytes() for path in protected} == before
     assert delivered_signals == [] and process.poll() is None
 
@@ -482,5 +552,61 @@ def test_systemd_user_service_main_attestation(monkeypatch, control_group, field
             native_owner_peer.systemd_user_service_main(pid)
 
 
-def test_service_control_group_reads_the_kernel_record():
-    assert native_owner_peer._service_control_group(os.getpid()).startswith("/")
+@pytest.mark.parametrize(("record", "expected"), [
+    ("0::/user.slice/user-1000.slice/user@1000.service/app.slice/astrid.service\n",
+     "/user.slice/user-1000.slice/user@1000.service/app.slice/astrid.service"),
+    # Hybrid host: the unified root is empty, systemd's named hierarchy holds the unit.
+    ("12:cpu,cpuacct:/user.slice\n1:name=systemd:/user.slice/user-1000.slice/user@1000.service/astrid.service\n0::/\n",
+     "/user.slice/user-1000.slice/user@1000.service/astrid.service"),
+    # A cgroup namespace (a container) shows only its own root: no unit is named.
+    ("0::/\n", None),
+    ("", None),
+    ("0::/a.service\n0::/b.service\n", None),
+    ("1:name=systemd:/\n0::/\n", None),
+])
+def test_control_group_record_names_exactly_one_unit_or_refuses(record, expected):
+    if expected is None:
+        with pytest.raises(native_owner_peer.process_binding.ProcessBindingError,
+                           match="not a single systemd hierarchy"):
+            native_owner_peer._control_group_from_record(record)
+    else:
+        assert native_owner_peer._control_group_from_record(record) == expected
+
+
+def test_service_control_group_reads_this_pids_kernel_record():
+    # Whatever this host's record is (a unit, or a container's namespace
+    # root), the reader judges exactly the kernel's record for that PID.
+    record = Path(f"/proc/{os.getpid()}/cgroup").read_text(encoding="utf-8")
+    try:
+        expected = native_owner_peer._control_group_from_record(record)
+    except native_owner_peer.process_binding.ProcessBindingError as refusal:
+        with pytest.raises(native_owner_peer.process_binding.ProcessBindingError, match=str(refusal)):
+            native_owner_peer._service_control_group(os.getpid())
+    else:
+        assert native_owner_peer._service_control_group(os.getpid()) == expected
+    with pytest.raises(native_owner_peer.process_binding.ProcessBindingError, match="unreadable"):
+        native_owner_peer._service_control_group(2 ** 22 + 1)
+
+
+def test_process_startup_identity_reads_the_kernel_environment_record(monkeypatch):
+    import subprocess as real_subprocess
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("ASTRID_INSTALL_")}
+    for stamp, expected in (({"ASTRID_INSTALL_RELEASE": "15"}, {"release": 15, "managed_by": None}),
+                            ({"ASTRID_INSTALL_RELEASE": "16"}, {"release": 16, "managed_by": None}),
+                            ({"ASTRID_INSTALL_RELEASE": "15", "ASTRID_INSTALL_MANAGED_BY": "pinokio"},
+                             {"release": 15, "managed_by": "pinokio"}),
+                            ({}, None), ({"ASTRID_INSTALL_RELEASE": "15x"}, None)):
+        child = real_subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                      env={**environment, **stamp})
+        try:
+            # Changing the parent's environment now cannot alter the child's record.
+            monkeypatch.setenv("ASTRID_INSTALL_RELEASE", "15")
+            if expected is None:
+                with pytest.raises(native_owner_peer.process_binding.ProcessBindingError):
+                    native_owner_peer.process_startup_identity(child.pid)
+            else:
+                assert native_owner_peer.process_startup_identity(child.pid) == expected
+        finally:
+            monkeypatch.delenv("ASTRID_INSTALL_RELEASE")
+            child.kill()
+            child.wait(timeout=10)
