@@ -25,6 +25,7 @@ def test_no_delegation_refuses_before_any_workload_executes(tmp_path):
 def binding(tmp_path, monkeypatch):
     # Unit fixture supplies kernel status deterministically. Only this fixture
     # bypasses fstatfs, which is exercised directly by the refusal test.
+    monkeypatch.setattr(cg, '_installed_root', lambda: tmp_path)
     monkeypatch.setattr(cg, '_cgroup_fs', lambda fd: None)
     monkeypatch.setattr(cg, '_boot_id', lambda: '12345678-aaaa-ffff-bbbb-123456789abc')
     leaf = tmp_path / ('astrid-' + 'a' * 32)

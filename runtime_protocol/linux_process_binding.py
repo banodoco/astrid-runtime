@@ -1329,7 +1329,31 @@ def _load(record_path):
     return record
 
 
+def _installed_root():
+    from .custody_setup import hierarchy
+    uid = os.geteuid()
+    mount = hierarchy()
+    outer = mount / f'astrid-{uid}'
+    for directory in (mount, outer):
+        fd = _open_dir(directory)
+        try:
+            stat = os.fstat(fd)
+            control = os.stat('cgroup.procs', dir_fd=fd, follow_symlinks=False)
+            if (uid == 0 or stat.st_uid or stat.st_mode & 0o022 or control.st_uid or
+                    os.access('cgroup.procs', os.W_OK, dir_fd=fd, effective_ids=True)):
+                raise CgroupError('unprotected cgroup migration boundary')
+        finally:
+            os.close(fd)
+    return outer / 'launches'
+
+
+def _setup_hint():
+    return 'sudo astrid-custody-setup --uid "$(id -u)" (from the nonroot workload account)'
+
+
 def _verified_fd(record):
+    if not Path(record['path']).is_relative_to(_installed_root()):
+        raise CgroupError('recorded cgroup is outside the installed custody root')
     fd = _open_dir(record['path'])
     st = os.fstat(fd)
     if (st.st_dev, st.st_ino) != (record['dev'], record['ino']):
@@ -1475,8 +1499,9 @@ def recover(record_path, *, expected_pid=None, expected_birth_id=None, deadline=
 # It joins the leaf itself, then waits for the observer's durable commit.
 _SHIM = """import json, os, sys
 control, gate, ack, config = map(int, sys.argv[1:5])
-os.write(control, b'0')
-os.close(control)
+if control >= 0:
+    os.write(control, b'0')
+    os.close(control)
 os.write(ack, b'J')
 os.set_inheritable(ack, False)
 if os.read(gate, 1) != b'G':
@@ -1528,8 +1553,11 @@ def _launch_at(root, argv, record_path, options, end):
             _events(leaf_fd)
             for name in ('cgroup.freeze', 'cgroup.kill'):
                 os.close(os.open(name, os.O_WRONLY | os.O_NOFOLLOW, dir_fd=leaf_fd))
-            procs = os.open('cgroup.procs', os.O_WRONLY, dir_fd=leaf_fd)
-            stack.callback(os.close, procs)
+            outside = not _current_path().is_relative_to(root)
+            procs = -1
+            if not outside:
+                procs = os.open('cgroup.procs', os.O_WRONLY, dir_fd=leaf_fd)
+                stack.callback(os.close, procs)
             gate_read, gate_write = os.pipe()
             ack_read, ack_write = os.pipe()
             for fd in (gate_read, gate_write, ack_read):
@@ -1539,9 +1567,11 @@ def _launch_at(root, argv, record_path, options, end):
             json.dump([argv, child_env], config)
             config.flush()
             config.seek(0)
-            extra = (*options.pop('pass_fds', ()), procs, gate_read, ack_write, config.fileno())
+            extra = (*options.pop('pass_fds', ()), *((procs,) if procs >= 0 else ()), gate_read, ack_write, config.fileno())
             options['close_fds'] = True
             shim = [sys.executable, '-I', '-S', '-c', _SHIM, *map(str, (procs, gate_read, ack_write, config.fileno()))]
+            if outside:
+                shim = [f'/usr/local/libexec/astrid/admit-{os.geteuid()}', leaf.name, *shim]
             process = subprocess.Popen(shim, env={}, pass_fds=extra, **options)
             # The parent must release its copy for EOF-on-exec to be observable.
             ack_writer.close()
@@ -1586,14 +1616,15 @@ def launch(argv, *, record_path, root=None, deadline=None, **popen_options):
     try:
         current = _current_path().resolve(strict=True)
         configured = root if root is not None else os.environ.get('ASTRID_CGROUP_ROOT')
-        base = Path(configured).resolve(strict=True) if configured is not None else current
-        # Nested custody stays underneath the enclosing workload's boundary.
-        if not current.is_relative_to(base) and any(_LEAF.fullmatch(p) for p in base.parts):
-            raise CgroupError('external admission to an existing workload cgroup is forbidden')
-        if current.is_relative_to(base) or any(_LEAF.fullmatch(p) for p in current.parts):
-            base = current
+        if configured and any(re.fullmatch(r'user@\d+\.service', part)
+                              for part in Path(configured).parts):
+            raise CgroupError('delegation via a systemd user scope is refused')
+        installed = _installed_root()
+        if configured is not None and Path(configured) != installed:
+            raise CgroupError('configured root differs from installed root')
+        base = current if current.is_relative_to(installed) else installed
         return _launch_at(base, argv, Path(record_path).absolute(), popen_options, _end(deadline))
     except _ExecFailed as exc:
         raise exc.error from None
-    except (OSError, TypeError, ValueError) as exc:
-        raise CgroupError(f'no usable delegated cgroup v2 subtree: {exc}') from exc
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise CgroupError(f'no usable delegated cgroup v2 subtree: {exc}. Run {_setup_hint()}') from exc
