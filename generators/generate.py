@@ -173,6 +173,11 @@ def render_typescript_client() -> str:
         'JSON.stringify({ executor_incarnation: executorIncarnation, evidence_digest: evidenceDigest })',
         'JSON.stringify({ executor_incarnation: executorIncarnation, evidence_digest: evidenceDigest, ...(expectedTaskIds === undefined ? {} : { expected_task_ids: expectedTaskIds }) })',
     )
+    if 'stuck?: Record<string, unknown>' not in source:
+        source = source.replace('export interface Task {', 'export interface Task { stuck?: Record<string, unknown>;')
+    confirmation_method = '  async confirmTaskStopped(taskId: string, expected: Record<string, unknown>, cliIdentity: Record<string, unknown>): Promise<{ settled: boolean; state: string; task: Task }> { return this.json((await this.request("POST", `/v1/control/tasks/${encodeURIComponent(taskId)}/confirm-stopped`, new TextEncoder().encode(JSON.stringify({ expected, cli_identity: cliIdentity })), { "Content-Type": "application/json" })).body) }'
+    if '  async confirmTaskStopped(' not in source:
+        source = source.replace('  async getTaskSettlement(', confirmation_method + '\n  async getTaskSettlement(', 1)
     exact_claim_method = '  async claimDelegatedChild(taskId: string, body: { executor_id: string; capability_ids: string[]; runtime_epoch: number; target: ExecutionTarget; authority: string }, idempotencyKey: string): Promise<AttemptFence> { return this.json<AttemptFence>((await this.request("POST", `/v1/tasks/${encodeURIComponent(taskId)}/claim-delegated-child`, new TextEncoder().encode(JSON.stringify(body)), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey }, [200])).body) }'
     if "  async claimDelegatedChild(" not in source:
         source = source.replace("  async claimTask(", exact_claim_method + "\n  async claimTask(", 1)

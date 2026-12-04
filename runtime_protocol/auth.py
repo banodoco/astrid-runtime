@@ -16,9 +16,10 @@ from .errors import AuthorizationError, ValidationError
 class CredentialStore:
     """Owner-only bearer credentials with explicit actor scopes."""
 
-    def __init__(self, root: str | Path):
+    def __init__(self, root: str | Path, *, read_only: bool = False):
         self.root = Path(root).resolve()
-        platform.private_directory(self.root)
+        if not read_only:
+            platform.private_directory(self.root)
         self._lock = threading.RLock()
         self._disabled_actors: set[str] = set()
 

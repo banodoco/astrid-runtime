@@ -9,9 +9,13 @@ from typing import Any
 from runtime_protocol.startup_identity import capture_startup_identity
 
 
-IDENTITY_REFUSAL_MESSAGE = (
-    "An older Astrid is still running. Restart it after its running tasks finish."
-)
+def identity_refusal_message(data_root: Any) -> str:
+    """Say why the running Runtime is refused and the exact command that fixes it."""
+    return (
+        "An older Astrid is still running: the Astrid/Runtime source checkout has changed since this "
+        "Runtime started. Restart it after its running tasks finish: "
+        f"python -m astrid_runtime restart --profile astrid --data-root {data_root}"
+    )
 
 
 class StartupIdentityError(ValueError):

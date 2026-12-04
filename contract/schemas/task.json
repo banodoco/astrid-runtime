@@ -36,6 +36,7 @@
     }
     ,"waiting_reason": { "type": "string" }
     ,"lease_fence": { "type": "integer", "minimum": 1 }
+    ,"stuck": { "type": "object", "additionalProperties": true }
     ,"lease_expires_at": { "type": "string", "format": "date-time" }
     ,"result": {"type": "object", "additionalProperties": true, "description": "Durable task outcome. outputs and manifest_ref identify hash-verified project CAS artifacts on success, failure or cancellation. cancel records requested and stop_observed; attempted=false and attempt_id=null identify cancellation before execution."}
   },
