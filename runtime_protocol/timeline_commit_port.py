@@ -124,13 +124,11 @@ class RequestCommitPort:
         self.__producer_readers = {}
         self.__history_pins = []
         self.__preview = None
-        self.__accept_attempted = False
         self.__sequential_capture = None
         self.__request = self.__context["request"]
         self.__project = self.__request["project_id"]
         self.__timeline = self.__request["timeline_id"]
         self.__observed = {}
-        self.__last_observed_head = None
         self.__ancestry = {}
         self.__ancestry_identity = None
         self.__declared = list(objects(self.__request["commands"]))
@@ -239,24 +237,8 @@ class RequestCommitPort:
         def read():
             pin = self.__store.head(self.__project, self.__timeline)
             self.__observed[pin["publication_id"]] = copy.deepcopy(pin)
-            self.__last_observed_head = copy.deepcopy(pin)
             return pin
         return self._read(read)
-
-    def _same_head_guard_attributable(self, failure):
-        """Check request-bound head evidence while the provider port is live."""
-        if self.__closed or self.__accept_attempted or not isinstance(failure, dict):
-            return False
-        details = failure.get("details")
-        if (not isinstance(details, dict) or details.get("status") != "conflict"
-                or details.get("reason") != "dependency_changed" or "outcome" in details):
-            return False
-        base = {"revision_id": self.__request.get("base_revision_id"),
-                "publication_id": self.__request.get("base_publication_id")}
-        if not all(isinstance(value, str) and value for value in base.values()):
-            return False
-        return (details.get("base") == base and details.get("current") == base
-                and self.__last_observed_head == base)
 
     def _ancestor(self, publication_id):
         # Retain only reachability, never caller-owned entries. Every lookup
@@ -708,7 +690,6 @@ class RequestCommitPort:
             self.__sequential_capture = None
 
     def accept(self, prepared):
-        self.__accept_attempted = True
         from .timeline_commit_execution import current_commit_timing
         timing = current_commit_timing()
         if timing is None:

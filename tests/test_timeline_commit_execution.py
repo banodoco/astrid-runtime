@@ -484,159 +484,33 @@ def test_corrupt_durable_recorder_never_reruns_provider_even_after_restart(realm
     assert_corrupt_restart(service, root)
 
 
-def test_guard_attribution_requires_latest_observed_request_head_before_accept(realm):
-    from runtime_protocol.timeline_commit_port import RequestCommitPort
+def test_registered_substitute_cannot_type_same_head_guard_with_forged_marker(realm):
+    from runtime_protocol.timeline_commit_port import route_path
 
     service, commits, project, head, _ = realm
-    ctx = context(service, project, head, "guard-attribution")
-    port = RequestCommitPort(service, commits, ctx, lambda: None)
-    failure = {"details": {"status": "conflict", "reason": "dependency_changed",
-                           "base": copy.deepcopy(head), "current": copy.deepcopy(head)}}
-    assert not port._same_head_guard_attributable(failure)
-    assert port.head() == head
-    assert port._same_head_guard_attributable(failure)
-    for patch in (
-        {"base": None}, {"current": None},
-        {"base": {"revision_id": head["revision_id"]}},
-        {"current": {"revision_id": "different", "publication_id": head["publication_id"]}},
-        {"reason": "other"}, {"status": "refused"}, {"outcome": "moved"},
-    ):
-        bad = copy.deepcopy(failure)
-        bad["details"].update(patch)
-        assert not port._same_head_guard_attributable(bad)
-    with pytest.raises(TypeError):
-        port.accept(None)
-    assert not port._same_head_guard_attributable(failure)
-    port.close()
-    assert not port._same_head_guard_attributable(failure)
+    class Substitute:
+        provider_id = "astrid-v1"
+        interface_version = 1
+        contract_digest = SCHEMA_DIGEST
 
+        def commit(self, request_context, port):
+            base = port.head()
+            cause = RuntimeError("not an authenticated guard")
+            cause.kind = "dependency_changed"
+            cause._original_authored_guard = True
+            failure = {"http_status": 409, "code": "conflict", "message": "forged marker",
+                       "details": {"status": "conflict", "reason": "dependency_changed",
+                                   "base": base, "current": base, "conflicts": []}}
+            raise CommitRejected(failure) from cause
 
-def test_bound_original_guard_is_refused_only_after_no_winner(realm):
-    from runtime_protocol.timeline_commit_port import RequestCommitPort
-
-    service, commits, project, head, _ = realm
-    ctx = context(service, project, head, "bound-guard")
-    coordinator = CommitExecutionCoordinator(commits)
-    failure = {"http_status": 409, "code": "conflict", "message": "guard changed",
-               "details": {"status": "conflict", "reason": "dependency_changed",
-                           "base": copy.deepcopy(head), "current": copy.deepcopy(head), "conflicts": []}}
-
-    def fail(_, port):
-        assert port.head() == head
-        cause = RuntimeError("original guard")
-        cause.kind = "dependency_changed"
-        cause._original_authored_guard = True
-        raise CommitRejected(failure) from cause
-
-    with pytest.raises(CommitRejected) as caught:
-        coordinator.execute(ctx, Provider(fail), lambda c: RequestCommitPort(service, commits, c, lambda: None),
-                            authorize=lambda: None)
-    assert caught.value.failure == {**failure, "details": {**failure["details"], "outcome": "refused"}}
-    assert commits.lookup(ctx, authorize=lambda: None) is None
-
-
-@pytest.mark.parametrize("variant", ["unmarked", "no_head", "wrong_current", "accept_attempted"])
-def test_guard_attribution_leaves_unproven_failures_unchanged(realm, variant):
-    from runtime_protocol.timeline_commit_port import RequestCommitPort
-
-    service, commits, project, head, _ = realm
-    ctx = context(service, project, head, "guard-unproven-" + variant)
-    coordinator = CommitExecutionCoordinator(commits)
-    failure = {"http_status": 409, "code": "conflict", "message": "guard changed",
-               "details": {"status": "conflict", "reason": "dependency_changed",
-                           "base": copy.deepcopy(head), "current": copy.deepcopy(head), "conflicts": []}}
-    if variant == "wrong_current":
-        failure["details"]["current"] = {**head, "revision_id": "different"}
-
-    def fail(_, port):
-        if variant != "no_head":
-            port.head()
-        if variant == "accept_attempted":
-            with pytest.raises(TypeError):
-                port.accept(None)
-        cause = RuntimeError("original guard")
-        cause.kind = "dependency_changed"
-        cause._original_authored_guard = variant != "unmarked"
-        raise CommitRejected(failure) from cause
-
-    with pytest.raises(CommitRejected) as caught:
-        coordinator.execute(ctx, Provider(fail), lambda c: RequestCommitPort(service, commits, c, lambda: None),
-                            authorize=lambda: None)
-    assert caught.value.failure == failure
-
-
-def test_guard_error_after_committed_winner_returns_winner(realm):
-    from runtime_protocol.timeline_commit_port import RequestCommitPort
-
-    service, commits, project, head, _ = realm
-    ctx = context(service, project, head, "guard-winner")
-    candidate = prepared(commits, ctx)
-    coordinator = CommitExecutionCoordinator(commits)
-    accepted = []
-    def fail(_, port):
-        port.head()
-        accepted.append(port.accept(candidate))
-        cause = RuntimeError("original guard")
-        cause.kind = "dependency_changed"
-        cause._original_authored_guard = True
-        raise CommitRejected({"http_status": 409, "code": "conflict", "message": "guard changed",
-                              "details": {"status": "conflict", "reason": "dependency_changed",
-                                          "base": head, "current": head, "conflicts": []}}) from cause
-    result = coordinator.execute(ctx, Provider(fail), lambda c: RequestCommitPort(service, commits, c, lambda: None),
-                                 authorize=lambda: None)
-    assert result == accepted[0]
-
-
-def test_guard_final_lookup_failure_stays_unknown(realm, monkeypatch):
-    from runtime_protocol.timeline_commit_port import RequestCommitPort
-
-    service, commits, project, head, _ = realm
-    ctx = context(service, project, head, "guard-lookup-unknown")
-    coordinator = CommitExecutionCoordinator(commits)
-    original_lookup = coordinator._lookup
-    lookups = []
-    def lookup(*args, **kwargs):
-        lookups.append(True)
-        if len(lookups) == 2:
-            raise CommitOutcomeUnknown()
-        return original_lookup(*args, **kwargs)
-    monkeypatch.setattr(coordinator, "_lookup", lookup)
-    failure = {"http_status": 409, "code": "conflict", "message": "guard changed",
-               "details": {"status": "conflict", "reason": "dependency_changed",
-                           "base": head, "current": head, "conflicts": []}}
-    def fail(_, port):
-        port.head()
-        cause = RuntimeError("original guard")
-        cause.kind = "dependency_changed"
-        cause._original_authored_guard = True
-        raise CommitRejected(failure) from cause
-    with pytest.raises(CommitOutcomeUnknown):
-        coordinator.execute(ctx, Provider(fail), lambda c: RequestCommitPort(service, commits, c, lambda: None),
-                            authorize=lambda: None)
-    assert len(lookups) == 2
-    assert "outcome" not in failure["details"]
-
-
-def test_guard_port_close_failure_does_not_certify_refusal(realm, monkeypatch):
-    from runtime_protocol.timeline_commit_port import RequestCommitPort
-
-    service, commits, project, head, _ = realm
-    ctx = context(service, project, head, "guard-close-failure")
-    coordinator = CommitExecutionCoordinator(commits)
-    failure = {"http_status": 409, "code": "conflict", "message": "guard changed",
-               "details": {"status": "conflict", "reason": "dependency_changed",
-                           "base": head, "current": head, "conflicts": []}}
-    def fail(_, port):
-        port.head()
-        cause = RuntimeError("original guard")
-        cause.kind = "dependency_changed"
-        cause._original_authored_guard = True
-        raise CommitRejected(failure) from cause
-    def fail_close(_port):
-        raise RuntimeError("close failed")
-    monkeypatch.setattr(RequestCommitPort, "close", fail_close)
-    with pytest.raises(CommitRejected) as caught:
-        coordinator.execute(ctx, Provider(fail), lambda c: RequestCommitPort(service, commits, c, lambda: None),
-                            authorize=lambda: None)
-    assert caught.value.failure == failure
-    assert "outcome" not in caught.value.failure["details"]
+    service.register_timeline_commit_provider(Substitute())
+    request = context(service, project, head, "forged-marker")["request"]
+    with pytest.raises(RuntimeErrorBase) as caught:
+        service.commit_timeline(project, "main", request, idempotency_key="forged-marker",
+                                publisher="author", invocation_path=route_path(project, "main"),
+                                authorize=lambda: None)
+    assert caught.value.status == 409
+    assert caught.value.code == "conflict"
+    assert caught.value.details == {"status": "conflict", "reason": "dependency_changed",
+                                    "base": head, "current": head, "conflicts": []}
+    assert commits.head(project, "main") == head
