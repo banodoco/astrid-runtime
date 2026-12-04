@@ -56,6 +56,38 @@ jobs:
       - name: Install published Agent from sibling checkout
         shell: bash
         run: python -m pip install -e "$GITHUB_WORKSPACE/../astrid-agent"
+      - name: Enforce one implementation of native identity and closure primitives
+        run: python -m pytest -q tests/test_one_implementation.py
+      - name: Verify Windows update backup daemon from a selected venv
+        run: python -m pytest -q -rP -m "" tests/test_windows_runtime_launch.py
+      - name: Verify native realm creation, ownership, and rollback
+        run: >-
+          python -m pytest -q
+          tests/test_realm_creation_publication.py
+          tests/test_realm_replacement_publication.py
+          tests/test_platform_windows.py::test_windows_directory_mutex_uses_global_user_scoped_identity
+          tests/test_m1_review.py
+      - name: Verify native Windows signal and foreground cleanup paths
+        run: >-
+          python -m pytest -q -m ""
+          tests/test_platform_signaling.py
+          tests/test_runtime_cli_serve_cleanup.py
+          tests/test_service_stop.py
+      - name: Verify Runtime service cleanup receipt contract
+        run: >-
+          python -m pytest -q
+          tests/test_profile_services.py::test_supervisor_marks_runtime_owned_service_name_after_configured_env
+          tests/test_profile_services.py::test_pack_host_cleanup_receipts_are_bounded_owner_only_and_preserved
+          tests/test_profile_services.py::test_service_cleanup_receipt_history_keeps_latest_64_attempts
+          tests/test_profile_services.py::test_pack_host_cleanup_receipt_refuses_corrupt_history_without_overwriting
+          tests/test_profile_services.py::test_shutdown_retry_publishes_pack_host_cleanup_receipt
+          tests/test_profile_services.py::test_cleanup_receipt_write_failure_retains_identity_and_stop_retries
+          tests/test_profile_services.py::test_pending_cleanup_blocks_replacement_attempt
+          tests/test_profile_services.py::test_cleanup_retry_preserves_on_failure_clean_exit_policy
+          tests/test_profile_services.py::test_cleanup_retry_preserves_readiness_failure_outcome
+          'tests/test_profile_services.py::test_invalid_declaration_is_refused[document18]'
+          'tests/test_profile_services.py::test_invalid_declaration_is_refused[document19]'
+
       # Bounded Plan 38 Windows transport evidence; this is not the full
       # 38-03 close or an installed Agent/Runtime qualification.
       - name: Verify Windows proof checkout and record runner
@@ -134,38 +166,6 @@ jobs:
           name: p38-windows-transport-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/p38-windows-proof/
           if-no-files-found: warn
-
-      - name: Enforce one implementation of native identity and closure primitives
-        run: python -m pytest -q tests/test_one_implementation.py
-      - name: Verify Windows update backup daemon from a selected venv
-        run: python -m pytest -q -rP -m "" tests/test_windows_runtime_launch.py
-      - name: Verify native realm creation, ownership, and rollback
-        run: >-
-          python -m pytest -q
-          tests/test_realm_creation_publication.py
-          tests/test_realm_replacement_publication.py
-          tests/test_platform_windows.py::test_windows_directory_mutex_uses_global_user_scoped_identity
-          tests/test_m1_review.py
-      - name: Verify native Windows signal and foreground cleanup paths
-        run: >-
-          python -m pytest -q -m ""
-          tests/test_platform_signaling.py
-          tests/test_runtime_cli_serve_cleanup.py
-          tests/test_service_stop.py
-      - name: Verify Runtime service cleanup receipt contract
-        run: >-
-          python -m pytest -q
-          tests/test_profile_services.py::test_supervisor_marks_runtime_owned_service_name_after_configured_env
-          tests/test_profile_services.py::test_pack_host_cleanup_receipts_are_bounded_owner_only_and_preserved
-          tests/test_profile_services.py::test_service_cleanup_receipt_history_keeps_latest_64_attempts
-          tests/test_profile_services.py::test_pack_host_cleanup_receipt_refuses_corrupt_history_without_overwriting
-          tests/test_profile_services.py::test_shutdown_retry_publishes_pack_host_cleanup_receipt
-          tests/test_profile_services.py::test_cleanup_receipt_write_failure_retains_identity_and_stop_retries
-          tests/test_profile_services.py::test_pending_cleanup_blocks_replacement_attempt
-          tests/test_profile_services.py::test_cleanup_retry_preserves_on_failure_clean_exit_policy
-          tests/test_profile_services.py::test_cleanup_retry_preserves_readiness_failure_outcome
-          'tests/test_profile_services.py::test_invalid_declaration_is_refused[document18]'
-          'tests/test_profile_services.py::test_invalid_declaration_is_refused[document19]'
 
       - name: Save pip cache on main or int branches (C-08)
         if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/int/') || (startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main'))) && steps.c08-runtime-ci-5.outputs.cache-hit != 'true' }}
