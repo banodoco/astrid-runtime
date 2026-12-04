@@ -486,22 +486,41 @@ def pin_peer(channel, expected, *, authority=None):
             if tcp_peer_pid(channel) != peer.identity["pid"]:
                 raise WindowsBindingError("handoff transfer peer incarnation changed")
             peer.verify(expected)
-        except BaseException:
-            peer.close()
+        except BaseException as primary:
+            peer.close(primary_error=primary, operation="pin_peer.validate")
             raise
-    try:
-        with _pins_lock:
-            if channel not in _pins:
-                _pins[channel] = (peer, endpoints)
-                # Managed sockets close deterministically. This also protects
-                # a borrowed socket whose owner releases the object outright.
-                weakref.finalize(channel, peer.close)
-            else:
-                peer.close()
-        return verify_peer(channel, expected)
-    except BaseException:
-        peer.close()
-        raise
+    installed = False
+    # Keep a channel closer from taking this newly published owner between
+    # final verification and its error cleanup. Neither lookup path holds
+    # _pins_lock while waiting for an existing owner's lock.
+    with peer._lock:
+        try:
+            with _pins_lock:
+                if channel not in _pins:
+                    _pins[channel] = (peer, endpoints)
+                    installed = True
+
+                    def close_pin():
+                        # Explicit cleanup may already have settled or made
+                        # this owner uncertain. A finalizer must not retry it.
+                        with peer._lock:
+                            if peer._close_state == "open":
+                                peer.close()
+
+                    # Managed sockets close deterministically. Also protect a
+                    # borrowed socket whose owner releases the object outright.
+                    weakref.finalize(channel, close_pin)
+            if installed:
+                return verify_peer(channel, expected)
+        except BaseException as primary:
+            # Keep any published entry as a refusal tombstone; removing it
+            # would allow this channel to acquire replacement authority.
+            peer.close(primary_error=primary, operation="pin_peer.install")
+            raise
+    # A competing pin belongs to its installer. Close only our losing
+    # duplicate, outside the handler that would otherwise close it again.
+    peer.close(operation="pin_peer.race_loser")
+    return verify_peer(channel, expected)
 
 
 def retain_peer(connection, *, expected=None):
@@ -514,8 +533,8 @@ def retain_peer(connection, *, expected=None):
     try:
         verify_peer(connection, expected)
         return retained
-    except BaseException:
-        retained.close()
+    except BaseException as primary:
+        retained.close(primary_error=primary, operation="retain_peer")
         raise
 
 

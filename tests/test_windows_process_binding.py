@@ -652,6 +652,439 @@ def test_windows_provisional_cleanup_evidence_survives_dispatcher(provisional_ca
 
 
 @pytest.fixture
+def post_duplicate_case(provisional_case, monkeypatch):
+    """Inject only after a real provider duplicate has passed its own checks."""
+    def make(path, phase=None, outcome="success", *, primary_type=windows.WindowsBindingError,
+             cleanup_type=windows.WindowsBindingError, race=False, dispatch=False):
+        # Construct the competing owner before the acquisition fixture starts
+        # tracking this call's provisional owner. Neither is a native handle.
+        winner = windows.PeerHandle(803, PEER, windows._ACTION_ACCESS) if race else None
+        case = provisional_case("duplicate", None, outcome, primary_type=primary_type,
+                                cleanup_type=cleanup_type)
+        case.path, case.phase, case.channel = path, phase, Channel()
+        case.winner, case.winner_object = winner, object()
+        case.close_calls, case.finalizers = [], []
+        case.channel_verifications = case.peer_verifications = 0
+        case.race_installed, case.verify_hook = False, None
+        endpoints = (case.channel.local, case.channel.remote)
+        if winner is not None:
+            case.registry[803] = case.winner_object
+
+        class Pins(dict):
+            def __contains__(self, channel):
+                if race and channel is case.channel and not case.race_installed:
+                    dict.__setitem__(self, channel, (winner, endpoints))
+                    case.race_installed = True
+                return super().__contains__(channel)
+
+            def __setitem__(self, channel, value):
+                if channel is case.channel and case.phase == "install-before":
+                    raise case.primary
+                super().__setitem__(channel, value)
+                if channel is case.channel and case.phase == "install-after":
+                    raise case.primary
+
+        case.pins = Pins()
+        if path == "retain":
+            dict.__setitem__(case.pins, case.channel, (case.source, endpoints))
+        monkeypatch.setattr(windows, "_pins", case.pins)
+        read, close = windows._handle_identity, windows.PeerHandle.close
+        get_endpoints, peer_verify = windows._endpoints, windows.PeerHandle.verify
+        channel_verify = windows.verify_peer
+
+        def read_identity(handle):
+            if winner is not None and handle == 803:
+                assert case.registry[handle] is case.winner_object
+                return dict(PEER)
+            return read(handle)
+
+        def close_owner(owner, *, primary_error=None, operation="PeerHandle.close"):
+            case.close_calls.append((owner, primary_error, operation))
+            return close(owner, primary_error=primary_error, operation=operation)
+
+        def endpoint(channel):
+            if channel is case.channel and case.phase == "endpoints":
+                raise case.primary
+            return get_endpoints(channel)
+
+        def tcp_pid(channel):
+            if channel is case.channel and case.phase == "pid-query":
+                raise case.primary
+            return PEER["pid"] + (channel is case.channel and case.phase == "pid-mismatch")
+
+        def verify_owner(owner, expected=None):
+            if owner._handle == case.captured:
+                case.peer_verifications += 1
+                if case.phase == "peer-verify" and case.peer_verifications == 2:
+                    raise case.primary
+            return peer_verify(owner, expected)
+
+        def verify_channel(channel, expected=None):
+            if channel is case.channel:
+                case.channel_verifications += 1
+                if case.verify_hook is not None:
+                    case.verify_hook()
+            observed = channel_verify(channel, expected)
+            if channel is case.channel and (
+                    case.phase in ("final-verify", "winner-verify")
+                    or (case.phase == "retain-verify" and case.channel_verifications == 2)):
+                raise case.primary
+            return observed
+
+        def finalize(channel, callback):
+            assert channel is case.channel
+            finalizer = SimpleNamespace(alive=True)
+
+            def invoke():
+                if finalizer.alive:
+                    finalizer.alive = False
+                    return callback()
+
+            finalizer.invoke = invoke
+            case.finalizers.append(finalizer)
+            if case.phase == "finalizer":
+                # Even a partially registered callback must not re-close an
+                # owner whose explicit error cleanup has already run.
+                raise case.primary
+            return finalizer
+
+        monkeypatch.setattr(windows, "_handle_identity", read_identity)
+        monkeypatch.setattr(windows.PeerHandle, "close", close_owner)
+        monkeypatch.setattr(windows, "_endpoints", endpoint)
+        monkeypatch.setattr(windows, "tcp_peer_pid", tcp_pid)
+        monkeypatch.setattr(windows.PeerHandle, "verify", verify_owner)
+        monkeypatch.setattr(windows, "verify_peer", verify_channel)
+        monkeypatch.setattr(windows, "weakref", SimpleNamespace(finalize=finalize))
+        if path == "pin":
+            assert not dispatch
+            case.invoke = lambda: windows.pin_peer(case.channel, PEER, authority=case.source)
+        else:
+            assert path == "retain" and not race
+            from runtime_protocol import process_binding
+            if dispatch:
+                monkeypatch.setattr(process_binding, "_platform", lambda: "win32")
+            provider = process_binding if dispatch else windows
+            case.invoke = lambda: provider.retain_peer(case.channel, expected=PEER)
+        return case
+    return make
+
+
+def _assert_post_duplicate_disposition(case, error, operation, *, uncertain):
+    owner, = case.owners
+    assert case.attempts == [case.captured] and case.terminations == []
+    assert case.registry[case.original_handle] is case.original
+    assert case.source._handle == case.original_handle and case.source._close_state == "open"
+    assert case.primary.__cause__ is case.primary_cause
+    assert case.cleanup.__cause__ is case.cleanup_cause
+    if uncertain:
+        assert error.primary_error is case.primary and error.cleanup_error is case.cleanup
+        assert error.unresolved_owner is owner and owner._close_error is case.cleanup
+        assert owner._close_state == "failed" and owner._handle == case.captured
+        assert dict(error.unresolved_disposition) == {
+            "operation": operation, "handle_value": case.captured, "access": windows._ACTION_ACCESS,
+            "state": "unresolved", "close_attempts": 1, "release_confirmed": False,
+            "retry_allowed": False, "possible_leak": True,
+        }
+        assert case.cleanup.unresolved_disposition is error.unresolved_disposition
+        if isinstance(case.primary, Exception) and isinstance(case.cleanup, Exception):
+            assert isinstance(error, windows.WindowsBindingError)
+            assert error.__cause__.exceptions == (case.primary, case.cleanup)
+        else:
+            selected = case.primary if not isinstance(case.primary, Exception) else case.cleanup
+            assert error is selected
+            assert any(str(case.primary) in note and str(case.cleanup) in note for note in error.__notes__)
+        if case.outcome == "consumed":
+            assert case.captured not in case.registry
+        else:
+            assert case.registry[case.captured] is (case.acquired if case.outcome == "still-open" else case.replacement)
+    else:
+        assert error is case.primary and not hasattr(error, "unresolved_disposition")
+        assert owner._handle is None and owner._close_state == "closed"
+        assert case.captured not in case.registry
+    before = (list(case.acquisitions), list(case.reads), dict(case.registry), list(case.close_calls))
+    if uncertain:
+        for operation in (owner.verify, owner._duplicate, lambda: owner.signal(platform.TERM)):
+            with pytest.raises(windows.WindowsBindingError, match="close disposition is unresolved") as caught:
+                operation()
+            assert caught.value.__cause__ is case.cleanup
+            assert caught.value.unresolved_disposition is error.unresolved_disposition
+    for finalizer in case.finalizers:
+        finalizer.invoke()
+        finalizer.invoke()
+        assert not finalizer.alive
+    assert (case.acquisitions, case.reads, case.registry, case.close_calls) == before
+    # A published failed/closed owner remains a refusal tombstone. Retrying
+    # this channel must not reopen a PID or acquire replacement authority.
+    case.phase = None
+    if case.pins.get(case.channel, (None,))[0] is owner:
+        for operation in (lambda: windows.pin_peer(case.channel, PEER, authority=case.source),
+                          lambda: windows.verify_peer(case.channel, PEER)):
+            with pytest.raises(windows.WindowsBindingError) as caught:
+                operation()
+            if uncertain:
+                assert caught.value.unresolved_disposition is error.unresolved_disposition
+        assert case.pins[case.channel][0] is owner
+        assert (case.acquisitions, case.reads, case.registry, case.close_calls) == before
+    if case.path == "retain":
+        assert case.pins[case.channel][0] is case.source
+        assert windows.verify_peer(case.channel, PEER) == PEER
+
+
+@pytest.mark.parametrize("path,phase,operation", [
+    ("pin", "endpoints", "pin_peer.validate"), ("pin", "pid-query", "pin_peer.validate"),
+    ("pin", "peer-verify", "pin_peer.validate"), ("pin", "install-before", "pin_peer.install"),
+    ("pin", "install-after", "pin_peer.install"), ("pin", "finalizer", "pin_peer.install"),
+    ("pin", "final-verify", "pin_peer.install"), ("retain", "retain-verify", "retain_peer"),
+])
+@pytest.mark.parametrize("primary_type", [windows.WindowsBindingError, KeyboardInterrupt, SystemExit])
+def test_windows_post_duplicate_cleanup_success_keeps_primary(post_duplicate_case, path, phase, operation, primary_type):
+    from runtime_protocol import process_binding
+    case = post_duplicate_case(path, phase, primary_type=primary_type, dispatch=path == "retain")
+    wrapped = path == "retain" and isinstance(case.primary, Exception)
+    with pytest.raises(process_binding.ProcessBindingError if wrapped else primary_type) as caught:
+        case.invoke()
+    error = caught.value.__cause__ if wrapped else caught.value
+    assert case.close_calls == [(case.owners[0], case.primary, operation)]
+    _assert_post_duplicate_disposition(case, error, operation, uncertain=False)
+
+
+@pytest.mark.parametrize("path,phase,operation", [
+    ("pin", "endpoints", "pin_peer.validate"), ("pin", "pid-query", "pin_peer.validate"),
+    ("pin", "peer-verify", "pin_peer.validate"), ("pin", "install-before", "pin_peer.install"),
+    ("pin", "install-after", "pin_peer.install"), ("pin", "finalizer", "pin_peer.install"),
+    ("pin", "final-verify", "pin_peer.install"), ("retain", "retain-verify", "retain_peer"),
+])
+@pytest.mark.parametrize("outcome", ["still-open", "consumed", "recycled"])
+def test_windows_post_duplicate_uncertainty_preserves_both_errors(post_duplicate_case, path, phase, operation, outcome):
+    from runtime_protocol import process_binding
+    case = post_duplicate_case(path, phase, outcome, dispatch=path == "retain")
+    with pytest.raises(process_binding.ProcessBindingError if path == "retain" else windows.WindowsBindingError) as caught:
+        case.invoke()
+    error = caught.value.__cause__ if path == "retain" else caught.value
+    assert case.close_calls == [(case.owners[0], case.primary, operation)]
+    _assert_post_duplicate_disposition(case, error, operation, uncertain=True)
+
+
+@pytest.mark.parametrize("path,phase,operation", [
+    ("pin", "peer-verify", "pin_peer.validate"), ("pin", "final-verify", "pin_peer.install"),
+    ("retain", "retain-verify", "retain_peer"),
+])
+@pytest.mark.parametrize("primary_type,cleanup_type", [
+    (KeyboardInterrupt, windows.WindowsBindingError), (SystemExit, windows.WindowsBindingError),
+    (windows.WindowsBindingError, KeyboardInterrupt), (windows.WindowsBindingError, SystemExit),
+    (KeyboardInterrupt, SystemExit),
+])
+def test_windows_post_duplicate_uncertainty_keeps_cancellation(post_duplicate_case, path, phase, operation,
+                                                             primary_type, cleanup_type):
+    case = post_duplicate_case(path, phase, "recycled", primary_type=primary_type,
+                               cleanup_type=cleanup_type, dispatch=path == "retain")
+    selected = case.primary if not isinstance(case.primary, Exception) else case.cleanup
+    with pytest.raises(type(selected)) as caught:
+        case.invoke()
+    assert caught.value is selected and case.close_calls == [(case.owners[0], case.primary, operation)]
+    _assert_post_duplicate_disposition(case, caught.value, operation, uncertain=True)
+
+
+@pytest.mark.parametrize("outcome", ["success", "still-open", "consumed", "recycled"])
+def test_windows_pin_post_duplicate_pid_mismatch_retains_primary(post_duplicate_case, outcome):
+    case = post_duplicate_case("pin", "pid-mismatch", outcome)
+    with pytest.raises(windows.WindowsBindingError) as caught:
+        case.invoke()
+    owner, primary, operation = case.close_calls[0]
+    assert len(case.close_calls) == 1 and owner is case.owners[0] and operation == "pin_peer.validate"
+    assert isinstance(primary, windows.WindowsBindingError) and "incarnation changed" in str(primary)
+    assert case.channel not in case.pins and case.channel_verifications == 0
+    case.primary, case.primary_cause = primary, primary.__cause__
+    _assert_post_duplicate_disposition(case, caught.value, operation, uncertain=outcome != "success")
+
+
+@pytest.mark.parametrize("path,cleanup", [("pin", "explicit"), ("pin", "finalizer"), ("retain", "explicit")])
+def test_windows_post_duplicate_success_preserves_independent_owners(post_duplicate_case, path, cleanup):
+    case = post_duplicate_case(path, dispatch=path == "retain")
+    result = case.invoke()
+    owner, = case.owners
+    assert result == PEER if path == "pin" else result is owner
+    assert owner.verify(PEER)["pid"] == PEER["pid"] and case.attempts == []
+    if cleanup == "explicit":
+        owner.close()
+    for finalizer in case.finalizers:
+        finalizer.invoke()
+        finalizer.invoke()
+    assert case.attempts == [case.captured] and case.captured not in case.registry
+    assert len(case.close_calls) == 1 and case.close_calls[0][0] is owner
+    assert owner._close_state == "closed" and owner._handle is None
+    assert case.source.verify(PEER)["pid"] == PEER["pid"]
+    assert case.source._handle == case.original_handle and case.registry[case.original_handle] is case.original
+    if path == "retain":
+        assert windows.verify_peer(case.channel, PEER) == PEER and case.finalizers == []
+
+
+@pytest.mark.parametrize("outcome", ["success", "still-open", "consumed", "recycled"])
+@pytest.mark.parametrize("cleanup_type", [windows.WindowsBindingError, OSError, KeyboardInterrupt, SystemExit])
+def test_windows_pin_race_loser_close_runs_once_and_preserves_winner(post_duplicate_case, outcome, cleanup_type):
+    case = post_duplicate_case("pin", outcome=outcome, cleanup_type=cleanup_type, race=True)
+    if outcome == "success":
+        assert case.invoke() == PEER
+        assert case.channel_verifications == 1
+    else:
+        with pytest.raises(cleanup_type) as caught:
+            case.invoke()
+        assert caught.value is case.cleanup and case.cleanup.__cause__ is case.cleanup_cause
+        assert case.channel_verifications == 0
+        assert caught.value.unresolved_owner is case.owners[0]
+        assert caught.value.unresolved_disposition["operation"] == "pin_peer.race_loser"
+        assert caught.value.unresolved_disposition["possible_leak"] is True
+        assert caught.value.unresolved_disposition["retry_allowed"] is False
+        before = (list(case.reads), dict(case.registry), list(case.acquisitions))
+        for operation in (case.owners[0].verify, case.owners[0]._duplicate,
+                          lambda: case.owners[0].signal(platform.TERM)):
+            with pytest.raises(windows.WindowsBindingError, match="close disposition is unresolved"):
+                operation()
+        assert (case.reads, case.registry, case.acquisitions) == before
+    assert case.close_calls == [(case.owners[0], None, "pin_peer.race_loser")]
+    assert case.attempts == [case.captured] and case.finalizers == [] and case.terminations == []
+    if outcome in ("success", "consumed"):
+        assert case.captured not in case.registry
+    else:
+        assert case.registry[case.captured] is (case.acquired if outcome == "still-open" else case.replacement)
+    assert case.pins[case.channel][0] is case.winner
+    assert case.winner.verify(PEER)["pid"] == PEER["pid"] and case.winner._handle == 803
+    assert case.registry[803] is case.winner_object and case.winner._close_state == "open"
+    assert case.source.verify(PEER)["pid"] == PEER["pid"]
+
+
+@pytest.mark.parametrize("primary_type", [windows.WindowsBindingError, KeyboardInterrupt, SystemExit])
+def test_windows_pin_winner_verification_failure_never_recloses_loser(post_duplicate_case, primary_type):
+    case = post_duplicate_case("pin", "winner-verify", primary_type=primary_type, race=True)
+    with pytest.raises(primary_type) as caught:
+        case.invoke()
+    assert caught.value is case.primary and caught.value.__cause__ is case.primary_cause
+    assert case.close_calls == [(case.owners[0], None, "pin_peer.race_loser")]
+    assert case.attempts == [case.captured] and case.captured not in case.registry
+    assert case.channel_verifications == 1 and case.finalizers == []
+    assert case.pins[case.channel][0] is case.winner and case.winner._close_state == "open"
+    assert case.winner.verify(PEER)["pid"] == PEER["pid"]
+    assert case.registry[case.original_handle] is case.original
+
+
+@pytest.mark.parametrize("outcome", ["success", "recycled"])
+def test_windows_pin_publication_serializes_cleanup_with_channel_close(post_duplicate_case, outcome):
+    case = post_duplicate_case("pin", "final-verify", outcome, primary_type=KeyboardInterrupt)
+    entered, release, closing, closed = (threading.Event() for _ in range(4))
+    errors, close_errors = [], []
+
+    def pause_verification():
+        assert case.pins[case.channel][0] is case.owners[0]
+        entered.set()
+        assert release.wait(5)
+
+    def install():
+        try:
+            case.invoke()
+        except BaseException as exc:
+            errors.append(exc)
+
+    def close_channel():
+        closing.set()
+        try:
+            windows._close_channel_pin(case.channel)
+        except BaseException as exc:
+            close_errors.append(exc)
+        finally:
+            closed.set()
+
+    case.verify_hook = pause_verification
+    installer, closer = threading.Thread(target=install), threading.Thread(target=close_channel)
+    try:
+        installer.start()
+        assert entered.wait(5)
+        closer.start()
+        assert closing.wait(5) and not closed.wait(0.05)
+        assert case.attempts == [] and case.owners[0]._close_state == "open"
+    finally:
+        release.set()
+        installer.join(5)
+        if closer.ident is not None:
+            closer.join(5)
+    assert not installer.is_alive() and not closer.is_alive()
+    assert errors == [case.primary] and len(case.close_calls) == 2
+    if outcome == "success":
+        assert close_errors == []
+    else:
+        assert len(close_errors) == 1 and close_errors[0].__cause__ is case.cleanup
+        assert close_errors[0].unresolved_disposition is errors[0].unresolved_disposition
+    case.verify_hook = None
+    _assert_post_duplicate_disposition(case, errors[0], "pin_peer.install", uncertain=outcome != "success")
+
+
+@pytest.mark.parametrize("phase", ["peer-verify", "final-verify"])
+@pytest.mark.parametrize("outcome", ["still-open", "consumed", "recycled"])
+@pytest.mark.parametrize("primary_type", [windows.WindowsBindingError, KeyboardInterrupt])
+def test_windows_listener_post_duplicate_uncertainty_refuses_before_ack(post_duplicate_case, monkeypatch,
+                                                                      phase, outcome, primary_type):
+    from tests.test_windows_worker_handoff import Channel as HandoffChannel, _listener
+    case = post_duplicate_case("pin", phase, outcome, primary_type=primary_type)
+    rogue, child = HandoffChannel(b"a" * 64), HandoffChannel(b"a" * 64)
+    case.channel = rogue
+    listener = _listener(rogue, child)
+    pin = windows.pin_peer
+    monkeypatch.setattr(windows, "pin_peer", lambda channel, expected: pin(channel, expected, authority=case.source))
+    try:
+        with pytest.raises(primary_type) as caught:
+            listener.accept(PEER)
+        error = caught.value
+        if phase == "final-verify":
+            native = error.transport_primary_error
+            assert error.transport_cleanup_error.__cause__ is case.cleanup
+            assert len(case.close_calls) == 2  # Explicit close plus a refused transport cleanup.
+        else:
+            native = error
+            assert len(case.close_calls) == 1
+        if primary_type is KeyboardInterrupt:
+            assert error is case.primary
+        assert native.primary_error is case.primary and native.cleanup_error is case.cleanup
+        assert native.unresolved_owner is case.owners[0]
+        assert native.unresolved_disposition["possible_leak"] is True
+        assert native.unresolved_disposition["retry_allowed"] is False
+        assert case.primary.__cause__ is case.primary_cause and case.cleanup.__cause__ is case.cleanup_cause
+        assert case.attempts == [case.captured] and len(case.acquisitions) == 1
+        assert rogue.closed and not rogue.sent and not child.closed and not child.sent
+        assert not listener.used and bytes(child.data) == b"a" * 64
+        assert case.registry[case.original_handle] is case.original
+        before = list(case.close_calls)
+        for finalizer in case.finalizers:
+            finalizer.invoke()
+        assert case.close_calls == before and case.attempts == [case.captured]
+    finally:
+        listener.close()
+
+
+def test_windows_listener_pin_validation_with_successful_cleanup_retries(handles, monkeypatch):
+    from tests.test_windows_worker_handoff import Channel as HandoffChannel, _listener
+    rogue, child = HandoffChannel(b"a" * 64), HandoffChannel(b"a" * 64)
+    listener = _listener(rogue, child)
+    verify = windows.verify_peer
+    refusal = windows.WindowsBindingError("ordinary pin validation refusal")
+
+    def verify_channel(channel, expected=None):
+        observed = verify(channel, expected)
+        if channel is rogue:
+            raise refusal
+        return observed
+
+    monkeypatch.setattr(windows, "verify_peer", verify_channel)
+    try:
+        assert listener.accept(PEER) is child
+        assert rogue.closed and not rogue.sent and child.sent == b"\x01" and listener.used
+        assert not hasattr(refusal, "unresolved_disposition")
+        assert handles.opened == [PEER["pid"], PEER["pid"]] and handles.closed == [101]
+    finally:
+        windows._close_channel(child)
+        listener.close()
+    assert handles.closed == [101, 102] and not handles.handles and child.closed
+
+
+@pytest.fixture
 def provisional_listener_case(monkeypatch):
     def make(phase, outcome, *, primary_type=windows.WindowsBindingError,
              cleanup_type=windows.WindowsBindingError, transport_type=None):
