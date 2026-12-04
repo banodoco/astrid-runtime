@@ -128,7 +128,7 @@ jobs:
           PYTHONUSERBASE: ''
           PYTHONOPTIMIZE: ''
         run: |
-          python -m pytest -p pytest_timeout -o addopts= -o timeout=600 -o xfail_strict=true --collect-only -q -m "" tests/test_windows_process_binding.py tests/test_windows_worker_handoff.py::test_windows_role_broker_rejects_rogue_then_seals_real_child tests/test_windows_worker_handoff.py::test_windows_role_broker_capture_refusal_closes_admission tests/test_windows_worker_handoff.py::test_windows_role_broker_retained_identity_mismatch_closes_admission | Tee-Object -FilePath "$env:RUNNER_TEMP/p38-windows-proof/collection.txt"
+          python -m pytest -p pytest_timeout -o addopts= -o timeout=600 -o xfail_strict=true --collect-only -q -m "" tests/test_windows_process_binding.py tests/test_windows_worker_handoff.py::test_windows_role_broker_rejects_rogue_then_seals_real_child tests/test_windows_worker_handoff.py::test_windows_role_broker_capture_refusal_closes_admission tests/test_windows_worker_handoff.py::test_windows_role_broker_retained_identity_mismatch_closes_admission tests/test_windows_worker_handoff.py::test_windows_role_broker_windows_provider_capture_refusal_closes_admission tests/test_windows_worker_handoff.py::test_windows_role_broker_windows_provider_identity_mismatch_closes_admission | Tee-Object -FilePath "$env:RUNNER_TEMP/p38-windows-proof/collection.txt"
           $pytestExit = $LASTEXITCODE
           if ($pytestExit -ne 0) { exit $pytestExit }
       - name: Run 38-03 Windows transport and broker fixture slice
@@ -149,6 +149,8 @@ jobs:
           tests/test_windows_worker_handoff.py::test_windows_role_broker_rejects_rogue_then_seals_real_child
           tests/test_windows_worker_handoff.py::test_windows_role_broker_capture_refusal_closes_admission
           tests/test_windows_worker_handoff.py::test_windows_role_broker_retained_identity_mismatch_closes_admission
+          tests/test_windows_worker_handoff.py::test_windows_role_broker_windows_provider_capture_refusal_closes_admission
+          tests/test_windows_worker_handoff.py::test_windows_role_broker_windows_provider_identity_mismatch_closes_admission
       - name: Refuse empty, skipped or failed Windows slice results
         if: ${{ always() && steps.p38_windows_transport.outcome != 'skipped' }}
         shell: pwsh
