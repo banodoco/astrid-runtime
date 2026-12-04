@@ -613,6 +613,7 @@ class CommitExecutionCoordinator:
             if not acquired:
                 reject("idempotency_mismatch")
             outcome = error = port = None
+            guard_attributed = False
             try:
                 if timing is not None:
                     timing.begin("provider_commit")
@@ -624,6 +625,15 @@ class CommitExecutionCoordinator:
                     try:
                         outcome = detached(provider.commit(provider_context, port))
                     except BaseException as exc:
+                        from .timeline_commit import CommitRejected
+                        from .timeline_commit_port import RequestCommitPort
+                        cause = exc.__cause__
+                        if (isinstance(exc, CommitRejected) and isinstance(port, RequestCommitPort)
+                                and getattr(cause, "_original_authored_guard", False) is True
+                                and getattr(cause, "kind", None) == "dependency_changed"
+                                and exc.failure.get("http_status") == 409
+                                and exc.failure.get("code") == "conflict"):
+                            guard_attributed = port._same_head_guard_attributable(exc.failure)
                         if _is_unattributed_history_refusal(exc):
                             exc.__dict__["_diagnostic_reason"] = "provider_history_guard"
                         raise
@@ -641,6 +651,7 @@ class CommitExecutionCoordinator:
                     try:
                         port.close()
                     except BaseException as exc:
+                        guard_attributed = False
                         if error is None:
                             error = exc
                     finally:
@@ -660,6 +671,8 @@ class CommitExecutionCoordinator:
             if replay is not None:
                 return replay
             if error is not None:
+                if guard_attributed:
+                    error.failure["details"]["outcome"] = "refused"
                 raise error
             if not isinstance(outcome, dict):
                 raise ProtocolError("provider returned no commit outcome")
