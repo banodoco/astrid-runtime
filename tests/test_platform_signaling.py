@@ -739,3 +739,25 @@ def test_public_pidfd_send_signal_fallback_errors_retain_real_fd(
         finally:
             os.close(fd)
         _assert_closed(fd)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux pidfd wait")
+@pytest.mark.parametrize("deadline,events", [
+    (10.25, [("register", 18), ("poll", 250)]), (9.0, [("register", 18)]),
+])
+def test_term_wait_uses_the_signalled_pidfd_with_remaining_grace(monkeypatch, deadline, events):
+    import select
+
+    calls = []
+    expected = {"pid": 123, "uid": 501, "birth_id": "proc-start-ticks:42"}
+    monkeypatch.setattr(platform, "pidfd_open", lambda pid: 18)
+    monkeypatch.setattr(platform, "process_identity", lambda pid: expected)
+    monkeypatch.setattr(platform, "pidfd_send_signal", lambda fd, sig: calls.append(("send", fd)))
+    monkeypatch.setattr(select, "poll", lambda: SimpleNamespace(
+        register=lambda fd, mask: calls.append(("register", fd)),
+        poll=lambda timeout: calls.append(("poll", timeout)),
+    ))
+    _intercept_close(monkeypatch, lambda fd: calls.append(("close", fd)))
+    monkeypatch.setattr(platform.time, "monotonic", lambda: 10.0)
+    platform.signal_process(expected, platform.TERM, linux_exit_deadline=deadline)
+    assert calls == [("send", 18), *events, ("close", 18)]
