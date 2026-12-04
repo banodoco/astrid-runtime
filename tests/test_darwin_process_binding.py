@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import pytest
 
 from runtime_protocol import darwin_process_binding as darwin
-from runtime_protocol import platform
+from runtime_protocol import platform, process_binding
 
 
 class Function:
@@ -33,6 +33,25 @@ class Function:
 
     def __call__(self, *args):
         return self.function(*args)
+
+
+def test_darwin_refusals_preserve_shared_provider_contract(monkeypatch):
+    monkeypatch.setattr(process_binding, "_platform", lambda: "darwin")
+    refusal = darwin.DarwinBindingError("retained Darwin authority refused")
+
+    def refuse(*args, **kwargs):
+        raise refusal
+
+    monkeypatch.setattr(darwin, "retain_peer", refuse)
+    with pytest.raises(process_binding.ProcessBindingError) as caught:
+        process_binding.retain_peer(object())
+    assert caught.value is refusal
+    # Retained-handle methods are called directly by custody consumers too.
+    handle = object.__new__(darwin.PeerHandle)
+    handle._lock = threading.RLock()
+    handle._closed = True
+    with pytest.raises(process_binding.ProcessBindingError):
+        handle.verify()
 
 
 def fake_mach(monkeypatch, *, acquisition=0, port=77, failure=None, release=0):

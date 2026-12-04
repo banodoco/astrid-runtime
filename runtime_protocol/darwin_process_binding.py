@@ -23,6 +23,8 @@ import threading
 import time
 from typing import Any, Mapping, Sequence
 
+from .process_binding import ProcessBindingError
+
 SOL_LOCAL = 0
 LOCAL_PEERPID = 0x002
 LOCAL_PEERTOKEN = 0x006
@@ -37,7 +39,7 @@ ROTATES_ON_EXEC = True
 PRIMITIVE = "proc_signal_with_audittoken"
 
 
-class DarwinBindingError(RuntimeError):
+class DarwinBindingError(ProcessBindingError):
     """A native observation or retained Darwin authority cannot be verified."""
 
 
