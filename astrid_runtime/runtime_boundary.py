@@ -56,6 +56,46 @@ STARTUP_WAIT_MARGIN_SECONDS = 5.0
 SERVICE_OWNER_STOP_GRACE_SECONDS = 20.0
 
 
+def _poll_runtime_child(process):
+    retained = getattr(process, "_runtime_retained_process", None)
+    return retained.poll() if retained is not None else process.poll()
+
+
+def _wait_runtime_child(process, timeout):
+    retained = getattr(process, "_runtime_retained_process", None)
+    if retained is None:
+        return process.wait(timeout=timeout)
+    from runtime_protocol.local_execution_supervisor import RetainedWaitTimeout
+    try:
+        return retained.wait(timeout)
+    except RetainedWaitTimeout as exc:
+        raise subprocess.TimeoutExpired(getattr(process, "args", "Runtime"), timeout) from exc
+
+
+def _close_runtime_child(process):
+    """Close both retained references only after the sole waiter proved exit."""
+    retained = getattr(process, "_runtime_retained_process", None)
+    if retained is None:
+        return
+    if retained.exit_code is None:
+        raise CustodyError("Runtime child exit remains unresolved")
+    primary = None
+    for owner in (retained, getattr(process, "_runtime_custody_broker", None)):
+        if owner is None:
+            continue
+        try:
+            owner.close()
+        except BaseException as error:
+            if primary is None:
+                primary = error
+            else:
+                errors = getattr(primary, "native_release_errors", ())
+                primary.native_release_errors = (*errors, error)
+                primary.add_note("Additional Runtime child release failed: " + str(error))
+    if primary is not None:
+        raise primary
+
+
 def _authoring_profile(source: SourceProfile) -> str:
     """Resolve the trusted provider profile for either Runtime launch route."""
     profile = {"astrid": "astrid"}.get(source.profile)
@@ -484,7 +524,12 @@ class LocalRuntimeBoundary:
         process._runtime_boundary_sole_reaper = True
         process._runtime_custody_broker = broker
         self._process = process
+        from runtime_protocol.local_execution_supervisor import RetainedProcess
+        retained = RetainedProcess(process)
+        process._runtime_retained_process = retained
+        process._runtime_native_reap_guard = retained.guard
         try:
+            broker.bind_original_child(process, reap_guard=retained.guard)
             broker.wait_until_sealed()
         except CustodyError as exc:
             raise RuntimeCustodyLaunchUncertain(
@@ -497,7 +542,11 @@ class LocalRuntimeBoundary:
         if self._process is not None:
             previous = self._process
             guard = getattr(previous, "_runtime_native_reap_guard", None)
-            if guard is not None:
+            if sys.platform == "darwin":
+                if _poll_runtime_child(previous) is None:
+                    raise BootstrapError("runtime boundary already owns a live daemon")
+                _close_runtime_child(previous)
+            elif guard is not None:
                 with guard:
                     if not platform.tree_exited(previous):
                         raise BootstrapError("runtime boundary already owns a live daemon")
@@ -650,7 +699,9 @@ class LocalRuntimeBoundary:
         while time.monotonic() < deadline:
             cancellation.check()
             guard = getattr(process, "_runtime_native_reap_guard", None)
-            if guard is not None:
+            if sys.platform == "darwin":
+                exited = _poll_runtime_child(process) is not None
+            elif guard is not None:
                 with guard:
                     exited = platform.tree_exited(process)
             else:
@@ -936,7 +987,8 @@ class LocalRuntimeBoundary:
                 return
             if not getattr(process, "_runtime_boundary_sole_reaper", False):
                 raise CustodyError("Runtime child has no authoritative sole-reaper ownership")
-            if process.poll() is not None:
+            if _poll_runtime_child(process) is not None:
+                _close_runtime_child(process)
                 return
             if not isinstance(broker, RoleBoundCustodyBroker):
                 raise CustodyError("Runtime child has no registered kernel custody")
@@ -949,33 +1001,44 @@ class LocalRuntimeBoundary:
                 close_authority_scope(broker.authority_scope_root, deadline=deadline)
             signal_owned = broker.signal_failed_admission if broker.error is not None else broker.signal
             for signum, timeout in ((platform.TERM, grace), (platform.KILL, 2.0)):
-                if process.poll() is not None:
+                if _poll_runtime_child(process) is not None:
+                    _close_runtime_child(process)
                     return
                 try:
                     signal_owned(signum, expected_pid=process.pid)
                 except CustodyError:
                     # Only the retained, reaped direct-child handle proves this exit race.
-                    if process.poll() is not None:
+                    if _poll_runtime_child(process) is not None:
+                        _close_runtime_child(process)
                         return
                     raise
                 try:
-                    process.wait(timeout=timeout)
+                    _wait_runtime_child(process, timeout)
+                    _close_runtime_child(process)
                     return
                 except subprocess.TimeoutExpired:
                     continue
             raise CustodyError("Runtime child remains alive after bounded kernel-custody cleanup")
-        except (CustodyError, process_binding.ProcessBindingError, OSError) as exc:
+        except BaseException as exc:
+            if sys.platform != "darwin" and not isinstance(
+                    exc, (CustodyError, process_binding.ProcessBindingError, OSError)):
+                raise
             failure = BootstrapError(f"Runtime cleanup remains uncertain: {exc}")
+            if exc is not primary:
+                failure.__cause__ = exc
             process._runtime_cleanup_error = failure
             if primary is not None:
                 raise primary.with_traceback(primary.__traceback__) from failure
+            if not isinstance(exc, Exception):
+                exc.add_note(str(failure))
+                raise
             raise failure from exc
 
     def stop(self, **_kwargs):
         process = self._process
         if process is not None:
             anchor = getattr(process, "_runtime_owner_released_anchor", None)
-            if anchor is not None and process.poll() is None:
+            if anchor is not None and _poll_runtime_child(process) is None:
                 broker = self._process._runtime_custody_broker
                 ack = self._commit_owner_transition(
                     broker.role_authority, kind="claim", actor=broker.cleanup_actor,

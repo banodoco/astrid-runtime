@@ -428,6 +428,8 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
                     launch_verifier=verifier, verified_launch=verified)
                 observer_parent = None
                 self._active = handle  # Before birth/seal/readiness can fail.
+                if sys.platform == "darwin":
+                    broker.bind_original_child(process, reap_guard=retained.guard)
                 for channel in (control_child, activation_child, binding_child):
                     channel.close()
                 close_observer(observer_child); observer_child = None
@@ -495,6 +497,19 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
             if handle.retained.poll() is None:
                 handle.broker.signal(runtime_platform.TERM, expected_pid=handle.worker.pid)
             handle.retained.wait(max(1.0, self.cleanup_timeout_seconds))
+            if sys.platform == "darwin":
+                primary = None
+                for owner in (handle.retained, handle.broker):
+                    try:
+                        owner.close()
+                    except BaseException as error:
+                        if primary is None:
+                            primary = error
+                        else:
+                            primary.native_release_error = error
+                            primary.add_note("Additional host custody release failed: " + str(error))
+                if primary is not None:
+                    raise primary
             with handle.cleanup_resolution_lock:
                 if handle.cleanup_abandoned:
                     raise ConflictError("host-only cleanup exceeded terminal shutdown custody")
@@ -545,6 +560,8 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
                 handle = _PreparedWorker(process, "", parent, {}, Path(profile.engine_launch["session_root"]) / "config.json",
                     relay=True, retained=retained, broker=broker, owner_epoch=epoch, custody_scope=str(scope))
                 self._active = handle
+                if sys.platform == "darwin":
+                    broker.bind_original_child(process, reap_guard=retained.guard)
                 child.close()
                 parent.settimeout(self.timeout_seconds)
                 broker.wait_until_sealed()
@@ -589,6 +606,19 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
             except RetainedWaitTimeout:
                 handle.broker.signal(runtime_platform.KILL, expected_pid=handle.worker.pid)
                 handle.retained.wait(max(1.0, self.cleanup_timeout_seconds))
+        if sys.platform == "darwin":
+            primary = None
+            for owner in (handle.retained, handle.broker):
+                try:
+                    owner.close()
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        primary.native_release_error = error
+                        primary.add_note("Additional relay custody release failed: " + str(error))
+            if primary is not None:
+                raise primary
         with handle.cleanup_resolution_lock:
             if handle.cleanup_abandoned:
                 raise ConflictError("relay cleanup exceeded terminal shutdown custody")

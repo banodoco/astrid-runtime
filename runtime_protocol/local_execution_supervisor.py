@@ -986,6 +986,14 @@ class RetainedProcess:
                 raise RetainedWaitTimeout("retained child exit remains unresolved")
             time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
 
+    def close(self):
+        """Release the actor only after this sole waiter proved the child's exit."""
+        with self.guard:
+            if self.wait_ownership_lost or self.exit_code is None:
+                raise RelayError("retained child exit remains unresolved")
+            if self.actor is not None:
+                self.actor.close()
+
 
 def selected_host_argv(config, preparation, *, activation_fd, host_control_fd, timeout):
     """Preserve the admitted GenericHost two-descriptor launch projection."""
@@ -1014,6 +1022,7 @@ class NativeHostSession:
     """Park one GenericHost and retain its capability before any RPC."""
 
     def __init__(self, preparation, config, *, timeout=120.0, launch_verifier=None):
+        import sys
         if os.name == "nt":
             raise RelayError("local execution descriptor transport is unavailable on Windows")
         import subprocess
@@ -1073,6 +1082,8 @@ class NativeHostSession:
                 pass_fds=(control_child.fileno(), activation_child.fileno(), *((self.binding_file.fileno(),) if self.binding_file is not None else ()), observer_write_fd))
             # Publish the exact owned child before fallible sealing/binding.
             self.retained = RetainedProcess(child)
+            if sys.platform == "darwin":
+                self.broker.bind_original_child(child, reap_guard=self.retained.guard)
             self.observer_read_fd = observer_read_fd
             observer_read_fd = None
             close_observer(observer_write_fd)
@@ -1168,6 +1179,7 @@ class NativeHostSession:
         return json.loads(canonical_json(expected_ack))
 
     def reap_host(self):
+        import sys
         if self.retained is None:
             return None
         result = self.retained.poll()
@@ -1178,6 +1190,19 @@ class NativeHostSession:
             except RetainedWaitTimeout:
                 self.broker.signal(runtime_platform.KILL, expected_pid=self.retained.child.pid)
                 result = self.retained.wait(min(self.timeout, 5.0))
+        if sys.platform == "darwin":
+            primary = None
+            for owner in (self.retained, self.broker):
+                try:
+                    owner.close()
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        primary.native_release_error = error
+                        primary.add_note("Additional host custody release failed: " + str(error))
+            if primary is not None:
+                raise primary
         self.control.close()
         self.activation.close()
         from .render_observer import close_observer
