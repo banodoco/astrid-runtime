@@ -147,6 +147,8 @@ class PeerHandle:
         self._access = access
         self._handle = handle
         self._lock = threading.RLock()
+        self._close_state = "open"
+        self._close_error = None
 
     @property
     def token(self):
@@ -165,6 +167,8 @@ class PeerHandle:
         return self._access
 
     def _verify(self, expected=None):
+        if self._close_state in ("closing", "failed"):
+            raise WindowsBindingError("Windows retained process close disposition is unresolved") from self._close_error
         if self._handle is None:
             raise WindowsBindingError("Windows retained process authority is closed")
         if expected is not None and identity(expected) != self._identity:
@@ -202,9 +206,24 @@ class PeerHandle:
 
     def close(self):
         with self._lock:
-            handle, self._handle = self._handle, None
-            if handle is not None:
-                _close_process(handle)
+            if self._close_state in ("closing", "failed"):
+                raise WindowsBindingError("Windows retained process close disposition is unresolved") from self._close_error
+            if self._handle is None:
+                return
+            # An exception does not prove whether CloseHandle consumed the
+            # value; Windows can already have recycled it. Keep the value and
+            # error as an unresolved disposition, never as reusable authority.
+            # Mark closing before the call so even same-thread reentry cannot
+            # verify, duplicate, signal or retry it while the RLock is held.
+            self._close_state = "closing"
+            try:
+                _close_process(self._handle)
+            except BaseException as exc:
+                self._close_error = exc
+                self._close_state = "failed"
+                raise
+            self._handle = None
+            self._close_state = "closed"
 
     def __enter__(self):
         try:

@@ -193,6 +193,147 @@ def test_windows_failed_context_entry_closes_retained_handle(handles):
     assert retained._handle is None and handles.closed.count(captured) == 1
 
 
+@pytest.mark.parametrize("outcome", ["still-open", "consumed", "recycled"])
+@pytest.mark.parametrize("error_type", [windows.WindowsBindingError, OSError, KeyboardInterrupt])
+def test_windows_failed_close_keeps_disposition_without_retry(monkeypatch, outcome, error_type):
+    # These are synthetic handles only. Either native outcome must leave the
+    # wrapper unable to use the old integer, even if it now names another object.
+    captured = 701
+    original, replacement = object(), object()
+    state = {"object": original}
+    attempts, uses = [], []
+    failure = error_type("injected uncertain CloseHandle outcome")
+    retained = windows.PeerHandle(captured, PEER, windows._ACTION_ACCESS)
+
+    def close(handle):
+        attempts.append(handle)
+        assert handle == captured
+        if outcome == "consumed":
+            state["object"] = None
+        elif outcome == "recycled":
+            state["object"] = replacement
+        raise failure
+
+    def unexpected(*args, **kwargs):
+        uses.append((args, kwargs))
+        pytest.fail("uncertain handle was used as native authority")
+
+    monkeypatch.setattr(windows, "_close_process", close)
+    for name in ("_open_process", "_handle_identity", "_duplicate_process", "_terminate_process"):
+        monkeypatch.setattr(windows, name, unexpected)
+    with pytest.raises(error_type) as first:
+        retained.close()
+    assert first.value is failure
+    assert retained._handle == captured  # Diagnostic disposition, never retry authority.
+    assert retained._close_state == "failed" and retained._close_error is failure
+    assert retained.identity == PEER
+    expected_object = original if outcome == "still-open" else replacement if outcome == "recycled" else None
+    assert state["object"] is expected_object
+
+    for operation in (retained.close, retained.verify, retained._duplicate,
+                      lambda: retained.signal(platform.TERM),
+                      lambda: windows.signal(retained.token["words"], platform.KILL, authority=retained),
+                      retained.__enter__, lambda: retained.__exit__(None, None, None)):
+        with pytest.raises(windows.WindowsBindingError, match="close disposition is unresolved") as repeat:
+            operation()
+        assert repeat.value.__cause__ is failure
+    assert attempts == [captured] and uses == []
+    assert state["object"] is expected_object
+    assert retained._close_error is failure and retained._handle == captured
+
+
+def test_windows_close_blocks_reentrant_use_before_native_outcome(monkeypatch):
+    captured = 702
+    retained = windows.PeerHandle(captured, PEER, windows._ACTION_ACCESS)
+    failure = windows.WindowsBindingError("injected close failure")
+    attempts = []
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("close-in-progress handle was used")
+
+    def close(handle):
+        attempts.append(handle)
+        assert retained._close_state == "closing" and retained._handle == captured
+        # RLock permits same-thread reentry; the close state must still refuse it.
+        for operation in (retained.close, retained.verify, retained._duplicate,
+                          lambda: retained.signal(platform.TERM)):
+            with pytest.raises(windows.WindowsBindingError, match="close disposition is unresolved"):
+                operation()
+        raise failure
+
+    monkeypatch.setattr(windows, "_close_process", close)
+    for name in ("_handle_identity", "_duplicate_process", "_terminate_process"):
+        monkeypatch.setattr(windows, name, unexpected)
+    with pytest.raises(windows.WindowsBindingError) as caught:
+        retained.close()
+    assert caught.value is failure and attempts == [captured]
+    assert retained._close_state == "failed" and retained._close_error is failure
+
+
+@pytest.mark.parametrize("phase", ["entry", "exit"])
+def test_windows_context_cleanup_failure_preserves_primary_error(monkeypatch, phase):
+    captured = 703
+    retained = windows.PeerHandle(captured, PEER, windows._ACTION_ACCESS)
+    primary = windows.WindowsBindingError("original verification failure") if phase == "entry" else RuntimeError("body failure")
+    cleanup = windows.WindowsBindingError("native release outcome unresolved")
+    attempts = []
+
+    def read(handle):
+        assert handle == captured
+        if phase == "entry":
+            raise primary
+        return dict(PEER)
+
+    def close(handle):
+        attempts.append(handle)
+        raise cleanup
+
+    monkeypatch.setattr(windows, "_handle_identity", read)
+    monkeypatch.setattr(windows, "_close_process", close)
+    with pytest.raises(windows.WindowsBindingError) as caught:
+        with retained:
+            assert phase == "exit"
+            raise primary
+    assert caught.value is cleanup and cleanup.__context__ is primary
+    assert retained._close_error is cleanup and retained._close_state == "failed"
+    with pytest.raises(windows.WindowsBindingError, match="close disposition is unresolved") as repeat:
+        retained.close()
+    assert repeat.value.__cause__ is cleanup and cleanup.__context__ is primary
+    assert attempts == [captured] and retained._handle == captured
+
+
+def test_windows_failed_channel_pin_close_still_closes_transport_without_rebinding(monkeypatch):
+    captured = 704
+    retained = windows.PeerHandle(captured, PEER, windows._ACTION_ACCESS)
+    channel = Channel()
+    failure = windows.WindowsBindingError("injected channel-pin close failure")
+    attempts = []
+
+    def close(handle):
+        attempts.append(handle)
+        raise failure
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("failed channel pin was reopened or reused")
+
+    monkeypatch.setattr(windows, "_close_process", close)
+    for name in ("_open_process", "_handle_identity", "_duplicate_process", "_terminate_process"):
+        monkeypatch.setattr(windows, name, unexpected)
+    monkeypatch.setitem(windows._pins, channel, (retained, (channel.local, channel.remote)))
+    with pytest.raises(windows.WindowsBindingError) as first:
+        windows._close_channel(channel)
+    assert first.value is failure and channel.closed
+    assert windows._pins[channel][0] is retained
+    for operation in (lambda: windows._close_channel(channel),
+                      lambda: windows.pin_peer(channel, PEER),
+                      lambda: windows.retain_peer(channel, expected=PEER)):
+        with pytest.raises(windows.WindowsBindingError, match="close disposition is unresolved") as repeat:
+            operation()
+        assert repeat.value.__cause__ is failure
+    assert attempts == [captured]
+    assert retained._close_state == "failed" and retained._handle == captured
+
+
 def test_windows_close_is_serialized_with_verification_and_termination(handles, monkeypatch):
     channel = Channel()
     windows.pin_peer(channel, PEER)

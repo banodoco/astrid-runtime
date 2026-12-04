@@ -277,7 +277,7 @@ def _mock_windows_role_broker(monkeypatch, *, failure="token", capture_error=Non
             self.closed = True
 
     peer = RetainedPeer()
-    events, captures, cleanup = [], [], []
+    events, captures, cleanup, provider_calls = [], [], [], []
     # Use the actual weakrefable broker type, with the constructor's initial
     # authority state, without opening a native listener or starting a thread.
     broker = custody.RoleBoundCustodyBroker.__new__(custody.RoleBoundCustodyBroker)
@@ -302,13 +302,21 @@ def _mock_windows_role_broker(monkeypatch, *, failure="token", capture_error=Non
         assert expected is None
         assert windows.verify_peer(channel) == peer.identity
         captures.append(channel)
-        if capture_error is not None:
-            raise capture_error
         if provider == "mock":
+            if capture_error is not None:
+                raise capture_error
             return peer
         # Keep #132's real provider exercise alongside Round D's explicit
         # retained-peer double. Only kernel operations are injected by
         # native_peer; the dispatcher and Windows capture/duplicate stay real.
+        provider_calls.append("retain_peer")
+        if capture_error is not None:
+            def refuse_duplicate(handle, *, access=None):
+                provider_calls.append("duplicate")
+                raise capture_error
+            with monkeypatch.context() as native:
+                native.setattr(windows, "_duplicate_process", refuse_duplicate)
+                return native_retain_peer(channel, expected=expected)
         retained = native_retain_peer(channel, expected=expected)
         retained.verifications = []
         retained.closed = False
@@ -332,7 +340,8 @@ def _mock_windows_role_broker(monkeypatch, *, failure="token", capture_error=Non
     # Both variants are portable fixtures, never native Windows qualification.
     monkeypatch.setattr(windows, "retain_peer", retain_peer)
     case = SimpleNamespace(broker=broker, selected=selected, rogue=rogue, child=child,
-                           peer=peer, token=token, events=events, captures=captures, cleanup=cleanup)
+                           peer=peer, token=token, events=events, captures=captures, cleanup=cleanup,
+                           provider_calls=provider_calls)
     return case
 
 
@@ -414,6 +423,67 @@ def test_windows_role_broker_retained_identity_mismatch_closes_admission(native_
     finally:
         broker.close()
     assert case.peer.close_calls == 1 and case.cleanup[-1] == "actor"
+
+
+@pytest.mark.parametrize("failure", ["token", "lineage"])
+def test_windows_role_broker_windows_provider_capture_refusal_closes_admission(native_peer, monkeypatch, failure):
+    refusal = windows.WindowsBindingError("injected Windows duplicate capture denied")
+    case = _mock_windows_role_broker(monkeypatch, provider="windows", failure=failure, capture_error=refusal)
+    broker = case.broker
+    try:
+        broker._serve()
+        assert isinstance(broker.error, process_binding.ProcessBindingError)
+        assert broker.error.__cause__ is refusal
+        assert case.provider_calls == ["retain_peer", "duplicate"]
+        assert broker.state == "accepting" and case.events == []
+        assert broker.registration is None and broker.ack is None
+        assert case.captures == [case.child]
+        assert broker._native_peer is None and broker._close_native_peer is None
+        assert not broker._post_exec_authority_validated
+        assert case.peer.verifications == [] and case.peer.close_calls == 0
+        assert case.child.sent == b"\x01"  # Transport ACK only; capture never admitted registration.
+        assert case.rogue.closed and not case.rogue.sent and case.child.closed and broker._ready.is_set()
+        assert broker.listener.used and broker.listener.socket.closed
+        assert case.cleanup == ["unlink", "rmdir", "scope"]
+    finally:
+        broker.close()
+        # Channel is a portable fixture; release its original authentication
+        # pin explicitly, as the native BoundSocket close does on Windows.
+        windows._close_channel_pin(case.child)
+    assert case.cleanup[-1] == "actor"
+    assert windows._pins[case.child][0]._handle is None
+
+
+@pytest.mark.parametrize("field,value", [("pid", 53), ("uid", 18), ("birth_id", "windows-creation:999")])
+def test_windows_role_broker_windows_provider_identity_mismatch_closes_admission(native_peer, monkeypatch, field, value):
+    from astrid_runtime import custody_broker as custody
+    case = _mock_windows_role_broker(monkeypatch, provider="windows")
+    broker = case.broker
+    changed = {**case.selected, field: value}
+    broker.identity_provider = lambda pid: dict(changed)
+    try:
+        broker._serve()
+        assert isinstance(broker.error, custody.CustodyError)
+        assert isinstance(broker.error.__cause__, windows.WindowsBindingError)
+        assert str(broker.error) == "Windows retained process differs from expected incarnation"
+        assert case.provider_calls == ["retain_peer"]
+        assert isinstance(case.peer, windows.PeerHandle) and broker._native_peer is case.peer
+        assert broker.state == "accepting" and case.events == []
+        assert broker.registration is None and broker.ack is None
+        assert case.captures == [case.child]
+        assert case.peer.verifications == [None, windows.identity(changed)]
+        assert case.peer.closed and case.peer.close_calls == 1 and case.peer._handle is None
+        assert case.peer._close_state == "closed"
+        assert not broker._close_native_peer.alive and not broker._post_exec_authority_validated
+        assert case.child.sent == b"\x01"
+        assert case.rogue.closed and not case.rogue.sent and case.child.closed and broker._ready.is_set()
+        assert broker.listener.used and broker.listener.socket.closed
+        assert case.cleanup == ["unlink", "rmdir", "scope"]
+    finally:
+        broker.close()
+        windows._close_channel_pin(case.child)
+    assert case.peer.close_calls == 1 and case.cleanup[-1] == "actor"
+    assert windows._pins[case.child][0]._handle is None
 
 
 class SharedSocket:
