@@ -280,10 +280,17 @@ def retained_diagnostics(tmp_path, monkeypatch):
         preparation={"version": "runtime.local-execution-preparation/v1", "operation_id": "op",
                      "channel_id": "ch", "owner_epoch": "epoch"},
         broker=SimpleNamespace(signal=lambda *a, **k: events.append("signal"),
+                               close=lambda: None,
                                role_authority=SimpleNamespace(reference=lambda: {"unit": "reference"})),
         launch_verifier=SimpleNamespace(verify_child=lambda *a, **k: None), verified_launch=object())
     preparer._active = handle
-    retained.wait = lambda timeout: events.append("reap")
+    def wait(timeout):
+        events.append("reap")
+        # This successful synthetic owned wait must publish the same exit facts
+        # as RetainedProcess.wait before the real close path can release custody.
+        retained.exit_code = child.returncode = 0
+        return 0
+    retained.wait = wait
     requests = []
     monkeypatch.setattr(composition, "_frame_send", lambda channel, request: (requests.append(request), events.append("request")))
 
