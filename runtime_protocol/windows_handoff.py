@@ -142,13 +142,20 @@ class PeerHandle:
     """
 
     def __init__(self, handle, observed, access):
-        self._identity = identity(observed)
-        self._words = tuple(_identity_token(observed)["words"])
+        self._identity = None
+        self._words = None
         self._access = access
         self._handle = handle
         self._lock = threading.RLock()
         self._close_state = "open"
         self._close_error = None
+        self._close_disposition = None
+        # Acquisition paths allocate an unbound owner before asking Windows
+        # for a handle. It cannot verify or act until binding succeeds.
+        if handle is None and observed is None:
+            return
+        self._identity = identity(observed)
+        self._words = tuple(_identity_token(observed)["words"])
 
     @property
     def token(self):
@@ -168,7 +175,12 @@ class PeerHandle:
 
     def _verify(self, expected=None):
         if self._close_state in ("closing", "failed"):
-            raise WindowsBindingError("Windows retained process close disposition is unresolved") from self._close_error
+            error = WindowsBindingError("Windows retained process close disposition is unresolved")
+            error.unresolved_disposition = self._close_disposition
+            error.unresolved_owner = self
+            raise error from self._close_error
+        if self._identity is None or self._words is None:
+            raise WindowsBindingError("Windows retained process authority is not bound")
         if self._handle is None:
             raise WindowsBindingError("Windows retained process authority is closed")
         if expected is not None and identity(expected) != self._identity:
@@ -184,13 +196,15 @@ class PeerHandle:
     def _duplicate(self, expected=None):
         with self._lock:
             self._verify(expected)
-            handle = _duplicate_process(self._handle)
+            duplicate = PeerHandle(None, None, self._access)
             try:
-                duplicate = PeerHandle(handle, self._identity, self._access)
+                duplicate._handle = _duplicate_process(self._handle)
+                duplicate._identity = identity(self._identity)
+                duplicate._words = tuple(_identity_token(self._identity)["words"])
                 duplicate.verify(expected)
                 return duplicate
-            except BaseException:
-                _close_process(handle)
+            except BaseException as primary:
+                duplicate.close(primary_error=primary, operation="PeerHandle._duplicate")
                 raise
 
     def signal(self, signum):
@@ -204,10 +218,13 @@ class PeerHandle:
             # retained-handle guarantee. Completion is asynchronous.
             _terminate_process(self._handle)
 
-    def close(self):
+    def close(self, *, primary_error=None, operation="PeerHandle.close"):
         with self._lock:
             if self._close_state in ("closing", "failed"):
-                raise WindowsBindingError("Windows retained process close disposition is unresolved") from self._close_error
+                error = WindowsBindingError("Windows retained process close disposition is unresolved")
+                error.unresolved_disposition = self._close_disposition
+                error.unresolved_owner = self
+                raise error from self._close_error
             if self._handle is None:
                 return
             # An exception does not prove whether CloseHandle consumed the
@@ -216,12 +233,53 @@ class PeerHandle:
             # Mark closing before the call so even same-thread reentry cannot
             # verify, duplicate, signal or retry it while the RLock is held.
             self._close_state = "closing"
+            cleanup_error = None
             try:
                 _close_process(self._handle)
             except BaseException as exc:
                 self._close_error = exc
                 self._close_state = "failed"
-                raise
+                cleanup_error = exc
+            if cleanup_error is not None:
+                from types import MappingProxyType
+
+                # This evidence lives only as long as its error owner. A
+                # possible native leak is accepted for the bounded R17 slice;
+                # durable disposition is astrid-dev#2851, not a retry here.
+                self._close_disposition = MappingProxyType({
+                    "operation": operation, "handle_value": self._handle,
+                    "access": self._access, "state": "unresolved",
+                    "close_attempts": 1, "release_confirmed": False,
+                    "retry_allowed": False, "possible_leak": True,
+                })
+                cleanup_error.unresolved_disposition = self._close_disposition
+                cleanup_error.unresolved_owner = self
+                if primary_error is None:
+                    raise cleanup_error
+                if not isinstance(primary_error, Exception):
+                    error = primary_error
+                elif not isinstance(cleanup_error, Exception):
+                    error = cleanup_error
+                else:
+                    error = WindowsBindingError(
+                        "Windows acquisition failed and close disposition is unresolved; possible handle leak"
+                    )
+                error.primary_error = primary_error
+                error.cleanup_error = cleanup_error
+                error.unresolved_disposition = self._close_disposition
+                error.unresolved_owner = self
+                if error is primary_error or error is cleanup_error:
+                    # Preserve cancellation identity/type and any existing
+                    # cause; do not make a causal group containing itself.
+                    error.add_note(
+                        "Windows acquisition and cleanup both failed; primary_error and cleanup_error are retained; "
+                        f"primary={type(primary_error).__name__}: {primary_error}; "
+                        f"cleanup={type(cleanup_error).__name__}: {cleanup_error}; possible handle leak, no retry"
+                    )
+                    raise error
+                raise error from ExceptionGroup(
+                    "Windows acquisition and cleanup failures", [primary_error, cleanup_error]
+                )
             self._handle = None
             self._close_state = "closed"
 
@@ -368,18 +426,20 @@ def tcp_peer_from_table(table, local, remote):
 def _capture_peer(channel, expected=None):
     endpoints = _endpoints(channel)
     pid = tcp_peer_pid(channel)
-    handle, access = _open_process(pid)
+    peer = PeerHandle(None, None, 0)
     try:
-        observed = _handle_identity(handle)
+        peer._handle, peer._access = _open_process(pid)
+        observed = _handle_identity(peer._handle)
         if observed["pid"] != pid or observed["uid"] != platform.current_user():
             raise WindowsBindingError("handoff transfer peer incarnation is invalid")
-        peer = PeerHandle(handle, observed, access)
+        peer._identity = identity(observed)
+        peer._words = tuple(_identity_token(observed)["words"])
         if tcp_peer_pid(channel) != pid or _endpoints(channel) != endpoints:
             raise WindowsBindingError("handoff peer process incarnation changed")
         peer.verify(expected)
         return peer, endpoints
-    except BaseException:
-        _close_process(handle)
+    except BaseException as primary:
+        peer.close(primary_error=primary, operation="_capture_peer")
         raise
 
 
@@ -470,16 +530,18 @@ def retain_child(child, *, reap_guard, expected=None):
         original = getattr(child, "_handle", None)
         if original is None:
             raise WindowsBindingError("Windows child has no retained process handle")
-        handle = _duplicate_process(original, access=_ACTION_ACCESS)
+        retained = PeerHandle(None, None, _ACTION_ACCESS)
         try:
-            observed = _handle_identity(handle)
+            retained._handle = _duplicate_process(original, access=_ACTION_ACCESS)
+            observed = _handle_identity(retained._handle)
             if observed["pid"] != child.pid or observed["uid"] != platform.current_user():
                 raise WindowsBindingError("Windows retained child incarnation changed")
-            retained = PeerHandle(handle, observed, _ACTION_ACCESS)
+            retained._identity = identity(observed)
+            retained._words = tuple(_identity_token(observed)["words"])
             retained.verify(expected)
             return retained
-        except BaseException:
-            _close_process(handle)
+        except BaseException as primary:
+            retained.close(primary_error=primary, operation="retain_child")
             raise
 
 
@@ -571,13 +633,43 @@ class Listener:
                     self.used = True
                 channel.settimeout(self.timeout)
                 return channel
-            except (ConflictError, OSError):
-                # A local connection is not admission. Keep the capability for
-                # the selected child, with no new budget for rejected peers.
-                _close_channel(channel)
-            except BaseException:
-                _close_channel(channel)
-                raise
+            except BaseException as primary:
+                cleanup_error = None
+                try:
+                    _close_channel(channel)
+                except BaseException as exc:
+                    cleanup_error = exc
+                if cleanup_error is not None:
+                    if not isinstance(primary, Exception):
+                        error = primary
+                    elif not isinstance(cleanup_error, Exception):
+                        error = cleanup_error
+                    else:
+                        error = WindowsBindingError("Windows admission and transport cleanup both failed")
+                    # Separate fields keep an earlier acquisition/close pair
+                    # intact when the selected error is a cancellation.
+                    error.transport_primary_error = primary
+                    error.transport_cleanup_error = cleanup_error
+                    error.unresolved_disposition = (
+                        getattr(primary, "unresolved_disposition", None)
+                        or getattr(cleanup_error, "unresolved_disposition", None)
+                    )
+                    if error is primary or error is cleanup_error:
+                        error.add_note(
+                            "Windows admission and transport cleanup both failed; "
+                            "transport_primary_error and transport_cleanup_error are retained; "
+                            f"primary={type(primary).__name__}: {primary}; "
+                            f"cleanup={type(cleanup_error).__name__}: {cleanup_error}"
+                        )
+                        raise error
+                    raise error from ExceptionGroup(
+                        "Windows admission and transport cleanup failures", [primary, cleanup_error]
+                    )
+                if (getattr(primary, "unresolved_disposition", None) is not None
+                        or not isinstance(primary, (ConflictError, OSError))):
+                    raise
+                # Ordinary rejected peers do not consume the capability or
+                # reset its budget. An unresolved close above is terminal.
 
     def accept_child(self, parent, *, deadline=None):
         def select(observed):

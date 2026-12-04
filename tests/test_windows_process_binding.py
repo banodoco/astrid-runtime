@@ -334,6 +334,498 @@ def test_windows_failed_channel_pin_close_still_closes_transport_without_rebindi
     assert retained._close_state == "failed" and retained._handle == captured
 
 
+@pytest.fixture
+def provisional_case(monkeypatch):
+    # Separate synthetic registries deliberately retain uncertain outcomes;
+    # the existing handles fixture's no-leak assertion stays unchanged.
+    children, cases = [], []
+
+    def make(path, phase, outcome="success", *, primary_type=windows.WindowsBindingError,
+             cleanup_type=windows.WindowsBindingError, dispatch=False):
+        from runtime_protocol import process_binding
+
+        original_handle, captured = 801, 802
+        original, acquired, replacement = object(), object(), object()
+        primary = primary_type("injected provisional validation failure")
+        cleanup = cleanup_type("injected uncertain provisional close")
+        primary_cause, cleanup_cause = RuntimeError("primary cause"), OSError("native close cause")
+        primary.__cause__, cleanup.__cause__ = primary_cause, cleanup_cause
+        registry = {} if path == "capture" else {original_handle: original}
+        case = SimpleNamespace(path=path, phase=phase, outcome=outcome, captured=captured,
+                               original_handle=original_handle, original=original,
+                               acquired=acquired, replacement=replacement, registry=registry,
+                               primary=primary, cleanup=cleanup, primary_cause=primary_cause,
+                               cleanup_cause=cleanup_cause, owners=[], attempts=[], reads=[],
+                               acquisitions=[], terminations=[], guard_depth=0, child=None,
+                               acquiring=False)
+        source = windows.PeerHandle(original_handle, PEER, windows._ACTION_ACCESS) if path == "duplicate" else None
+        case.source = source
+        initialize = windows.PeerHandle.__init__
+
+        def initialize_owner(owner, handle, observed, access):
+            initialize(owner, handle, observed, access)
+            case.owners.append(owner)
+
+        monkeypatch.setattr(windows.PeerHandle, "__init__", initialize_owner)
+
+        class Guard:
+            def __enter__(self):
+                case.guard_depth += 1
+            def __exit__(self, *_exc):
+                case.guard_depth -= 1
+
+        guard = Guard()
+
+        def acquire(kind, value, access=None):
+            assert len(case.owners) == 1
+            owner = case.owners[0]
+            assert owner._handle is None and owner._identity is None and owner._words is None
+            # The owner exists before acquisition, but cannot yet act.
+            for operation in (owner.verify, owner._duplicate, lambda: owner.signal(platform.TERM)):
+                with pytest.raises(windows.WindowsBindingError, match="not bound"):
+                    operation()
+            if path == "child":
+                assert case.guard_depth == 1 and access == windows._ACTION_ACCESS
+            elif kind == "duplicate":
+                assert access is None
+            assert value == (PEER["pid"] if kind == "open" else original_handle)
+            case.acquisitions.append((kind, value, access))
+            if phase == "acquire":
+                raise primary
+            registry[captured] = acquired
+            return captured
+
+        def opened(pid):
+            assert path == "capture", "provisional authority reopened by PID"
+            return acquire("open", pid), windows._ACTION_ACCESS
+
+        def duplicate(handle, *, access=None):
+            assert path != "capture"
+            return acquire("duplicate", handle, access)
+
+        def read(handle):
+            assert handle in registry, "queried consumed or recycled authority"
+            case.reads.append(handle)
+            if handle == original_handle:
+                assert registry[handle] is original
+                if phase == "source":
+                    raise primary
+                return dict(PEER)
+            if path == "child" and case.acquiring:
+                assert case.guard_depth == 1
+            assert handle == captured and registry[handle] is acquired
+            assert case.owners[0]._handle == captured
+            if phase == "identity" or (phase == "verify" and (
+                    path == "duplicate" or case.reads.count(captured) == 2)):
+                raise primary
+            return dict(PEER)
+
+        def close(handle):
+            assert handle == captured, "closed the source pin or Popen handle"
+            if path == "child" and case.acquiring:
+                assert case.guard_depth == 1
+            assert case.owners[0]._close_state == "closing"
+            case.attempts.append(handle)
+            assert len(case.attempts) == 1, "retried an uncertain numeric handle"
+            if outcome in ("success", "consumed"):
+                registry.pop(handle)
+            elif outcome == "recycled":
+                registry[handle] = replacement
+            if outcome != "success":
+                raise cleanup
+
+        def terminate(handle):
+            case.terminations.append(handle)
+            pytest.fail("provisional or failed owner terminated a process")
+
+        monkeypatch.setattr(windows, "_open_process", opened)
+        monkeypatch.setattr(windows, "_duplicate_process", duplicate)
+        monkeypatch.setattr(windows, "_handle_identity", read)
+        monkeypatch.setattr(windows, "_close_process", close)
+        monkeypatch.setattr(windows, "_terminate_process", terminate)
+        monkeypatch.setattr(windows, "tcp_peer_pid", lambda channel: PEER["pid"])
+        monkeypatch.setattr(platform, "current_user", lambda: PEER["uid"])
+        monkeypatch.setattr(platform, "process_identity", lambda *args: pytest.fail("provisional owner reopened a PID"))
+        if phase == "token":
+            def token(observed):
+                assert case.owners[0]._handle == captured
+                assert case.owners[0]._words is None
+                raise primary
+            monkeypatch.setattr(windows, "_identity_token", token)
+        if path == "capture":
+            assert not dispatch
+            case.invoke = lambda: windows._capture_peer(Channel(), PEER)[0]
+        elif path == "duplicate":
+            channel = Channel()
+            if dispatch:
+                monkeypatch.setattr(process_binding, "_platform", lambda: "win32")
+                monkeypatch.setitem(windows._pins, channel, (source, (channel.local, channel.remote)))
+                case.invoke = lambda: process_binding.retain_peer(channel, expected=PEER)
+            else:
+                case.invoke = lambda: source._duplicate(PEER)
+        else:
+            assert path == "child"
+            # A genuine Popen instance without invoking Popen.__init__ or
+            # starting a process. Teardown disables destructor work on all OSes.
+            child = subprocess.Popen.__new__(subprocess.Popen)
+            child._child_created = False
+            children.append(child)
+            child.pid, child._handle, child.returncode = PEER["pid"], original_handle, 0
+            child._child_created = True
+            case.child = child
+            if dispatch:
+                monkeypatch.setattr(process_binding, "_platform", lambda: "win32")
+            provider = process_binding if dispatch else windows
+            case.invoke = lambda: provider.retain_child(child, reap_guard=guard, expected=PEER)
+        operation = case.invoke
+
+        def invoke():
+            case.acquiring = True
+            try:
+                return operation()
+            finally:
+                case.acquiring = False
+
+        case.invoke = invoke
+        cases.append(case)
+        return case
+
+    yield make
+    for child in children:
+        child._child_created = False
+    for case in cases:
+        assert case.guard_depth == 0
+
+
+@pytest.mark.parametrize("path,phase", [
+    ("duplicate", "token"), ("duplicate", "verify"),
+    ("capture", "identity"), ("capture", "token"), ("capture", "verify"),
+    ("child", "identity"), ("child", "token"), ("child", "verify"),
+])
+def test_windows_provisional_cleanup_success_preserves_primary(provisional_case, path, phase):
+    case = provisional_case(path, phase)
+    with pytest.raises(windows.WindowsBindingError) as caught:
+        case.invoke()
+    assert caught.value is case.primary and case.primary.__cause__ is case.primary_cause
+    assert case.attempts == [case.captured] and case.captured not in case.registry
+    owner, = case.owners
+    assert owner._handle is None and owner._close_state == "closed"
+    assert owner._close_error is None and owner._close_disposition is None
+    assert not hasattr(case.primary, "unresolved_disposition")
+    if path != "capture":
+        assert case.registry[case.original_handle] is case.original
+        assert (case.source if path == "duplicate" else case.child)._handle == case.original_handle
+    assert case.terminations == [] and case.guard_depth == 0
+
+
+@pytest.mark.parametrize("path", ["duplicate", "capture", "child"])
+def test_windows_provisional_success_transfers_only_validated_owner(provisional_case, path):
+    case = provisional_case(path, None)
+    retained = case.invoke()
+    assert retained is case.owners[0] and retained.identity == PEER
+    assert retained.verify()["pid"] == PEER["pid"]
+    assert retained._handle == case.captured and case.attempts == []
+    # Successful ownership transfer ends retain_child's acquisition guard.
+    retained.close()
+    retained.close()
+    assert case.attempts == [case.captured] and case.captured not in case.registry
+    if path != "capture":
+        assert case.registry[case.original_handle] is case.original
+
+
+@pytest.mark.parametrize("path,phase", [
+    ("duplicate", "acquire"), ("capture", "acquire"), ("child", "acquire"),
+    ("duplicate", "source"),
+])
+def test_windows_provisional_refusal_before_acquisition_never_closes(provisional_case, path, phase):
+    case = provisional_case(path, phase)
+    with pytest.raises(windows.WindowsBindingError) as caught:
+        case.invoke()
+    assert caught.value is case.primary and case.attempts == []
+    assert case.captured not in case.registry and case.terminations == []
+    assert not hasattr(case.primary, "unresolved_disposition")
+    if phase == "source":
+        assert case.owners == [] and case.acquisitions == []
+    else:
+        assert len(case.owners) == 1 and case.owners[0]._handle is None
+    if path != "capture":
+        assert case.registry[case.original_handle] is case.original
+
+
+@pytest.mark.parametrize("path,phase", [
+    ("duplicate", "token"), ("duplicate", "verify"),
+    ("capture", "identity"), ("capture", "token"), ("capture", "verify"),
+    ("child", "identity"), ("child", "token"), ("child", "verify"),
+])
+@pytest.mark.parametrize("outcome", ["still-open", "consumed", "recycled"])
+def test_windows_provisional_cleanup_uncertainty_preserves_errors_without_retry(provisional_case, path, phase, outcome):
+    case = provisional_case(path, phase, outcome)
+    with pytest.raises(windows.WindowsBindingError, match="possible handle leak") as caught:
+        case.invoke()
+    error, owner = caught.value, case.owners[0]
+    assert error.primary_error is case.primary and error.cleanup_error is case.cleanup
+    assert isinstance(error.__cause__, ExceptionGroup)
+    assert error.__cause__.exceptions == (case.primary, case.cleanup)
+    assert case.primary.__cause__ is case.primary_cause and case.cleanup.__cause__ is case.cleanup_cause
+    assert error.unresolved_owner is owner and owner._close_error is case.cleanup
+    assert owner._close_state == "failed" and owner._handle == case.captured
+    assert dict(error.unresolved_disposition) == {
+        "operation": {"duplicate": "PeerHandle._duplicate", "capture": "_capture_peer", "child": "retain_child"}[path],
+        "handle_value": case.captured, "access": windows._ACTION_ACCESS,
+        "state": "unresolved", "close_attempts": 1, "release_confirmed": False,
+        "retry_allowed": False, "possible_leak": True,
+    }
+    assert case.cleanup.unresolved_disposition is error.unresolved_disposition
+    with pytest.raises(TypeError):
+        error.unresolved_disposition["retry_allowed"] = True
+    before = (list(case.acquisitions), list(case.reads), dict(case.registry))
+    for operation in (owner.close, owner.verify, owner._duplicate,
+                      lambda: owner.signal(platform.TERM), owner.__enter__,
+                      lambda: owner.__exit__(None, None, None)):
+        with pytest.raises(windows.WindowsBindingError, match="close disposition is unresolved") as repeat:
+            operation()
+        assert repeat.value.__cause__ is case.cleanup
+        assert repeat.value.unresolved_disposition is error.unresolved_disposition
+    assert (case.acquisitions, case.reads, case.registry) == before
+    assert case.attempts == [case.captured] and case.terminations == []
+    if outcome == "consumed":
+        assert case.captured not in case.registry
+    else:
+        assert case.registry[case.captured] is (case.acquired if outcome == "still-open" else case.replacement)
+    if path != "capture":
+        assert case.registry[case.original_handle] is case.original
+        assert (case.source if path == "duplicate" else case.child)._handle == case.original_handle
+
+
+@pytest.mark.parametrize("path", ["duplicate", "capture", "child"])
+@pytest.mark.parametrize("primary_type,cleanup_type", [
+    (KeyboardInterrupt, windows.WindowsBindingError), (SystemExit, windows.WindowsBindingError),
+    (windows.WindowsBindingError, KeyboardInterrupt), (windows.WindowsBindingError, SystemExit),
+    (KeyboardInterrupt, SystemExit),
+])
+def test_windows_provisional_cleanup_preserves_cancellation(provisional_case, path, primary_type, cleanup_type):
+    case = provisional_case(path, "verify", "consumed", primary_type=primary_type,
+                            cleanup_type=cleanup_type, dispatch=path != "capture")
+    selected = case.primary if not isinstance(case.primary, Exception) else case.cleanup
+    with pytest.raises(type(selected)) as caught:
+        case.invoke()
+    assert caught.value is selected and not isinstance(selected, Exception)
+    assert selected.primary_error is case.primary and selected.cleanup_error is case.cleanup
+    assert case.primary.__cause__ is case.primary_cause and case.cleanup.__cause__ is case.cleanup_cause
+    assert selected.unresolved_owner is case.owners[0]
+    assert selected.unresolved_disposition["possible_leak"] is True
+    assert any("primary_error and cleanup_error" in note for note in selected.__notes__)
+    assert any(str(case.primary) in note and str(case.cleanup) in note for note in selected.__notes__)
+    assert case.attempts == [case.captured] and case.captured not in case.registry
+    assert case.terminations == [] and case.guard_depth == 0
+
+
+@pytest.mark.parametrize("path", ["duplicate", "capture", "child"])
+@pytest.mark.parametrize("primary_type", [KeyboardInterrupt, SystemExit])
+def test_windows_provisional_cleanup_success_keeps_cancellation(provisional_case, path, primary_type):
+    case = provisional_case(path, "verify", primary_type=primary_type, dispatch=path != "capture")
+    with pytest.raises(primary_type) as caught:
+        case.invoke()
+    assert caught.value is case.primary and case.primary.__cause__ is case.primary_cause
+    assert case.attempts == [case.captured] and case.captured not in case.registry
+    assert not hasattr(case.primary, "unresolved_disposition")
+    assert case.owners[0]._close_state == "closed" and case.guard_depth == 0
+
+
+@pytest.mark.parametrize("path", ["duplicate", "child"])
+def test_windows_provisional_cleanup_evidence_survives_dispatcher(provisional_case, path):
+    from runtime_protocol import process_binding
+    case = provisional_case(path, "verify", "recycled", dispatch=True)
+    with pytest.raises(process_binding.ProcessBindingError) as caught:
+        case.invoke()
+    native = caught.value.__cause__
+    assert isinstance(native, windows.WindowsBindingError)
+    assert native.primary_error is case.primary and native.cleanup_error is case.cleanup
+    assert native.__cause__.exceptions == (case.primary, case.cleanup)
+    assert native.unresolved_owner is case.owners[0]
+    assert native.unresolved_disposition["handle_value"] == case.captured
+    assert native.unresolved_disposition["release_confirmed"] is False
+    assert case.primary.__cause__ is case.primary_cause and case.cleanup.__cause__ is case.cleanup_cause
+    assert case.registry[case.captured] is case.replacement
+    assert case.registry[case.original_handle] is case.original
+    assert case.attempts == [case.captured] and case.terminations == []
+
+
+@pytest.fixture
+def provisional_listener_case(monkeypatch):
+    def make(phase, outcome, *, primary_type=windows.WindowsBindingError,
+             cleanup_type=windows.WindowsBindingError, transport_type=None):
+        from tests.test_windows_worker_handoff import _mock_windows_role_broker
+
+        case = _mock_windows_role_broker(monkeypatch, provider="windows")
+        case.primary = primary_type("listener provisional identity failure")
+        case.cleanup_error = cleanup_type("listener uncertain native close")
+        case.primary_cause, case.cleanup_cause = RuntimeError("primary cause"), OSError("close cause")
+        case.primary.__cause__ = case.primary_cause
+        case.cleanup_error.__cause__ = case.cleanup_cause
+        case.transport_error = transport_type("transport cleanup failure") if transport_type else None
+        case.captured = 803
+        case.acquired, case.replacement = object(), object()
+        case.registry, case.opened, case.attempts = {}, [], []
+
+        def opened(pid):
+            case.opened.append(pid)
+            assert case.opened == [PEER["pid"]], "listener continued after unresolved cleanup"
+            case.registry[case.captured] = case.acquired
+            return case.captured, windows._ACTION_ACCESS
+
+        def read(handle):
+            assert handle == case.captured and case.registry[handle] is case.acquired
+            if phase == "identity":
+                raise case.primary
+            return dict(PEER)
+
+        def close(handle):
+            case.attempts.append(handle)
+            assert case.attempts == [case.captured], "listener retried an uncertain handle"
+            if outcome == "consumed":
+                case.registry.pop(handle)
+            elif outcome == "recycled":
+                case.registry[handle] = case.replacement
+            raise case.cleanup_error
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("failed listener capture obtained further native authority")
+
+        monkeypatch.setattr(windows, "_open_process", opened)
+        monkeypatch.setattr(windows, "_handle_identity", read)
+        monkeypatch.setattr(windows, "_close_process", close)
+        monkeypatch.setattr(windows, "_duplicate_process", unexpected)
+        monkeypatch.setattr(windows, "_terminate_process", unexpected)
+        monkeypatch.setattr(windows, "tcp_peer_pid", lambda channel: PEER["pid"])
+        monkeypatch.setattr(platform, "current_user", lambda: PEER["uid"])
+        if case.transport_error is not None:
+            def close_transport():
+                case.rogue.closed = True
+                raise case.transport_error
+            case.rogue.close = close_transport
+        return case
+
+    return make
+
+
+@pytest.mark.parametrize("phase", ["identity", "observation-close"])
+@pytest.mark.parametrize("outcome", ["still-open", "consumed", "recycled"])
+@pytest.mark.parametrize("transport_failure", [False, True])
+def test_windows_listener_unresolved_capture_refuses_before_ack(provisional_listener_case, phase, outcome, transport_failure):
+    case = provisional_listener_case(phase, outcome, transport_type=OSError if transport_failure else None)
+    broker = case.broker
+    try:
+        broker._serve()
+        error = broker.error
+        assert isinstance(error, windows.WindowsBindingError)
+        native_error = error.transport_primary_error if transport_failure else error
+        if transport_failure:
+            assert error.transport_cleanup_error is case.transport_error
+            assert error.__cause__.exceptions == (native_error, case.transport_error)
+        if phase == "identity":
+            assert native_error.primary_error is case.primary
+            assert native_error.cleanup_error is case.cleanup_error
+            assert native_error.__cause__.exceptions == (case.primary, case.cleanup_error)
+        else:
+            # observe_peer's no-argument close must also be terminal, while
+            # preserving the exact first close exception.
+            assert native_error is case.cleanup_error
+        assert case.primary.__cause__ is case.primary_cause
+        assert case.cleanup_error.__cause__ is case.cleanup_cause
+        assert error.unresolved_disposition["possible_leak"] is True
+        assert error.unresolved_disposition["release_confirmed"] is False
+        assert native_error.unresolved_owner._close_state == "failed"
+        assert case.attempts == [case.captured] and case.opened == [PEER["pid"]]
+        assert case.rogue.closed and not case.rogue.sent
+        assert not case.child.closed and not case.child.sent
+        assert not broker.listener.used and broker.listener.socket.closed
+        assert broker.registration is None and broker.ack is None
+        assert broker.state == "accepting" and broker._ready.is_set()
+        assert broker._native_peer is None and broker._close_native_peer is None
+        assert not broker._post_exec_authority_validated
+        assert case.captures == [] and case.provider_calls == [] and case.events == []
+        assert case.cleanup == ["unlink", "rmdir", "scope"]
+        if outcome == "consumed":
+            assert case.captured not in case.registry
+        else:
+            assert case.registry[case.captured] is (case.acquired if outcome == "still-open" else case.replacement)
+    finally:
+        broker.close()
+    assert case.attempts == [case.captured] and case.cleanup[-1] == "actor"
+
+
+@pytest.mark.parametrize("cancellation", ["primary", "close", "transport"])
+def test_windows_listener_cleanup_keeps_cancellation_and_prior_failures(provisional_listener_case, cancellation):
+    case = provisional_listener_case(
+        "identity", "consumed",
+        primary_type=KeyboardInterrupt if cancellation == "primary" else windows.WindowsBindingError,
+        cleanup_type=SystemExit if cancellation == "close" else windows.WindowsBindingError,
+        transport_type=KeyboardInterrupt if cancellation == "transport" else OSError,
+    )
+    selected = {"primary": case.primary, "close": case.cleanup_error, "transport": case.transport_error}[cancellation]
+    try:
+        case.broker._serve()
+        error = case.broker.error
+        assert error is selected and not isinstance(error, Exception)
+        assert error.transport_cleanup_error is case.transport_error
+        native_error = error.transport_primary_error
+        assert native_error.primary_error is case.primary
+        assert native_error.cleanup_error is case.cleanup_error
+        assert case.primary.__cause__ is case.primary_cause
+        assert case.cleanup_error.__cause__ is case.cleanup_cause
+        assert error.unresolved_disposition["retry_allowed"] is False
+        assert any(str(native_error) in note and str(case.transport_error) in note for note in error.__notes__)
+        assert case.attempts == [case.captured] and case.captured not in case.registry
+        assert case.rogue.closed and not case.rogue.sent and not case.child.sent and not case.child.closed
+        assert not case.broker.listener.used and case.broker.ack is None and case.broker.registration is None
+    finally:
+        case.broker.close()
+    assert case.attempts == [case.captured]
+
+
+def test_windows_listener_capture_refusal_with_successful_cleanup_retries(monkeypatch):
+    from tests.test_windows_worker_handoff import Channel as HandoffChannel, _listener
+
+    handles, opened, closed = {}, [], []
+    sequence = iter((804, 805))
+    refusal = windows.WindowsBindingError("ordinary capture refusal")
+    rogue, child = HandoffChannel(b"b" * 64), HandoffChannel(b"a" * 64)
+    listener = _listener(rogue, child)
+
+    def open_process(pid):
+        handle = next(sequence)
+        opened.append(handle)
+        handles[handle] = dict(PEER)
+        return handle, windows._ACTION_ACCESS
+
+    def read(handle):
+        if handle == 804:
+            raise refusal
+        return dict(handles[handle])
+
+    def close(handle):
+        assert handle in handles, "successful capture cleanup closed twice"
+        handles.pop(handle)
+        closed.append(handle)
+
+    monkeypatch.setattr(windows, "_open_process", open_process)
+    monkeypatch.setattr(windows, "_handle_identity", read)
+    monkeypatch.setattr(windows, "_close_process", close)
+    monkeypatch.setattr(windows, "tcp_peer_pid", lambda channel: PEER["pid"])
+    monkeypatch.setattr(platform, "current_user", lambda: PEER["uid"])
+    try:
+        assert listener.accept() is child
+        assert rogue.closed and not rogue.sent
+        assert child.sent == b"\x01" and listener.used
+        assert opened == [804, 805] and closed == [804]
+        assert not hasattr(refusal, "unresolved_disposition")
+    finally:
+        windows._close_channel(child)
+        listener.close()
+    assert closed == [804, 805] and not handles and child.closed
+
+
 def test_windows_close_is_serialized_with_verification_and_termination(handles, monkeypatch):
     channel = Channel()
     windows.pin_peer(channel, PEER)
