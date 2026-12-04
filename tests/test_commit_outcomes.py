@@ -122,3 +122,70 @@ def test_ambiguous_responses_keep_pre_change_wire_payload():
         status, payload = error_reply(error)
         assert status == error.status
         assert payload == previous_payload
+
+
+def test_admitted_door_errors_have_outcomes_only_for_target_routes(tmp_path, monkeypatch):
+    from tests.door_helpers import HOSTED, start_door_world
+
+    monkeypatch.setenv("RUNTIME_MAX_OBJECT_BYTES", "4096")
+    world = start_door_world(tmp_path / "ready")
+    paths = ("/api/runtime/v1/projects/p/timelines/t/commit",
+             "/api/runtime/v1/projects/p/media-imports")
+    try:
+        for path in paths:
+            # Admission privacy remains route-independent, including for targets.
+            for kwargs, error in (({"host": "evil.test"}, "invalid_host"),
+                                  ({"origin": "https://evil.test"}, "hosted_origin_required")):
+                reply = world.call(path, "POST", body=b"{}", **kwargs)
+                assert reply.status == 403 and reply.json() == {"error": error}
+                assert "access-control-allow-origin" not in reply.headers
+            for kwargs, status, code in (
+                ({"headers": {"Authorization": "Bearer ignored"}, "body": b"{}"}, 403, "browser_credentials_forbidden"),
+                ({"headers": {"Content-Length": "invalid"}}, 400, "invalid_request"),
+                ({"body": b"x" * (4097 if path.endswith("media-imports") else 1048577)}, 413, "payload_too_large"),
+            ):
+                reply = world.call(path, "POST", **kwargs)
+                assert reply.status == status
+                assert reply.json() == {"error": code, "details": {"outcome": "refused"}}
+                assert reply.headers.get("access-control-allow-origin") == HOSTED
+        chunked = b"1001\r\n" + b"x" * 4097 + b"\r\n0\r\n\r\n"
+        reply = world.call(paths[1], "POST", body=chunked, headers={
+            "Transfer-Encoding": "chunked", "Content-Type": "application/octet-stream",
+            "Idempotency-Key": "chunked-outcome"})
+        assert reply.status == 413
+        assert reply.json() == {"error": "payload_too_large", "details": {"outcome": "refused"}}
+        control = world.call("/api/runtime/v1/projects", "POST", body=b"{}",
+                             headers={"Authorization": "Bearer ignored"})
+        assert control.status == 403 and control.json() == {"error": "browser_credentials_forbidden"}
+    finally:
+        world.stop()
+    world = start_door_world(tmp_path / "unready", provision=False)
+    try:
+        for path in paths:
+            reply = world.call(path, "POST", body=b"{}")
+            assert reply.status == 503
+            assert reply.json() == {"error": "runtime_unavailable", "details": {"outcome": "unavailable"}}
+        reply = world.call("/api/runtime/v1/projects", "POST", body=b"{}")
+        assert reply.status == 503 and reply.json() == {"error": "runtime_unavailable"}
+    finally:
+        world.stop()
+
+
+def test_commit_route_identity_mismatch_refuses_before_service(tmp_path, monkeypatch):
+    import json
+    from tests.door_helpers import start_door_world
+
+    world = start_door_world(tmp_path)
+    calls = []
+    monkeypatch.setattr(world.daemon.service, "commit_timeline", lambda *a, **k: calls.append((a, k)))
+    try:
+        status, body = world.owner("POST", "/v1/projects/p/timelines/t/commit",
+                                   {"project_id": "other", "timeline_id": "t"},
+                                   headers={"Idempotency-Key": "identity-mismatch"})
+        reply = json.loads(body)
+        assert status == 409 and reply["code"] == "conflict"
+        assert reply["message"] == "commit project/timeline identity does not match the route"
+        assert reply["details"] == {"outcome": "refused"}
+        assert calls == []
+    finally:
+        world.stop()
