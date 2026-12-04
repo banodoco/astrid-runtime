@@ -32,7 +32,7 @@ from .paths import INSTALL_RECORD_OWNER, RuntimePaths, _install_record_path
 from .refusal import refusal_from
 from runtime_protocol.lifecycle import interruption_fence, inspect_interruption_state
 from .identity import (
-    IDENTITY_REFUSAL_MESSAGE,
+    identity_refusal_message,
     StartupIdentityError,
     normalize_startup_identity,
     requested_startup_identity,
@@ -895,7 +895,7 @@ def _reattest_aborted_launch_stop(
         binding = _pinokio_stop_binding(paths, realm)
         if binding is None or dict(marker["completed_stop"]["binding"]) != binding:
             return False
-        with interruption_fence(realm_root) as report:
+        with interruption_fence(realm_root, support_root=paths.runtime_support) as report:
             if not report.get("safe", False):
                 return False
             if (_read_support_json(paths.discovery_path) is not None
@@ -1005,14 +1005,27 @@ def _validated_matching_owner_identity(
     *,
     instance_id: str,
     requested_identity: Mapping[str, Any],
+    paths: RuntimePaths,
 ) -> dict[str, Any]:
+    def refusal():
+        details = {'code': 'identity_mismatch'}
+        try:
+            _, root = _selected_stop_realm(paths)
+            report = inspect_interruption_state(root, support_root=paths.runtime_support)
+            stuck = {row['task_id']: row['stuck'] for row in report['blockers'] if row.get('stuck')}
+            if stuck:
+                details['stuck_tasks'] = stuck
+        except Exception:
+            pass
+        return BootstrapError(identity_refusal_message(paths.app_support), details=details)
+
     try:
         observed = validate_live_owner_identity(owner_health, instance_id=instance_id)
         requested = normalize_startup_identity(requested_identity)
     except (StartupIdentityError, OSError, RuntimeError, TypeError, ValueError):
-        raise BootstrapError(IDENTITY_REFUSAL_MESSAGE, details={"code": "identity_mismatch"}) from None
+        raise refusal() from None
     if observed != requested:
-        raise BootstrapError(IDENTITY_REFUSAL_MESSAGE, details={"code": "identity_mismatch"})
+        raise refusal()
     return observed
 
 
@@ -1067,7 +1080,7 @@ def _bootstrap_locked(paths: RuntimePaths, boundary: RuntimeBoundary, config: Bo
                 raise DuplicateOwnerError("Runtime discovery recovery refused: live owner identity is unverified.")
             _validated_matching_owner_identity(
                 boundary.owner_startup_identity(endpoint=endpoint, instance_id=instance_id),
-                instance_id=instance_id, requested_identity=requested_identity,
+                instance_id=instance_id, requested_identity=requested_identity, paths=paths,
             )
             _validate_stop_endpoint(
                 paths, boundary, owner=(pid, birth, instance_id, endpoint),
@@ -1113,7 +1126,7 @@ def _bootstrap_locked(paths: RuntimePaths, boundary: RuntimeBoundary, config: Bo
                 raise BootstrapError("The selected runtime owner is unhealthy; next action: " + RECONFIGURE_NEXT_ACTION)
             _validated_matching_owner_identity(
                 boundary.owner_startup_identity(endpoint=endpoint, instance_id=instance_id),
-                instance_id=instance_id, requested_identity=requested_identity,
+                instance_id=instance_id, requested_identity=requested_identity, paths=paths,
             )
             if realm is None or str(realm.get("realm_id")) != str(discovery["active_realm"]):
                 raise BootstrapError("Discovery does not match the selected catalog realm; run astrid-runtime doctor.")
@@ -1226,7 +1239,7 @@ def _bootstrap_locked(paths: RuntimePaths, boundary: RuntimeBoundary, config: Bo
     try:
         owner_identity = _validated_matching_owner_identity(
             boundary.owner_startup_identity(endpoint=endpoint, instance_id=instance_id),
-            instance_id=instance_id, requested_identity=requested_identity,
+            instance_id=instance_id, requested_identity=requested_identity, paths=paths,
         )
     except BootstrapError:
         rollback_failed(realm_root=realm_root, new_realm=new_realm, credential_before=credential_before, catalog_before=catalog_before, source_before=source_before, source_profile=source.profile, candidate_pid=pid)
@@ -1324,7 +1337,7 @@ def connect(paths: RuntimePaths, boundary: RuntimeBoundary, config: BootstrapCon
         raise BootstrapError("The selected runtime is unhealthy; run astrid-runtime restart --profile astrid.")
     _validated_matching_owner_identity(
         boundary.owner_startup_identity(endpoint=endpoint, instance_id=instance_id),
-        instance_id=instance_id, requested_identity=requested_identity,
+        instance_id=instance_id, requested_identity=requested_identity, paths=paths,
     )
     if str(realm.get("realm_id")) != str(discovery.get("active_realm")):
         raise BootstrapError("Discovery does not match the selected catalog realm; run astrid-runtime doctor.")
@@ -1884,7 +1897,7 @@ def _fenced_stop_and_manager(
     """Stop an admitted owner and its manager while the caller holds the mutex."""
     try:
         fence = (nullcontext({"safe": True, "realm_absent": True})
-                 if allow_missing_realm else interruption_fence(realm_root))
+                 if allow_missing_realm else interruption_fence(realm_root, support_root=paths.runtime_support))
         with fence as final_report:
             if owner is None and not allow_missing_realm and _realm_owner_present(realm_root):
                 raise BootstrapError(
@@ -2667,7 +2680,7 @@ def preflight_stop(
     else:
         _realm, realm_root = _selected_stop_realm(paths)
     try:
-        report = inspect_interruption_state(realm_root)
+        report = inspect_interruption_state(realm_root, support_root=paths.runtime_support)
         if not report.get("safe", False):
             message, details = refusal_from(BootstrapError(
                 "Runtime interruption refused while work is active or unreconciled.",

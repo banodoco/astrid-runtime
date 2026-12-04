@@ -92,6 +92,7 @@ def parser() -> argparse.ArgumentParser:
     tasks = sub.add_parser("tasks", help="manage named Runtime tasks")
     tasks_sub = tasks.add_subparsers(dest="tasks_command", required=True)
     clear = tasks_sub.add_parser("clear", help="cancel and settle exact named task ids")
+    clear.add_argument("--confirm-stopped", action="store_true", help="assert that the named local executor and all its children stopped")
     clear.add_argument("task_ids", nargs="+", help="exact task ids to clear")
     _read_args(clear)
 
@@ -505,6 +506,10 @@ def _run_foreground(paths: RuntimePaths, config: BootstrapConfig, *, json_mode: 
     logs.mkdir(parents=True, exist_ok=True)
     platform.owner_only(logs)
     log_path = logs / "runtime.log"
+    # Output is redirected into the log below; say where it went first, on the
+    # real stderr, or a foreground run looks silent.
+    original_stderr = sys.stderr
+    print(f"Astrid Runtime log: {log_path}", file=original_stderr, flush=True)
     boundary = ForegroundRuntimeBoundary()
     boundary._log_directory = logs
     stopped = threading.Event()
@@ -526,6 +531,8 @@ def _run_foreground(paths: RuntimePaths, config: BootstrapConfig, *, json_mode: 
                         startup_ready = True
                         cancellation.check()
                         _emit_ready(result, json_mode=json_mode)
+                        if result.door_origin:
+                            print(f"Astrid Runtime ready: {result.door_origin}", file=original_stderr, flush=True)
                     while not stopped.wait(0.2):
                         boundary.check_running()
                 except Exception as exc:
@@ -610,7 +617,7 @@ def main(argv: list[str] | None = None, *, managed_launch: dict | None = None) -
         from .task_clear import clear_tasks
 
         result = clear_tasks(
-            paths, args.task_ids,
+            paths, args.task_ids, confirm_stopped=args.confirm_stopped,
             credential_reader=lambda current: _credential(current, advise_start=False),
             client_factory=_client,
         )

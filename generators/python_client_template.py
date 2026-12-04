@@ -427,10 +427,11 @@ class Task:
     expected_effect: Mapping[str, Any] | None = None
     lease_fence: int | None = None
     lease_expires_at: str | None = None
+    stuck: Mapping[str, Any] | None = None
 
     @classmethod
     def from_json(cls, value: Mapping[str, Any]) -> "Task":
-        return cls(task_id=value["task_id"], run_id=value["run_id"], state=value["state"], version=int(value["version"]), capability_id=value["capability_id"], capability_digest=value["capability_digest"], idempotency_key=value["idempotency_key"], created_at=value["created_at"], updated_at=value["updated_at"], input_object_ids=list(value.get("input_object_ids") or []), spec=dict(value.get("spec") or {}), generation_intent=dict(value["generation_intent"]) if value.get("generation_intent") is not None else None, project_id=value.get("project_id"), attempt_id=value.get("attempt_id"), lease_fence=int(value["lease_fence"]) if value.get("lease_fence") is not None else None, lease_expires_at=value.get("lease_expires_at"), runtime_epoch=int(value["runtime_epoch"]), result=value.get("result"), execution_request=dict(value["execution_request"]) if value.get("execution_request") is not None else None, execution_binding=dict(value["execution_binding"]) if value.get("execution_binding") is not None else None, storage_estimate=dict(value["storage_estimate"]) if value.get("storage_estimate") is not None else None, required_facts=dict(value["required_facts"]) if value.get("required_facts") is not None else None, expected_effect=dict(value["expected_effect"]) if value.get("expected_effect") is not None else None)
+        return cls(stuck=dict(value["stuck"]) if value.get("stuck") else None, task_id=value["task_id"], run_id=value["run_id"], state=value["state"], version=int(value["version"]), capability_id=value["capability_id"], capability_digest=value["capability_digest"], idempotency_key=value["idempotency_key"], created_at=value["created_at"], updated_at=value["updated_at"], input_object_ids=list(value.get("input_object_ids") or []), spec=dict(value.get("spec") or {}), generation_intent=dict(value["generation_intent"]) if value.get("generation_intent") is not None else None, project_id=value.get("project_id"), attempt_id=value.get("attempt_id"), lease_fence=int(value["lease_fence"]) if value.get("lease_fence") is not None else None, lease_expires_at=value.get("lease_expires_at"), runtime_epoch=int(value["runtime_epoch"]), result=value.get("result"), execution_request=dict(value["execution_request"]) if value.get("execution_request") is not None else None, execution_binding=dict(value["execution_binding"]) if value.get("execution_binding") is not None else None, storage_estimate=dict(value["storage_estimate"]) if value.get("storage_estimate") is not None else None, required_facts=dict(value["required_facts"]) if value.get("required_facts") is not None else None, expected_effect=dict(value["expected_effect"]) if value.get("expected_effect") is not None else None)
 
 
 @dataclass(frozen=True)
@@ -1201,14 +1202,28 @@ class WorkspaceClient:
         _, _, body = self._request("POST", f"/v1/projects/{_path_part(project_id)}/objects", body=stream, headers=headers, expected=(200, 201))
         return self._mutation_json(body)
 
-    def import_project_media(self, project_id: str, data: bytes, *, media_type: str, idempotency_key: str, filename: str | None = None, expected_digest: str | None = None, width: int | None = None, height: int | None = None, duration_seconds: float | None = None) -> MutationResult:
+    def import_project_media(self, project_id: str, data: bytes | BinaryIO, *, size: int | None = None, media_type: str, idempotency_key: str, filename: str | None = None, expected_digest: str | None = None, width: int | None = None, height: int | None = None, duration_seconds: float | None = None) -> MutationResult:
+        """Import bytes or a readable binary stream of known size.
+
+        Streams are consumed from their current position without buffering or
+        closing them; the caller supplies the remaining byte count.
+        """
         headers = {"Content-Type": media_type, "Idempotency-Key": idempotency_key}
+        if callable(getattr(data, "read", None)):
+            if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+                raise ValueError("stream size must be a non-negative integer")
+            headers["Content-Length"] = str(size)
+            request_body = data
+        else:
+            if size is not None:
+                raise TypeError("size is only supported for readable streams")
+            request_body = bytes(data)
         if filename is not None: headers["X-Original-Name"] = filename
         if expected_digest is not None: headers["X-Expected-Digest"] = expected_digest
         if width is not None: headers["X-Media-Width"] = str(width)
         if height is not None: headers["X-Media-Height"] = str(height)
         if duration_seconds is not None: headers["X-Media-Duration-Seconds"] = str(duration_seconds)
-        _, _, body = self._request("POST", f"/v1/projects/{_path_part(project_id)}/media-imports", body=bytes(data), headers=headers, expected=(200, 201))
+        _, _, body = self._request("POST", f"/v1/projects/{_path_part(project_id)}/media-imports", body=request_body, headers=headers, expected=(200, 201))
         return self._mutation_json(body)
 
     def get_project_media_import(self, project_id: str, import_operation_id: str) -> Mapping[str, Any]:
@@ -1513,6 +1528,11 @@ class WorkspaceClient:
     def get_task_settlement(self, task_id: str) -> Mapping[str, Any]:
         _, _, body = self._request("GET", f"/v1/control/tasks/{_path_part(task_id)}/settlement")
         return self._json(body)
+
+    def confirm_task_stopped(self, task_id: str, expected: Mapping[str, Any], cli_identity: Mapping[str, Any]) -> Mapping[str, Any]:
+        payload = {'expected': dict(expected), 'cli_identity': dict(cli_identity)}
+        return self._json(self._request('POST', f'/v1/control/tasks/{_path_part(task_id)}/confirm-stopped',
+            body=json.dumps(payload, separators=(',', ':')).encode(), headers={'Content-Type': 'application/json'})[2])
 
     def abandon_task(self, task_id: str, body: Mapping[str, Any], *, idempotency_key: str) -> MutationResult:
         return self._mutation_json(self._request("POST", f"/v1/control/tasks/{_path_part(task_id)}/abandon",

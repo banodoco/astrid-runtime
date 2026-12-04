@@ -5,6 +5,7 @@ import errno
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -51,13 +52,14 @@ def test_token_round_trips_for_a_live_child_and_refuses_forged_fields():
 def test_signal_reaches_the_same_process_and_refusal_signals_nothing():
     child = _sleeper()
     try:
-        words = lpb.token(child.pid)["words"]
-        forged = list(words); forged[4] ^= 1
-        with pytest.raises(lpb.LinuxBindingError):
-            lpb.signal(forged, platform.TERM)
-        assert child.poll() is None  # refusal delivered no signal
-        lpb.signal(words, platform.TERM)
-        assert child.wait(timeout=10) == -platform.TERM
+        with lpb.retain_child(child, reap_guard=threading.RLock()) as authority:
+            words = lpb.token(child.pid)["words"]
+            forged = list(words); forged[4] ^= 1
+            with pytest.raises(lpb.LinuxBindingError):
+                lpb.signal(forged, platform.TERM, authority=authority)
+            assert child.poll() is None  # refusal delivered no signal
+            lpb.signal(words, platform.TERM, authority=authority)
+            assert child.wait(timeout=10) == -platform.TERM
     finally:
         if child.poll() is None:
             child.kill(); child.wait()
@@ -68,6 +70,56 @@ def test_exited_child_is_refused_without_signal():
     child.wait()
     with pytest.raises(lpb.LinuxBindingError):
         lpb.token(child.pid)
+
+
+def test_transaction_bound_root_opens_before_auth_and_signals_retained_incarnation():
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             start_new_session=True)
+    root = None
+    try:
+        identity = platform.process_identity(child.pid)
+        root = lpb.TransactionBoundRoot.open_before_authentication(
+            child.pid, birth_id=identity["birth_id"], uid=identity["uid"],
+            process_group=child.pid, session_id=child.pid,
+            expected_clock=lpb.observation_clock(),
+        )
+        assert root.verify(process_group=child.pid, session_id=child.pid)["pid"] == child.pid
+        assert not root.exited()
+        root.signal(platform.TERM)
+        assert child.wait(timeout=10) == -platform.TERM
+        assert root.exited()
+    finally:
+        if root is not None:
+            root.close()
+        if child.poll() is None:
+            child.kill(); child.wait()
+
+
+def test_transaction_root_exit_requires_same_proc_directory_zombie_witness():
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             start_new_session=True)
+    root = None
+    try:
+        identity = platform.process_identity(child.pid)
+        root = lpb.TransactionBoundRoot.open_before_authentication(
+            child.pid, birth_id=identity["birth_id"], uid=identity["uid"],
+            process_group=child.pid, session_id=child.pid,
+            expected_clock=lpb.observation_clock(),
+        )
+        root.signal(platform.TERM)
+        deadline = time.monotonic() + 5
+        while not root.exited() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert root.exited()
+        native = lpb.census(include_topology=True, capture_kthreads=True)
+        assert root.verify_zombie(native)
+        native.exited[child.pid] = "proc-start-ticks:1;boot:wrong;pidns:1"
+        assert not root.verify_zombie(native)
+    finally:
+        if root is not None:
+            root.close()
+        if child.poll() is None:
+            child.wait(timeout=10)
 
 
 def test_namespace_zero_or_missing_is_refused():
@@ -105,19 +157,19 @@ def test_real_host_broker_constructs_on_linux_and_custody_branches_stay_in_one_m
         authority_journal=scope / "admissions.jsonl", owner_epoch="epoch", timeout=5,
     )
     assert broker.role == "host"
-    # Allow-list guard: custody_broker gained no sys.platform branch; the Linux
-    # branches go through process_binding.LINUX. Main 61e2c30 has 27; this head
-    # has 26. The 26th is main's own deliberate Darwin-only branch (0915593,
-    # retain_post_exec_connection, "Fix Darwin ready custody without task port"),
-    # merged in e4dd120; it is not a Linux branch, so the bound counts it.
+    # The four provider dispatchers no longer select Linux/Windows themselves.
     from pathlib import Path
     source = Path(custody_broker.__file__).read_text(encoding="utf-8")
-    assert source.count("sys.platform") <= 26
+    assert source.count("sys.platform") <= 22
+    broker.abort_before_spawn()
+    broker.close()
 
 
 def test_missing_or_denied_boot_id_fails_closed_for_token_and_signal(monkeypatch):
     child = _sleeper()
+    authority = None
     try:
+        authority = lpb.retain_child(child, reap_guard=threading.RLock())
         words = lpb.token(child.pid)["words"]
         real_identity = platform.process_identity
 
@@ -132,9 +184,11 @@ def test_missing_or_denied_boot_id_fails_closed_for_token_and_signal(monkeypatch
         with pytest.raises(lpb.LinuxBindingError, match="boot_id"):
             lpb.token(child.pid)
         with pytest.raises(lpb.LinuxBindingError, match="boot_id"):
-            lpb.signal(words, platform.TERM)
+            lpb.signal(words, platform.TERM, authority=authority)
         assert child.poll() is None  # refusal delivered no signal
     finally:
+        if authority is not None:
+            authority.close()
         child.kill(); child.wait()
 
 
@@ -175,7 +229,7 @@ def test_pidfd_probe_failure_refuses_admission_and_never_uses_bare_pid_fallback(
         words = lpb.token(child.pid)["words"]
         monkeypatch.setattr(platform, "pidfd_open", enosys)
         monkeypatch.setattr(platform, "_signal_checked_pid", lambda *a, **k: pytest.fail("bare-pid fallback reached"), raising=False)
-        with pytest.raises(OSError):
+        with pytest.raises(lpb.LinuxBindingError, match="retained native authority"):
             lpb.signal(words, platform.TERM)
         assert child.poll() is None
     finally:
@@ -210,9 +264,9 @@ def test_real_linux_broker_admits_wrapper_seals_binds_and_signals_child(tmp_path
         wrapper = custody.custody_wrapper_argv(sys.executable)
         process = platform.spawn_tree(wrapper, env=environment, start_new_session=False, close_fds=True)
         broker.wait_until_sealed()
-        actor = custody.AuthenticatedCleanupActor.retained_child(process, reap_guard=threading.RLock())
-        assert actor.verify()["pid"] == process.pid
-        assert broker.role_authority.reference()["target"] == actor.verify()
+        with custody.AuthenticatedCleanupActor.retained_child(process, reap_guard=threading.RLock()) as actor:
+            assert actor.verify()["pid"] == process.pid
+            assert broker.role_authority.reference()["target"] == actor.verify()
         broker.signal(int(_signal.SIGTERM), expected_pid=process.pid)
         assert process.wait(timeout=15) in (-int(_signal.SIGTERM), 128 + int(_signal.SIGTERM))
     finally:
@@ -221,6 +275,7 @@ def test_real_linux_broker_admits_wrapper_seals_binds_and_signals_child(tmp_path
         else:
             if process is None:
                 broker.abort_before_spawn()
+        broker.close()
 
 
 def test_real_broker_term_is_reaped_by_retained_process(tmp_path):
@@ -236,6 +291,7 @@ def test_real_broker_term_is_reaped_by_retained_process(tmp_path):
     target = [sys.executable, "-I", "-c", "import time; time.sleep(60)"]
     environment = {**os.environ, **broker.child_environment(target, start_new_session=True)}
     retained = None
+    actor = None
     try:
         process = platform.spawn_tree(custody.custody_wrapper_argv(sys.executable),
                                       env=environment, start_new_session=False, close_fds=True)
@@ -256,6 +312,9 @@ def test_real_broker_term_is_reaped_by_retained_process(tmp_path):
             except ProcessLookupError:
                 pass
             retained.wait(timeout=3)
+        if actor is not None:
+            actor.close()
+        broker.close()
 
 
 def test_non_child_same_user_connection_does_not_starve_the_real_child():
@@ -288,8 +347,8 @@ def test_non_child_same_user_connection_does_not_starve_the_real_child():
         process = platform.spawn_tree(custody.custody_wrapper_argv(sys.executable), env=environment,
                                       start_new_session=False, close_fds=True)
         broker.wait_until_sealed()
-        actor = custody.AuthenticatedCleanupActor.retained_child(process, reap_guard=threading.RLock())
-        assert actor.verify()["pid"] == process.pid  # bound to the real child, never the stray
+        with custody.AuthenticatedCleanupActor.retained_child(process, reap_guard=threading.RLock()) as actor:
+            assert actor.verify()["pid"] == process.pid  # bound to the real child, never the stray
     finally:
         if rogue is not None:
             rogue.close()
@@ -299,6 +358,7 @@ def test_non_child_same_user_connection_does_not_starve_the_real_child():
             process.wait()
         else:
             broker.abort_before_spawn()
+        broker.close()
         shutil.rmtree(scope_root, ignore_errors=True)
 
 def test_registration_frame_pid_must_match_the_kernel_peer_pid(tmp_path):
@@ -328,6 +388,7 @@ def test_registration_frame_pid_must_match_the_kernel_peer_pid(tmp_path):
         peer.close()
     finally:
         broker.abort_before_spawn()
+        broker.close()
 
 
 def test_exited_peer_is_rejected_per_connection_and_the_real_child_still_seals(monkeypatch):
@@ -349,6 +410,7 @@ def test_exited_peer_is_rejected_per_connection_and_the_real_child_still_seals(m
     from runtime_protocol.local_execution_supervisor import RetainedProcess
 
     short_root = Path(tempfile.mkdtemp(prefix="ep-", dir="/tmp"))
+    b = None
     try:
         scope = short_root / "s"
         platform.private_directory(scope)
@@ -386,4 +448,171 @@ s=socket.socket(fileno=int(sys.argv[2])); s.sendmsg([b"x"],[(socket.SOL_SOCKET,s
             if child.poll() is None:
                 child.kill(); child.wait()
     finally:
+        if b is not None:
+            b.close()
         shutil.rmtree(short_root, ignore_errors=True)
+
+
+@pytest.mark.parametrize("error", [errno.ENOSYS, errno.ESRCH, errno.EMFILE])
+def test_transaction_root_only_falls_back_for_unsupported_pidfd(monkeypatch, error):
+    def unavailable(pid):
+        raise OSError(error, "unavailable")
+    monkeypatch.setattr(platform, "pidfd_open", unavailable)
+    with pytest.raises(lpb.LinuxBindingError) as caught:
+        lpb.TransactionBoundRoot.open_before_authentication(
+            42, birth_id="test", uid=100, process_group=42, session_id=42, expected_clock={})
+    assert isinstance(caught.value, lpb.LinuxPidfdUnavailable) is (error == errno.ENOSYS)
+
+
+def test_bound_reaped_root_requires_kernel_absence_and_unrelated_topology(monkeypatch):
+    import copy
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             start_new_session=True)
+    root = None
+    try:
+        pid = child.pid
+        identity = platform.process_identity(pid)
+        clock = lpb.observation_clock()
+        root = lpb.TransactionBoundRoot.open_before_authentication(
+            pid, birth_id=identity["birth_id"], uid=identity["uid"], process_group=pid, session_id=pid,
+            expected_clock=clock)
+        native = lpb.LinuxCensus()
+        native.status, native.topology_clock = "partial", clock
+        assert not root.verify_reaped(native)
+        root.signal(platform.TERM)
+        child.wait(timeout=8)
+        assert root.verify_reaped(native)
+        proc = lpb._proc_root()
+        for listed in ({pid, os.getpid()}, set()):
+            with monkeypatch.context() as mp:
+                mp.setattr(lpb, "_census_pids", lambda path: listed)
+                assert not root.verify_reaped(native)
+        real_stat = os.stat
+        for fault in ("positive-pid", "denied-pid", "observer-mismatch", "missing-observer"):
+            with monkeypatch.context() as mp:
+                def read_stat(path, *args, **kwargs):
+                    if path == proc / str(pid):
+                        if fault == "positive-pid":
+                            return real_stat(proc / "self")
+                        if fault == "denied-pid":
+                            raise PermissionError(errno.EACCES, "unavailable")
+                    if path == proc / str(os.getpid()):
+                        if fault == "observer-mismatch":
+                            return real_stat(proc)
+                        if fault == "missing-observer":
+                            raise FileNotFoundError(errno.ENOENT, "unavailable")
+                    return real_stat(path, *args, **kwargs)
+                mp.setattr(lpb.os, "stat", read_stat)
+                assert not root.verify_reaped(native)
+        for field in ("parent_pid", "process_group", "session_id"):
+            sample = copy.deepcopy(native)
+            sample.topology[1] = {"pid": 1, "parent_pid": 0, "process_group": 1, "session_id": 1, field: pid}
+            assert not root.verify_reaped(sample)
+        for collection in ("live", "exited", "topology", "unknown", "_kthread_witnesses"):
+            sample = copy.deepcopy(native)
+            getattr(sample, collection)[pid] = {}
+            assert not root.verify_reaped(sample)
+        sample = copy.deepcopy(native)
+        sample.unknown[1] = "missing topology"
+        assert not root.verify_reaped(sample)
+        sample = copy.deepcopy(native)
+        sample.unverified_parents = (pid,)
+        assert not root.verify_reaped(sample)
+        for name in ("process_group", "session_id"):
+            query = getattr(platform, name)
+            with monkeypatch.context() as mp:
+                mp.setattr(platform, name, lambda p: 1 if p == pid else query(p))
+                assert not root.verify_reaped(native)
+            with monkeypatch.context() as mp:
+                def denied(p):
+                    if p == pid:
+                        raise PermissionError(errno.EPERM, "denied")
+                    return query(p)
+                mp.setattr(platform, name, denied)
+                assert not root.verify_reaped(native)
+            with monkeypatch.context() as mp:
+                mp.setattr(platform, name, lambda p: 0 if p == os.getpid() else query(p))
+                assert not root.verify_reaped(native)
+        with monkeypatch.context() as mp:
+            mp.setattr(lpb, "observation_clock", lambda: None)
+            assert not root.verify_reaped(native)
+    finally:
+        if root is not None:
+            root.close()
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+
+def test_real_reaped_bound_root_reaches_checked_batch_with_original_birth(monkeypatch, tmp_path):
+    # The root, its transaction fd, epoch, TERM, kernel absence and provider
+    # exit checks are real. A synthetic proc row is used for the denied batch
+    # since this test user cannot create a kernel thread.
+    from runtime_protocol import process_binding
+    from tests.test_namespace_denied_kthreads import stat_line
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    root = None
+    writers = []
+    try:
+        pid = child.pid
+        clock = lpb.observation_clock()
+        identity = platform.process_identity(pid)
+        root = lpb.TransactionBoundRoot.open_before_authentication(
+            pid, birth_id=identity["birth_id"], uid=identity["uid"], process_group=pid, session_id=pid,
+            expected_clock=clock)
+        root.signal(platform.TERM)
+        child.wait(timeout=8)
+        native = lpb.LinuxCensus()
+        native.status = "partial"
+        native.topology_clock = clock
+        native.topology_scope = {k: clock[k] for k in ("boot_id", "pidns_inode")}
+        candidate = pid + 1
+        ticks = int(root._proc_witness[2][0][0]) + 1
+        row = tmp_path / str(candidate)
+        row.mkdir()
+        (row / "stat").write_text(stat_line(candidate, ticks=ticks))
+        (row / "status").write_text("Uid:\t0 0 0 0\n")
+        real_stat = os.stat
+        def deny(path, *args, **kw):
+            if path == "ns/pid" and kw.get("dir_fd") is not None:
+                raise PermissionError()
+            return real_stat(path, *args, **kw)
+        monkeypatch.setattr(lpb.os, "stat", deny)
+        with pytest.raises(lpb._CensusIdentityUnavailable) as captured:
+            lpb._read_census_record(tmp_path, candidate, clock["boot_id"], capture_kthreads=True)
+        native.unknown[candidate] = str(captured.value)
+        native._kthread_witnesses[candidate] = captured.value.kthread_witness
+        native.topology[candidate] = dict(pid=candidate, parent_pid=2, process_group=0, session_id=0,
+                                          start_ticks=str(ticks), kind="live")
+        proc = lpb._proc_root()
+        # Clock reads continue to use the real mount.
+        def clock_now():
+            return {**lpb._census_topology_scope(proc, lpb._census_boot(proc)), **lpb._read_age_eligible_clock(proc)}
+        monkeypatch.setattr(lpb, "observation_clock", clock_now)
+        monkeypatch.setattr(lpb, "_proc_root", lambda: tmp_path)
+        verify_reaped = root.verify_reaped
+        def verify_against_real_proc(snapshot):
+            with monkeypatch.context() as mp:
+                mp.setattr(lpb, "_proc_root", lambda: proc)
+                return verify_reaped(snapshot)
+        monkeypatch.setattr(root, "verify_reaped", verify_against_real_proc)
+        def batch_fd(other):
+            assert other == candidate
+            reader, writer = os.pipe()
+            writers.append(writer)
+            return reader
+        monkeypatch.setattr(platform, "pidfd_open", batch_fd)
+        assert process_binding.prove_namespace_denied_kthreads(
+            native, denied_pids=(candidate,), custody_root_pid=pid, custody_root_birth_id=identity["birth_id"],
+            custody_process_group=pid, custody_session_id=pid, custody_observation_clock=clock,
+            bound_root=root)
+    finally:
+        for writer in writers:
+            os.close(writer)
+        if root is not None:
+            root.close()
+        if child.poll() is None:
+            child.kill()
+            child.wait()

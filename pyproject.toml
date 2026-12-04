@@ -14,6 +14,7 @@ test = ["pytest>=8", "pytest-timeout>=2.4", "pytest-xdist>=3", "jsonschema>=4", 
 
 [project.scripts]
 astrid-runtime-protocol = "runtime_protocol.cli:main"
+astrid-custody-setup = "runtime_protocol.custody_setup:main"
 astrid-runtime = "astrid_runtime.cli:main"
 
 [tool.pytest.ini_options]
@@ -32,4 +33,4 @@ include = ["runtime_protocol*", "astrid_runtime*"]
 exclude = ["build*", "tests*"]
 
 [tool.setuptools.package-data]
-runtime_protocol = ["schemas/*.json"]
+runtime_protocol = ["schemas/*.json", "custody_admit.c"]

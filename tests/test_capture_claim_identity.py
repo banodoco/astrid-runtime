@@ -170,3 +170,24 @@ def test_same_digest_candidate_valid_nested_invalid_outer_preserves_valid_claim(
     assert listed[0][alias + "_ref"]["source_kind"] == "cas"
     assert listed[1][alias + "_ref"] == good
     assert snapshot_digest(snapshot) == good["digest"]
+
+
+def test_validate_capture_surfaces_underlying_cause_with_resend_hint():
+    from types import SimpleNamespace
+    from runtime_protocol.capture_validation import RESEND_HINT
+    from runtime_protocol.errors import ValidationError
+
+    def boom():
+        raise ValueError("candidate shot 7 has no registry entry")
+
+    service = SimpleNamespace(
+        _timeline_commit_provider=SimpleNamespace(project_capture=lambda *a, **k: {}),
+        _timeline_commits=boom,
+    )
+    ref = {"source_kind": "revision", "revision_id": "r1", "project_id": "p", "timeline_id": "main"}
+    with pytest.raises(ValidationError) as caught:
+        validate_capture(service, {}, ref, {})
+    message = str(caught.value)
+    assert "ValueError: candidate shot 7 has no registry entry" in message
+    assert RESEND_HINT in message
+    assert caught.value.details["cause"].startswith("ValueError:")
