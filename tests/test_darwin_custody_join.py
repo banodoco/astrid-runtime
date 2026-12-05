@@ -2325,3 +2325,185 @@ def test_observer_close_uncertainty_remains_latched_by_retained_host_owner(
         assert calls == [801] and not f.signals
     control.close.assert_called_once_with()
     activation.close.assert_called_once_with()
+
+
+@pytest.fixture
+def scope_open_leaves(monkeypatch, tmp_path):
+    """Actual scope-open/admission code with test-local filesystem/lock leaves."""
+    import stat
+
+    f = SimpleNamespace(
+        root=tmp_path, sys=SimpleNamespace(platform="darwin"), calls=[],
+        root_metadata=SimpleNamespace(st_mode=stat.S_IFDIR | 0o700),
+        fd_metadata=SimpleNamespace(st_mode=stat.S_IFREG | 0o600),
+        fault=None, primary=KeyboardInterrupt("scope descriptor setup cancelled"),
+        close_error=None)
+    # Copy only the OS leaves used by the helper. In particular do not patch
+    # the process-wide os.open/fstat/close used by pytest or other threads.
+    fake_os = SimpleNamespace(path=os.path, O_RDWR=os.O_RDWR, O_CREAT=os.O_CREAT,
+                              O_NOFOLLOW=getattr(os, "O_NOFOLLOW", 0))
+
+    def mkdir(root, *, parents, exist_ok):
+        assert root == f.root and parents is True and exist_ok is True
+        f.calls.append("mkdir")
+
+    def lstat(root):
+        assert root == f.root
+        f.calls.append("lstat")
+        return f.root_metadata
+
+    def owner_only(value):
+        if (value == f.root if f.sys.platform == "win32" else value is f.root_metadata):
+            f.calls.append("root-owner")
+            return f.fault != "root-foreign"
+        assert (value == 73 if f.sys.platform == "win32" else value is f.fd_metadata)
+        f.calls.append("fd-owner")
+        if f.fault == "owner-check":
+            raise f.primary
+        return f.fault != "fd-foreign"
+
+    def opened(path, flags, mode):
+        assert path == f.root / custody.AUTHORITY_SCOPE_LOCK
+        assert flags == fake_os.O_RDWR | fake_os.O_CREAT | getattr(fake_os, "O_NOFOLLOW", 0)
+        assert mode == 0o600
+        f.calls.append("open")
+        if f.fault == "open":
+            raise f.primary
+        return 73
+
+    def inheritable(descriptor, value):
+        assert descriptor == 73 and value is False
+        f.calls.append("inheritable")
+        if f.fault == "inheritable":
+            raise f.primary
+
+    def fstat(descriptor):
+        assert descriptor == 73
+        f.calls.append("fstat")
+        if f.fault == "fstat":
+            raise f.primary
+        if f.fault == "fd-nonregular":
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o700)
+        return f.fd_metadata
+
+    def close(descriptor):
+        assert descriptor == 73
+        f.calls.append("close")
+        if f.close_error is not None:
+            raise f.close_error
+
+    def lock(descriptor, *, exclusive, blocking):
+        assert descriptor == 73 and exclusive is False and blocking is False
+        f.calls.append("shared-lock")
+
+    fake_os.lstat, fake_os.open = lstat, opened
+    fake_os.set_inheritable, fake_os.fstat, fake_os.close = inheritable, fstat, close
+    monkeypatch.setattr(binding, "_platform", lambda: f.sys.platform)
+    monkeypatch.setattr(custody, "sys", f.sys)
+    monkeypatch.setattr(custody, "os", fake_os)
+    monkeypatch.setattr(custody, "_mkdir_owner_only", mkdir)
+    monkeypatch.setattr(platform, "is_owner_only", owner_only)
+    monkeypatch.setattr(platform, "lock_file", lock)
+    monkeypatch.setattr(platform, "unlock_file",
+                        lambda fd: pytest.fail("untransferred descriptor must not unlock"))
+    f.os = fake_os
+    return f
+
+
+@pytest.mark.parametrize("route", ["open", "admission"])
+@pytest.mark.parametrize("fault", ["inheritable", "fstat", "fd-nonregular",
+                                   "fd-foreign", "owner-check"])
+@pytest.mark.parametrize("release", ["ok", "close-error", "close-cancel"])
+def test_darwin_scope_open_post_open_failure_consumes_close_and_keeps_primary(
+        scope_open_leaves, route, fault, release):
+    f = scope_open_leaves
+    f.fault = fault
+    if fault == "fstat":
+        f.primary = OSError("scope metadata observation failed")
+    if release == "close-error":
+        f.close_error = OSError("scope-open fd release uncertain")
+    elif release == "close-cancel":
+        f.close_error = KeyboardInterrupt("scope-open fd release interrupted")
+    run = (lambda: custody._open_authority_scope_lock(f.root)) if route == "open" else (
+        lambda: custody._acquire_scope_admission(f.root, timeout=1))
+    refusal = fault in {"fd-nonregular", "fd-foreign"}
+    with pytest.raises(custody.CustodyError if refusal else type(f.primary)) as caught:
+        run()
+    if refusal:
+        assert str(caught.value) == "custody authority scope lock is not owner-only"
+    else:
+        assert caught.value is f.primary
+    assert getattr(caught.value, "native_release_errors", ()) == (
+        () if f.close_error is None else (f.close_error,))
+    expected = ["mkdir", "lstat", "root-owner", "open", "inheritable"]
+    if fault != "inheritable":
+        expected.append("fstat")
+    if fault in {"fd-foreign", "owner-check"}:
+        expected.append("fd-owner")
+    expected.append("close")
+    assert f.calls == expected
+    # The admission caller has received no descriptor on this failure path.
+    # It cannot independently close the same fd or attempt to unlock it.
+    assert f.calls.count("close") == 1 and "shared-lock" not in f.calls
+
+
+@pytest.mark.parametrize("fault", ["root-foreign", "root-nondirectory", "open"])
+def test_darwin_scope_open_before_transfer_failure_does_not_close(
+        scope_open_leaves, fault):
+    import stat
+    f = scope_open_leaves
+    f.fault = fault
+    if fault == "root-nondirectory":
+        f.root_metadata.st_mode = stat.S_IFREG | 0o600
+    if fault == "open":
+        f.primary = OSError("scope lock open refused")
+    with pytest.raises(type(f.primary) if fault == "open" else custody.CustodyError) as caught:
+        custody._acquire_scope_admission(f.root, timeout=1)
+    if fault == "open":
+        assert caught.value is f.primary
+        assert f.calls == ["mkdir", "lstat", "root-owner", "open"]
+    elif fault == "root-foreign":
+        assert str(caught.value) == "custody authority scope is not owner-only"
+        assert f.calls == ["mkdir", "lstat", "root-owner"]
+    else:
+        assert str(caught.value) == "custody authority scope is not owner-only"
+        assert f.calls == ["mkdir", "lstat"]
+    assert "close" not in f.calls and "shared-lock" not in f.calls
+
+
+@pytest.mark.parametrize("selected", ["darwin", "linux", "win32"])
+@pytest.mark.parametrize("route", ["open", "admission"])
+def test_scope_open_success_transfers_descriptor_and_keeps_lock_contract(
+        scope_open_leaves, selected, route):
+    f = scope_open_leaves
+    f.sys.platform = selected
+    if route == "open":
+        descriptor = custody._open_authority_scope_lock(f.root)
+    else:
+        descriptor = custody._acquire_scope_admission(f.root, timeout=1)
+    assert descriptor == 73
+    assert f.calls == ["mkdir", "lstat", "root-owner", "open", "inheritable",
+                       "fstat", "fd-owner"] + (["shared-lock"] if route == "admission" else [])
+    assert "close" not in f.calls
+
+
+@pytest.mark.parametrize("selected", ["linux", "win32"])
+@pytest.mark.parametrize("release", ["ok", "close-error"])
+def test_scope_open_other_platform_validation_refusal_preserves_prior_behavior(
+        scope_open_leaves, selected, release):
+    f = scope_open_leaves
+    f.sys.platform = selected
+    f.fault = "fd-foreign"
+    if release == "close-error":
+        f.close_error = OSError("legacy validation close failure")
+    with pytest.raises(OSError if f.close_error is not None else custody.CustodyError) as caught:
+        custody._open_authority_scope_lock(f.root)
+    if f.close_error is not None:
+        assert caught.value is f.close_error
+    else:
+        assert str(caught.value) == "custody authority scope lock is not owner-only"
+    assert f.calls == ["mkdir", "lstat", "root-owner", "open", "inheritable",
+                       "fstat", "fd-owner", "close"]
+    # This comparison characterizes unchanged non-Darwin behavior, not a
+    # claim that its exception composition has been hardened.
+    assert not getattr(caught.value, "native_release_errors", ())

@@ -407,18 +407,34 @@ def _open_authority_scope_lock(scope_root: Path) -> int:
         or not platform.is_owner_only(root if sys.platform == "win32" else observed_root)
     ):
         raise CustodyError("custody authority scope is not owner-only")
+    darwin = process_binding.backend() == "darwin"
     descriptor = os.open(
         root / AUTHORITY_SCOPE_LOCK,
         os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600,
     )
-    os.set_inheritable(descriptor, False)
-    observed = os.fstat(descriptor)
-    if (
-        not stat.S_ISREG(observed.st_mode)
-        or not platform.is_owner_only(descriptor if sys.platform == "win32" else observed)
-    ):
-        os.close(descriptor)
-        raise CustodyError("custody authority scope lock is not owner-only")
+    try:
+        os.set_inheritable(descriptor, False)
+        observed = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(observed.st_mode)
+            or not platform.is_owner_only(descriptor if sys.platform == "win32" else observed)
+        ):
+            if not darwin:
+                os.close(descriptor)
+            raise CustodyError("custody authority scope lock is not owner-only")
+    except BaseException as primary:
+        if darwin:
+            # Until successful return this helper owns the fd; neither the
+            # caller nor a scope lock has taken ownership. Consume one close
+            # attempt, even if its native outcome is uncertain.
+            try:
+                os.close(descriptor)
+            except BaseException as cleanup:
+                if cleanup is not primary and not any(
+                        existing is cleanup for existing in getattr(primary, "native_release_errors", ())):
+                    primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), cleanup)
+                    primary.add_note("Additional Darwin scope-open descriptor release failed: " + str(cleanup))
+        raise
     return descriptor
 
 
