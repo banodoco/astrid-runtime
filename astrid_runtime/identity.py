@@ -9,13 +9,28 @@ from typing import Any
 from runtime_protocol.startup_identity import capture_startup_identity
 
 
-def identity_refusal_message(data_root: Any) -> str:
+def identity_refusal_message(data_root: Any, caller_identity: Any = None,
+                             owner_identity: Any = None) -> str:
     """Say why the running Runtime is refused and the exact command that fixes it."""
+    caller = _identity_label(caller_identity)
+    owner = _identity_label(owner_identity)
+    if (isinstance(caller_identity, Mapping) and caller_identity.get("release") == 0
+            and caller_identity.get("managed_by") is None
+            and isinstance(owner_identity, Mapping) and owner_identity.get("release", 0) > 0):
+        return (f"Caller identity {caller}; running owner identity {owner}. "
+                "This script was started outside the Astrid launcher. Run it with "
+                "`run-astrid python <script>`; restarting the Runtime will not help.")
     return (
         "An older Astrid is still running: the Astrid/Runtime source checkout has changed since this "
         "Runtime started. Restart it after its running tasks finish: "
         f"python -m astrid_runtime restart --profile astrid --data-root {data_root}"
     )
+
+
+def _identity_label(value: Any) -> str:
+    if isinstance(value, Mapping):
+        return f"release {value.get('release')}, managed_by {value.get('managed_by')}"
+    return "unavailable"
 
 
 class StartupIdentityError(ValueError):

@@ -1087,8 +1087,23 @@ class MediaReads:
         if not isinstance(selection, dict) or set(selection) != {"asset", "generation_id", "variant_id", "object_id", "catalog_digest"}:
             raise ValidationError("selected media requires all five exact identity fields")
         record = self._selected_project_media(project_id, selection, retained=retained)
-        return {"selection": {key: record[key] for key in selection},
-                **{key: record["entry"][key] for key in ("media_type", "size", "duration_seconds", "width", "height") if key in record["entry"]}}
+        entry = record["entry"]
+        result = {"selection": {key: record[key] for key in selection},
+                  **{key: entry[key] for key in ("media_type", "size", "duration_seconds", "width", "height") if key in entry}}
+        if entry["media_type"].startswith("image/") and not (result.get("width") and result.get("height")):
+            # Derive facts from verified CAS bytes without changing the catalog
+            # digest: existing selections and their historical pins stay valid.
+            from types import SimpleNamespace
+            staged = SimpleNamespace(path=self.service.cas.path_for(record["object_id"][7:]))
+            # Dimensions are an enrichment: bytes the local decoder cannot read
+            # leave the verified row as the catalog stored it.
+            try:
+                dimensions = self.service._validate_media_file(staged, entry["media_type"])
+            except ValidationError:
+                dimensions = None
+            if dimensions:
+                result.update(dimensions)
+        return result
 
     def raw_media_info(self, project_id, pin):
         """Verify one managed raw object through one opened CAS descriptor."""
