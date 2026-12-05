@@ -1256,14 +1256,24 @@ class NativeHostSession:
             if failed and not self.broker.failed_admission_never_released(
                     self.retained.child, reap_guard=self.retained.guard):
                 raise RelayError("host failed admission may have released user code; cleanup unresolved")
-            result = self.retained.poll()
-            if result is None:
-                if failed:
-                    # No user code release was attempted. Do not resume a
-                    # suspended child merely to arrange graceful termination.
-                    self.broker.signal_failed_admission(runtime_platform.KILL, expected_pid=self.retained.child.pid)
-                    result = self.retained.wait(min(self.timeout, 5.0))
-                else:
+            if failed:
+                try:
+                    result = self.retained.poll()
+                    if result is None:
+                        # No user code release was attempted. Do not resume a
+                        # suspended child merely to arrange graceful termination.
+                        self.broker.signal_failed_admission(runtime_platform.KILL, expected_pid=self.retained.child.pid)
+                        result = self.retained.wait(min(self.timeout, 5.0))
+                except BaseException:
+                    self.broker.failed_admission_never_released(
+                        self.retained.child, reap_guard=self.retained.guard, invalidate=True)
+                    raise
+                if not self.broker.failed_admission_never_released(
+                        self.retained.child, reap_guard=self.retained.guard):
+                    raise RelayError("host failed admission may have released user code; cleanup unresolved")
+            else:
+                result = self.retained.poll()
+                if result is None:
                     self.broker.signal(runtime_platform.TERM, expected_pid=self.retained.child.pid)
                     try:
                         result = self.retained.wait(min(self.timeout, 5.0))

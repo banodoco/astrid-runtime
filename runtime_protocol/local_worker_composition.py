@@ -355,10 +355,10 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
             # launch roots: the personal root then always goes through custody, so
             # a refused pack is never loaded by the host outside it (END round 3, B1).
             external_sources = OwnerSourceCapture(preparation=request, config=self.config)
-        parent, control_child = socket.socketpair()
-        activation, activation_child = socket.socketpair()
-        binding_parent, binding_child = socket.socketpair()
-        observer_parent, observer_child = open_host_observer()
+        parent = control_child = activation = activation_child = None
+        binding_parent = binding_child = None
+        observer_parent = observer_child = None
+        allocation_complete = False
         broker = handle = None
         admission_sealed = False
         released = set()
@@ -377,6 +377,11 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
                 raise
 
         try:
+            parent, control_child = socket.socketpair()
+            activation, activation_child = socket.socketpair()
+            binding_parent, binding_child = socket.socketpair()
+            observer_parent, observer_child = open_host_observer()
+            allocation_complete = True
             # Child materialization admissions use the existing default selector.
             # It selects work only; authenticated actual placement stays machine.
             target = {"kind": "default"}
@@ -479,12 +484,16 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
                             primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), cleanup)
                             primary.add_note("Additional host-only preparation cleanup failed: " + str(cleanup))
                 for channel in (control_child, activation_child, binding_child, binding_parent):
-                    finish(lambda: release_once(id(channel), channel.close))
-                finish(lambda: release_once("observer-child", lambda: close_observer(observer_child)))
-                finish(lambda: release_once("observer-parent", lambda: close_observer(observer_parent)))
+                    if channel is not None:
+                        finish(lambda: release_once(id(channel), channel.close))
+                if observer_child is not None:
+                    finish(lambda: release_once("observer-child", lambda: close_observer(observer_child)))
+                if observer_parent is not None:
+                    finish(lambda: release_once("observer-parent", lambda: close_observer(observer_parent)))
                 if handle is None:
-                    finish(parent.close)
-                    finish(activation.close)
+                    for channel in (parent, activation):
+                        if channel is not None:
+                            finish(lambda: release_once(id(channel), channel.close))
                     if broker is not None:
                         finish(broker.abort_before_spawn)
                 else:
@@ -497,6 +506,9 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
                         if cleanup is not primary:
                             primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), cleanup)
                             primary.add_note(type(cleanup).__name__ + ": host-only cleanup remains retained")
+                raise
+            if not allocation_complete:
+                # Preserve the non-Darwin allocation-failure behavior.
                 raise
             for channel in (control_child, activation_child, binding_child, binding_parent):
                 channel.close()
@@ -539,9 +551,18 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
                             handle.worker, reap_guard=handle.retained.guard)):
                     self.cleanup_uncertain = "host-only failed admission may have released user code"
                     raise ConflictError(self.cleanup_uncertain)
-                if handle.retained.poll() is None:
-                    handle.broker.signal_failed_admission(runtime_platform.KILL, expected_pid=handle.worker.pid)
-                    handle.retained.wait(max(1.0, self.cleanup_timeout_seconds))
+                try:
+                    if handle.retained.poll() is None:
+                        handle.broker.signal_failed_admission(runtime_platform.KILL, expected_pid=handle.worker.pid)
+                        handle.retained.wait(max(1.0, self.cleanup_timeout_seconds))
+                except BaseException:
+                    handle.broker.failed_admission_never_released(
+                        handle.worker, reap_guard=handle.retained.guard, invalidate=True)
+                    raise
+                if not handle.broker.failed_admission_never_released(
+                        handle.worker, reap_guard=handle.retained.guard):
+                    self.cleanup_uncertain = "host-only failed admission may have released user code"
+                    raise ConflictError(self.cleanup_uncertain)
             else:
                 bound = {k: handle.preparation[k] for k in ("version", "operation_id", "channel_id", "owner_epoch")}
                 request = {**bound, "command": "abort_local_execution", "profile_digest": self.profile.profile_digest,
@@ -733,9 +754,17 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
                     or not handle.broker.failed_admission_never_released(
                         handle.worker, reap_guard=handle.retained.guard)):
                 raise ConflictError("relay failed admission may have released user code; cleanup unresolved")
-            if handle.retained.poll() is None:
-                handle.broker.signal_failed_admission(runtime_platform.KILL, expected_pid=handle.worker.pid)
-                handle.retained.wait(max(1.0, self.cleanup_timeout_seconds))
+            try:
+                if handle.retained.poll() is None:
+                    handle.broker.signal_failed_admission(runtime_platform.KILL, expected_pid=handle.worker.pid)
+                    handle.retained.wait(max(1.0, self.cleanup_timeout_seconds))
+            except BaseException:
+                handle.broker.failed_admission_never_released(
+                    handle.worker, reap_guard=handle.retained.guard, invalidate=True)
+                raise
+            if not handle.broker.failed_admission_never_released(
+                    handle.worker, reap_guard=handle.retained.guard):
+                raise ConflictError("relay failed admission may have released user code; cleanup unresolved")
         else:
             response = self._rpc(handle, {"version": "runtime.local-execution-control/v1", "command": "abort"})
             if not isinstance(response.get("host_exit_code"), int) or isinstance(response["host_exit_code"], bool) or response.get("host_result", {}).get("status") != "cleaned":

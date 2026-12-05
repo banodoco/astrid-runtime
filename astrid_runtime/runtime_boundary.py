@@ -1045,6 +1045,25 @@ class LocalRuntimeBoundary:
                         or retained.child is not process
                         or not broker.failed_admission_never_released(process, reap_guard=retained.guard)):
                     raise CustodyError("Runtime failed admission may have released user code; cleanup unresolved")
+                # A positive wait before any cleanup refusal is distinct from
+                # a root exit racing a contradictory custody observation.
+                try:
+                    if _poll_runtime_child(process) is None:
+                        broker.close_post_exec_channel()
+                        broker.set_cleanup_deadline(time.monotonic() + grace + 2.0)
+                        if broker.authority_scope_root is not None:
+                            close_authority_scope(broker.authority_scope_root, deadline=time.monotonic() + grace + 2.0)
+                        broker.signal_failed_admission(platform.KILL, expected_pid=process.pid)
+                        _wait_runtime_child(process, 2.0)
+                except BaseException:
+                    # Even a later positive sole wait cannot undo this
+                    # refusal, including a refusal before the native provider.
+                    broker.failed_admission_never_released(process, reap_guard=retained.guard, invalidate=True)
+                    raise
+                if not broker.failed_admission_never_released(process, reap_guard=retained.guard):
+                    raise CustodyError("Runtime failed admission may have released user code; cleanup unresolved")
+                _close_runtime_child(process)
+                return
             if _poll_runtime_child(process) is not None:
                 _close_runtime_child(process)
                 return
@@ -1057,9 +1076,8 @@ class LocalRuntimeBoundary:
             broker.set_cleanup_deadline(deadline)
             if broker.authority_scope_root is not None:
                 close_authority_scope(broker.authority_scope_root, deadline=deadline)
-            signal_owned = broker.signal_failed_admission if failed else broker.signal
-            signals = ((platform.KILL, 2.0),) if failed else ((platform.TERM, grace), (platform.KILL, 2.0))
-            for signum, timeout in signals:
+            signal_owned = broker.signal
+            for signum, timeout in ((platform.TERM, grace), (platform.KILL, 2.0)):
                 if _poll_runtime_child(process) is not None:
                     _close_runtime_child(process)
                     return

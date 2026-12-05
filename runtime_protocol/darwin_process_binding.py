@@ -517,12 +517,21 @@ class OwnedChildHandle(PeerHandle):
                 raise DarwinBindingError("Darwin owned launch suspension changed")
             return value
 
-    def signal(self, signum, *, words=None):
+    def signal(self, signum, *, words=None, require_suspended=False):
         _admit_signal(signum)
+        if require_suspended:
+            # The narrow failed-admission route supplies the exact role token.
+            # Preserve the module signal's token-shape admission even when the
+            # broker invokes this owned-handle method directly.
+            _token_from_words(words)
         with self._reap_guard, self._wait_guard, self._lock:
-            self._check_child_locked()
+            before = self._check_child_locked()
+            if require_suspended and (self._resume_consumed or before["status"] != 4):
+                raise DarwinBindingError("Darwin owned launch is not an unreleased suspended child")
             value = self._verify_locked()
-            self._check_child_locked()
+            after = self._check_child_locked()
+            if require_suspended and after["status"] != 4:
+                raise DarwinBindingError("Darwin owned launch suspension changed")
             if words is not None and list(words) != value["words"]:
                 raise DarwinBindingError("Darwin process token differs from retained authority")
             _send_signal(value["words"], signum)
