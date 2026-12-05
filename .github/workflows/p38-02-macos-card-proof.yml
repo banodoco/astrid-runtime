@@ -1,0 +1,471 @@
+name: P38-02 card proof (hosted macOS)
+on:
+  push:
+    branches: ['proof/38/02-macos-card']
+permissions:
+  contents: read
+jobs:
+  macos-card:
+    if: github.repository == 'banodoco/astrid-runtime' && github.ref == 'refs/heads/proof/38/02-macos-card' && github.event.created == true
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      RUNTIME_SHA: 'e040fb405e311aef07e0a6a7ec3c0b7a89aa69fe'
+      RUNTIME_TREE: '0012d05bff55ddb9466b4e2f0155dc9843c209d3'
+      AGENT_SHA: '0e1543e0da2215db9cb3320cfd1083174c3c62a9'
+      AGENT_TREE: 'f5744c903c3d681518510204d8e2e3e96825144d'
+      ASTRID_CHECKOUT: ${{ github.workspace }}/../astrid-agent
+      PROOF_DIR: ${{ runner.temp }}/p38-02-macos-card
+      PYTEST_ADDOPTS: ''
+      PYTEST_PLUGINS: ''
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+      PYTHONPATH: ''
+      PYTHONHOME: ''
+      PYTHONUSERBASE: ''
+      PYTHONOPTIMIZE: ''
+      PYTHONNOUSERSITE: '1'
+      COVERAGE_PROCESS_START: ''
+      LD_PRELOAD: ''
+      DYLD_INSERT_LIBRARIES: ''
+      BASH_ENV: ''
+      ENV: ''
+    steps:
+      - name: Record actual runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROOF_DIR"
+          {
+            echo "event-head=$GITHUB_SHA ref=$GITHUB_REF"
+            echo "runner=$RUNNER_OS/$RUNNER_ARCH image=${ImageOS:-unset} version=${ImageVersion:-unset}"
+            sw_vers
+            uname -a
+            id
+          } | tee "$PROOF_DIR/runner.txt"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify proof-only commit and detach exact Runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $RUNTIME_SHA"
+          test "$(git diff --name-status "$RUNTIME_SHA" "$GITHUB_SHA")" = "$(printf 'A\t.github/workflows/p38-02-macos-card-proof.yml')"
+          git checkout --detach "$RUNTIME_SHA"
+          test "$(git rev-parse HEAD)" = "$RUNTIME_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$RUNTIME_TREE"
+          test "$(cat tests/astrid-agent.pin)" = "$AGENT_SHA"
+          git diff --exit-code HEAD --
+          {
+            echo "workflow-event-head=$GITHUB_SHA"
+            echo "Runtime: $(git rev-parse HEAD)"
+            echo "Runtime tree: $(git rev-parse HEAD^{tree})"
+            echo "Agent pin: $(cat tests/astrid-agent.pin)"
+            git status --porcelain
+          } | tee "$PROOF_DIR/runtime.txt"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11.9'
+      - name: Verify genuine proof-ref creation event
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY' | tee "$PROOF_DIR/push-event.json"
+          import json, os
+          from pathlib import Path
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          actual = {
+              "event": os.environ["GITHUB_EVENT_NAME"],
+              "repository": event["repository"]["full_name"],
+              "ref": event["ref"], "created": event["created"],
+              "deleted": event["deleted"], "after": event["after"],
+              "before": event["before"],
+          }
+          print(json.dumps(actual, indent=2))
+          assert actual["event"] == "push"
+          assert actual["repository"] == "banodoco/astrid-runtime"
+          assert actual["ref"] == "refs/heads/proof/38/02-macos-card" == os.environ["GITHUB_REF"]
+          assert actual["created"] is True and actual["deleted"] is False
+          assert actual["after"] == os.environ["GITHUB_SHA"]
+          PY
+      - name: Checkout exact recorded Agent
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init --quiet "$ASTRID_CHECKOUT"
+          git -C "$ASTRID_CHECKOUT" remote add origin https://github.com/banodoco/astrid-agent
+          git -C "$ASTRID_CHECKOUT" fetch --no-tags --depth=1 origin "$AGENT_SHA"
+          git -C "$ASTRID_CHECKOUT" checkout --detach --quiet FETCH_HEAD
+          test "$(git -C "$ASTRID_CHECKOUT" rev-parse HEAD)" = "$AGENT_SHA"
+          test "$(git -C "$ASTRID_CHECKOUT" rev-parse HEAD^{tree})" = "$AGENT_TREE"
+          git -C "$ASTRID_CHECKOUT" diff --exit-code HEAD --
+          {
+            echo "Agent: $(git -C "$ASTRID_CHECKOUT" rev-parse HEAD)"
+            echo "Agent tree: $(git -C "$ASTRID_CHECKOUT" rev-parse HEAD^{tree})"
+          } | tee "$PROOF_DIR/agent.txt"
+      - name: Install same editable source pair as CI unit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install -e '.[test]'
+          python -m pip install -e "$ASTRID_CHECKOUT"
+          python -m pip freeze --all | tee "$PROOF_DIR/pip-freeze.txt"
+          set +e
+          python -m pip check 2>&1 | tee "$PROOF_DIR/pip-check.log"
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          printf '%s\n' "${codes[0]}" > "$PROOF_DIR/pip-check.exit"
+          echo "pip check exit=${codes[0]} tee exit=${codes[1]}"
+          if [ "${codes[0]}" -ne 0 ]; then exit "${codes[0]}"; fi
+          exit "${codes[1]}"
+      - name: Verify interpreter and isolated import origins
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I - <<'PY' | tee "$PROOF_DIR/import-origins.txt"
+          import importlib
+          import os
+          import platform
+          import sys
+          from pathlib import Path
+          runtime = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          agent = Path(os.environ["ASTRID_CHECKOUT"]).resolve()
+          print("Python:", sys.version, "executable:", sys.executable)
+          print("Platform:", platform.platform(), "machine:", platform.machine())
+          assert sys.platform == "darwin"
+          assert sys.version_info[:3] == (3, 11, 9)
+          for name, root in (
+              ("runtime_protocol.process_binding", runtime),
+              ("runtime_protocol.darwin_process_binding", runtime),
+              ("runtime_protocol.platform", runtime),
+              ("runtime_protocol.local_worker_handoff", runtime),
+              ("runtime_protocol.local_execution_handoff", runtime),
+              ("astrid_runtime.custody_broker", runtime),
+              ("astrid_runtime.runtime_boundary", runtime),
+              ("astrid", agent),
+          ):
+              module = importlib.import_module(name)
+              path = Path(module.__file__).resolve()
+              print(f"{name}: {path}")
+              assert path.is_relative_to(root), (name, path, root)
+          PY
+      - name: Prepare temporary read-only pytest nodeid recorder
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$PROOF_DIR/card-proof.py" <<'PY'
+          import collections
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+          
+          FILES = (
+              "tests/test_process_binding_provider.py",
+              "tests/test_role_custody_authority.py",
+              "tests/test_local_worker_handoff.py",
+          )
+          ROOT = Path(os.environ["PROOF_DIR"])
+          ENTRY = 'import os,runpy; runpy.run_path(os.path.join(os.environ["PROOF_DIR"], "card-proof.py"), run_name="__main__")'
+          
+          
+          class Recorder:
+              """Observe pytest hooks only. No selection, outcome or fixture mutation."""
+              def __init__(self, path):
+                  self.path = Path(path)
+                  # Fresh file only. Do not mix receipts from attempts.
+                  with self.path.open("x", encoding="utf-8"):
+                      pass
+          
+              def emit(self, event, **fields):
+                  with self.path.open("a", encoding="utf-8") as stream:
+                      stream.write(json.dumps({"event": event, **fields}) + "\n")
+          
+              def pytest_collection_finish(self, session):
+                  self.emit("collection", nodeids=[item.nodeid for item in session.items])
+          
+              def pytest_deselected(self, items):
+                  self.emit("deselected", nodeids=[item.nodeid for item in items])
+          
+              def pytest_collectreport(self, report):
+                  if not report.passed:
+                      self.emit("collect-report", nodeid=report.nodeid,
+                                outcome=report.outcome, detail=report.longreprtext)
+          
+              def pytest_runtest_logstart(self, nodeid, location):
+                  self.emit("start", nodeid=nodeid)
+          
+              def pytest_runtest_logreport(self, report):
+                  self.emit("report", nodeid=report.nodeid, when=report.when,
+                            outcome=report.outcome, wasxfail=getattr(report, "wasxfail", None),
+                            detail=report.longreprtext if report.longrepr is not None else "")
+          
+              def pytest_runtest_logfinish(self, nodeid, location):
+                  self.emit("finish", nodeid=nodeid)
+          
+          
+          def compare(expected, actual):
+              want, got = collections.Counter(expected), collections.Counter(actual)
+              return {
+                  "missing": sorted((want - got).elements()),
+                  "unexpected": sorted((got - want).elements()),
+                  "duplicate_expected": sorted(n for n, c in want.items() if c != 1),
+                  "duplicate_actual": sorted(n for n, c in got.items() if c != 1),
+              }
+          
+          
+          def audit(collection_events, run_events, files):
+              errors = []
+          
+              def ids(events, name):
+                  return [e["nodeid"] for e in events if e["event"] == name]
+          
+              def collected(events, label):
+                  snapshots = [e["nodeids"] for e in events if e["event"] == "collection"]
+                  if len(snapshots) != 1:
+                      errors.append(f"{label}: expected exactly one collection snapshot, got {len(snapshots)}")
+                  return [n for snapshot in snapshots for n in snapshot]
+          
+              expected = collected(collection_events, "collection")
+              actual_collection = collected(run_events, "execution collection")
+              starts = ids(run_events, "start")
+              finishes = ids(run_events, "finish")
+              reports = [e for e in run_events if e["event"] == "report"]
+              phases = {phase: [r["nodeid"] for r in reports if r["when"] == phase]
+                        for phase in ("setup", "call", "teardown")}
+              expected_calls = [r["nodeid"] for r in reports
+                                if r["when"] == "setup" and r["outcome"] == "passed"]
+              comparisons = {
+                  "execution_collection": compare(expected, actual_collection),
+                  "started": compare(expected, starts),
+                  "finished": compare(expected, finishes),
+                  "setup": compare(expected, phases["setup"]),
+                  "teardown": compare(expected, phases["teardown"]),
+                  "call": compare(expected_calls, phases["call"]),
+              }
+              for label, diff in comparisons.items():
+                  if any(diff.values()):
+                      errors.append(f"{label}: nodeid multiset mismatch")
+              if not expected or any(not any(n.startswith(f + "::") for f in files) for n in expected):
+                  errors.append("empty or out-of-scope collection")
+              if any(e["when"] not in phases or e["outcome"] not in {"passed", "failed", "skipped"}
+                     for e in reports):
+                  errors.append("unexpected report phase/outcome")
+              exclusions = [e for e in collection_events + run_events
+                            if e["event"] in {"deselected", "collect-report"}]
+              if exclusions:
+                  errors.append("collection deselection/failure/skip must not disappear")
+              if any(e["event"] in {"start", "finish", "report"} for e in collection_events):
+                  errors.append("collection-only session unexpectedly executed a test")
+          
+              by_node = collections.defaultdict(list)
+              for r in reports:
+                  by_node[r["nodeid"]].append(r)
+              outcomes = []
+              for node in sorted(set(expected) | set(by_node)):
+                  recs = by_node[node]
+                  if any(r["outcome"] == "failed" for r in recs):
+                      status = "failed"
+                  elif any(r["wasxfail"] is not None for r in recs):
+                      status = "xfailed" if any(r["outcome"] == "skipped" for r in recs) else "xpassed"
+                  elif any(r["outcome"] == "skipped" for r in recs):
+                      status = "skipped"
+                  elif (collections.Counter(r["when"] for r in recs) ==
+                        collections.Counter(("setup", "call", "teardown"))
+                        and all(r["outcome"] == "passed" for r in recs)):
+                      status = "passed"
+                  else:
+                      status = "incomplete"
+                  outcomes.append({"nodeid": node, "status": status, "reports": recs})
+              counts = dict(collections.Counter(o["status"] for o in outcomes))
+              per_file = {
+                  f: {
+                      "collected": sum(n.startswith(f + "::") for n in expected),
+                      "reported": sum(o["nodeid"].startswith(f + "::") and bool(o["reports"]) for o in outcomes),
+                      "outcomes": dict(collections.Counter(o["status"] for o in outcomes
+                                                          if o["nodeid"].startswith(f + "::"))),
+                  } for f in files
+              }
+              if not all(c["collected"] and c["outcomes"].get("passed", 0) for c in per_file.values()):
+                  errors.append("each required file must collect nodes and report a genuine passing node")
+              if any(counts.get(k, 0) for k in ("failed", "xfailed", "xpassed", "incomplete")):
+                  errors.append("nonpassing outcome other than an explicitly reported skip")
+              return {"collected": expected, "execution_collected": actual_collection,
+                      "started": starts, "finished": finishes, "comparisons": comparisons,
+                      "exclusions": exclusions, "outcomes": outcomes, "counts": counts,
+                      "per_file": per_file, "errors": errors}
+          
+          
+          def read_events(path):
+              with path.open(encoding="utf-8") as stream:
+                  return [json.loads(line) for line in stream]
+          
+          
+          def read_exit(path):
+              return int(path.read_text(encoding="utf-8").strip())
+          
+          
+          def selftest():
+              # Entirely disposable synthetic accounting fixtures; never in the Runtime checkout.
+              root = ROOT / "accounting-control"
+              root.mkdir()
+              (root / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+              (root / "test_accounting.py").write_text(
+                  "import pytest\n"
+                  "class TestAccounting:\n"
+                  "    @pytest.mark.parametrize('value', [1, 2], ids=['one', 'two-2'])\n"
+                  "    def test_parameter(self, value):\n"
+                  "        assert value > 0\n"
+                  "def test_plain():\n"
+                  "    assert True\n"
+                  "@pytest.mark.skip(reason='synthetic accounting skip, not a card test')\n"
+                  "def test_skipped():\n"
+                  "    assert False\n", encoding="utf-8")
+              base = [sys.executable, "-c", ENTRY, "pytest"]
+              opts = ["-q", "-rA", "-c", str(root / "pytest.ini"), "--noconftest",
+                      "-m", "", "-o", "addopts=", "test_accounting.py"]
+              cpath, rpath = root / "collection.jsonl", root / "execution.jsonl"
+              subprocess.run(base + [str(cpath), "--collect-only", *opts], cwd=root, check=True)
+              subprocess.run(base + [str(rpath), *opts, f"--junitxml={root / 'synthetic.xml'}"],
+                             cwd=root, check=True)
+              ce, re = read_events(cpath), read_events(rpath)
+              good = audit(ce, re, ("test_accounting.py",))
+              want = {"test_accounting.py::TestAccounting::test_parameter[one]",
+                      "test_accounting.py::TestAccounting::test_parameter[two-2]",
+                      "test_accounting.py::test_plain", "test_accounting.py::test_skipped"}
+              assert set(good["collected"]) == want
+              assert not good["errors"] and good["counts"] == {"passed": 3, "skipped": 1}, good
+              skip = next(o for o in good["outcomes"] if o["status"] == "skipped")
+              assert any("synthetic accounting skip" in r["detail"] for r in skip["reports"])
+              target = "test_accounting.py::TestAccounting::test_parameter[two-2]"
+              duplicate = audit(ce, re + [e for e in re if e.get("nodeid") == target],
+                                ("test_accounting.py",))
+              missing = audit(ce, [e for e in re if e.get("nodeid") != target],
+                              ("test_accounting.py",))
+              assert duplicate["errors"] and target in duplicate["comparisons"]["started"]["duplicate_actual"]
+              assert missing["errors"] and target in missing["comparisons"]["started"]["missing"]
+              assert target in missing["comparisons"]["setup"]["missing"]
+              (root / "selftest.json").write_text(json.dumps(
+                  {"positive": good, "duplicate_negative": duplicate, "missing_negative": missing},
+                  indent=2) + "\n", encoding="utf-8")
+              print("ACCOUNTING SELFTEST: class + parameter ids, skip not credited, duplicate and missing node negatives PASS")
+          
+          
+          def summarize():
+              report = {"errors": []}
+              try:
+                  report = audit(read_events(ROOT / "collection.jsonl"),
+                                 read_events(ROOT / "execution.jsonl"), FILES)
+              except (OSError, ValueError, KeyError, TypeError) as exc:
+                  report["errors"].append(f"nodeid evidence unavailable: {exc}")
+              for label, name in (("collection_exit", "collection.exit"), ("pytest_exit", "card.exit")):
+                  try:
+                      report[label] = read_exit(ROOT / name)
+                  except (OSError, ValueError) as exc:
+                      report[label] = None
+                      report["errors"].append(f"{label} unavailable: {exc}")
+                  if report[label] != 0:
+                      report["errors"].append(f"{label} not zero: {report[label]}")
+              # JUnit stays raw corroboration; never reconstruct identity from file/name/classname.
+              try:
+                  xml = ET.parse(ROOT / "card.xml").getroot()
+                  cases = list(xml.iter("testcase"))
+                  report["junit"] = {"testcases": len(cases),
+                                     "suites": [dict(s.attrib) for s in xml.iter("testsuite")],
+                                     "case_tags": dict(collections.Counter(
+                                         c.tag for case in cases for c in case
+                                         if c.tag in ("error", "failure", "skipped")))}
+                  if not cases or len(cases) != len(report.get("collected", [])):
+                      report["errors"].append("JUnit testcase count differs from full collection")
+                  if any(report["junit"]["case_tags"].get(k, 0) for k in ("error", "failure")):
+                      report["errors"].append("JUnit reports errors/failures")
+              except (OSError, ET.ParseError) as exc:
+                  report["errors"].append(f"JUnit unavailable: {exc}")
+              (ROOT / "outcomes.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+              print("Collection exit:", report.get("collection_exit"), "pytest exit:", report.get("pytest_exit"))
+              print("Exact nodeid counts:", report.get("counts"), "per file:", report.get("per_file"))
+              print("JUnit:", report.get("junit"))
+              print("Nodeid comparisons:", report.get("comparisons"))
+              for outcome in report.get("outcomes", []):
+                  if outcome["status"] != "passed":
+                      print("NOT A PASS:", outcome["nodeid"], outcome["status"], outcome["reports"])
+              if report["errors"]:
+                  print("INCOMPLETE/FAILED card evidence:", report["errors"])
+                  return 1
+              print("All collected nodes accounted for; skipped nodes still require applicability disposition.")
+              return 0
+          
+          
+          if __name__ == "__main__":
+              mode = sys.argv[1]
+              if mode == "pytest":
+                  import pytest
+                  # Called via python -c/runpy so sys.path[0] is cwd, as for python -m pytest.
+                  sys.exit(int(pytest.main(sys.argv[3:], plugins=[Recorder(sys.argv[2])])))
+              if mode == "selftest":
+                  selftest()
+              elif mode == "summarize":
+                  sys.exit(summarize())
+              else:
+                  raise SystemExit("unknown proof driver mode")
+          PY
+      - name: Verify exact nodeid accounting before card tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -c 'import os,runpy; runpy.run_path(os.path.join(os.environ["PROOF_DIR"], "card-proof.py"), run_name="__main__")' selftest 2>&1 | tee "$PROOF_DIR/accounting-control.log"
+      - name: Collect exact card files (all marks)
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          python -c 'import os,runpy; runpy.run_path(os.path.join(os.environ["PROOF_DIR"], "card-proof.py"), run_name="__main__")' pytest "$PROOF_DIR/collection.jsonl" --collect-only -q -m "" -o addopts= -o 'python_files=test_*.py' -o 'python_classes=Test*' -o 'python_functions=test_*' -o timeout=600 -p pytest_timeout tests/test_process_binding_provider.py tests/test_role_custody_authority.py tests/test_local_worker_handoff.py 2>&1 | tee "$PROOF_DIR/collection.log"
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          printf '%s\n' "${codes[0]}" > "$PROOF_DIR/collection.exit"
+          echo "collection pytest exit=${codes[0]} tee exit=${codes[1]}"
+          if [ "${codes[0]}" -ne 0 ]; then exit "${codes[0]}"; fi
+          exit "${codes[1]}"
+      - name: Run exact card files serially (all marks)
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          python -c 'import os,runpy; runpy.run_path(os.path.join(os.environ["PROOF_DIR"], "card-proof.py"), run_name="__main__")' pytest "$PROOF_DIR/execution.jsonl" -vv -rA -m "" -o addopts= -o 'python_files=test_*.py' -o 'python_classes=Test*' -o 'python_functions=test_*' -o timeout=600 -p pytest_timeout -o junit_family=xunit1 --junitxml="$PROOF_DIR/card.xml" tests/test_process_binding_provider.py tests/test_role_custody_authority.py tests/test_local_worker_handoff.py 2>&1 | tee "$PROOF_DIR/card.log"
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          printf '%s\n' "${codes[0]}" > "$PROOF_DIR/card.exit"
+          echo "card pytest exit=${codes[0]} tee exit=${codes[1]}"
+          if [ "${codes[0]}" -ne 0 ]; then exit "${codes[0]}"; fi
+          exit "${codes[1]}"
+      - name: Account for exact collection, report nodeids and raw JUnit
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$PROOF_DIR/card-proof.py" || { echo "INCOMPLETE: proof driver never prepared"; exit 1; }
+          python -c 'import os,runpy; runpy.run_path(os.path.join(os.environ["PROOF_DIR"], "card-proof.py"), run_name="__main__")' summarize
+      - name: Verify tracked checkout integrity after tests
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RUNTIME_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$RUNTIME_TREE"
+          git diff --exit-code HEAD --
+          test "$(git -C "$ASTRID_CHECKOUT" rev-parse HEAD)" = "$AGENT_SHA"
+          test "$(git -C "$ASTRID_CHECKOUT" rev-parse HEAD^{tree})" = "$AGENT_TREE"
+          git -C "$ASTRID_CHECKOUT" diff --exit-code HEAD --
+      - name: Upload raw evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: p38-02-macos-card-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/p38-02-macos-card/
+          if-no-files-found: error
+          retention-days: 30
