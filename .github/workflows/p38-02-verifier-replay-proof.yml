@@ -1,0 +1,113 @@
+name: P38-02 actual receipt replay proof
+on:
+  push:
+    branches: [proof/38/02-verifier-replay]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verifier-replay:
+    if: github.repository == 'banodoco/astrid-runtime' && github.ref == 'refs/heads/proof/38/02-verifier-replay' && github.event.created == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RUNTIME_SHA: bdb3aec819a66b23428823acc8a58d84c0017300
+      RUNTIME_TREE: 5ca534a49da62cfd5cfc1e4c1412256adfeaf804
+      DEV_SHA: 26f3a36f2ac5b7516e6464b0b82bd5aa2e53eec2
+      DEV_TREE: f960af58db4106cea45a242d9c8f1c2fa7bd7e3f
+      LOG_BLOB: a062f380b8b7396f8c852d078530794fad74cc71
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify proof-only event and exact Runtime checkout and captured log
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$RUNTIME_SHA"
+          test "$(git rev-list --parents -n1 HEAD | wc -w | tr -d ' ')" = 2
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/p38-02-verifier-replay-proof.yml\nA\tproof/38/02-verifier-replay/mac-job-145810041227.log')"
+          test "$(git rev-parse "HEAD:proof/38/02-verifier-replay/mac-job-145810041227.log")" = "$LOG_BLOB"
+          CAPTURE="$RUNNER_TEMP/mac-job.log"
+          git show "HEAD:proof/38/02-verifier-replay/mac-job-145810041227.log" > "$CAPTURE"
+          test "$(git hash-object "$CAPTURE")" = "$LOG_BLOB"
+          echo "CAPTURE=$CAPTURE" >> "$GITHUB_ENV"
+          echo "captured log Git blob=$LOG_BLOB"
+          sha256sum "$CAPTURE"
+          git checkout --detach "$RUNTIME_SHA"
+          test "$(git rev-parse HEAD)" = "$RUNTIME_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$RUNTIME_TREE"
+          git diff --exit-code HEAD --
+          echo "event-head=$GITHUB_SHA"
+          echo "Runtime: $(git rev-parse HEAD)"
+      - name: Checkout exact Dev verifier
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEV_CHECKOUT="$RUNNER_TEMP/astrid-dev"
+          git init --quiet "$DEV_CHECKOUT"
+          git -C "$DEV_CHECKOUT" remote add origin https://github.com/banodoco/astrid-dev
+          git -C "$DEV_CHECKOUT" fetch --no-tags --depth=1 origin "$DEV_SHA"
+          git -C "$DEV_CHECKOUT" checkout --detach --quiet FETCH_HEAD
+          test "$(git -C "$DEV_CHECKOUT" rev-parse HEAD)" = "$DEV_SHA"
+          test "$(git -C "$DEV_CHECKOUT" rev-parse HEAD^{tree})" = "$DEV_TREE"
+          git -C "$DEV_CHECKOUT" diff --exit-code HEAD --
+          echo "DEV_CHECKOUT=$DEV_CHECKOUT" >> "$GITHUB_ENV"
+          echo "Dev: $(git -C "$DEV_CHECKOUT" rev-parse HEAD)"
+          echo "Dev tree: $(git -C "$DEV_CHECKOUT" rev-parse HEAD^{tree})"
+          python3 --version
+      - name: Run existing and new verifier tests
+        shell: bash
+        run: cd "$DEV_CHECKOUT" && python3 -m unittest discover -s scripts -p test_p38_native_proof.py -v
+      - name: Replay independently fetched actual job log with live API source binding
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$DEV_CHECKOUT"
+          PYTHONPATH=scripts python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          from p38_native_proof import ANCHOR_URL, ANCHOR_TIME, FILES, verify_native_proof, _MACOS_OS_SKIPS
+          def api(method, endpoint):
+              assert method == "GET"
+              result = subprocess.run(["gh", "api", "--hostname", "github.com", "--method", "GET", endpoint],
+                                      capture_output=True, encoding="utf-8", timeout=60, check=False)
+              if result.returncode:
+                  raise RuntimeError(f"GitHub API read failed for {endpoint}: {result.stderr.strip()}")
+              return json.loads(result.stdout)
+          def captured_log(repo, job):
+              assert (repo, job) == ("banodoco/astrid-runtime", 145810041227)
+              return Path(os.environ["CAPTURE"]).read_bytes().decode("utf-8")
+          source = "bdb3aec819a66b23428823acc8a58d84c0017300"
+          event = "03eedb0d3fc6f961416f51ba6904e582ddb89cec"
+          job = "https://github.com/banodoco/astrid-runtime/actions/runs/47563537739/job/145810041227"
+          skips = " ".join(sorted(_MACOS_OS_SKIPS))
+          claims = "Linux-only OS applicability not credited: " + skips
+          fields = {
+              "job-order": ANCHOR_URL, "job-order-created-at": ANCHOR_TIME,
+              "job": job, "job-name": "macos-card", "runner-image": "macos-26-arm64 20261130.0538.1",
+              "runner-os": "macOS 26.7.2", "commit": source, "event-commit": event, "result": "PASS",
+              "selectors": " ".join(FILES["38-02"]), "os-skips": skips, "claims left": claims}
+          receipt = "\n".join(f"{key}: {value}" for key, value in fields.items()) + "\n"
+          accepted = verify_native_proof(card="38-02", sha=source, receipt=receipt, claims=claims, api=api, read_log=captured_log)
+          assert accepted == job
+          print("ACTUAL MAC CAPTURE REPLAY VERIFIED", accepted, "source", source, "event", event)
+          wrong = "e040fb405e311aef07e0a6a7ec3c0b7a89aa69fe"
+          try:
+              verify_native_proof(card="38-02", sha=wrong, receipt=receipt.replace("commit: " + source, "commit: " + wrong),
+                                  claims=claims, api=api, read_log=captured_log)
+          except ValueError:
+              print("LIVE GIT OBJECT NEGATIVE: different source refused")
+          else:
+              raise AssertionError("different source accepted")
+          PY
+      - name: Verify unchanged checkouts
+        if: always()
+        shell: bash
+        run: |
+          git diff --exit-code HEAD --
+          git -C "$DEV_CHECKOUT" diff --exit-code HEAD --
