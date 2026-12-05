@@ -1095,7 +1095,12 @@ class MediaReads:
             # digest: existing selections and their historical pins stay valid.
             from types import SimpleNamespace
             staged = SimpleNamespace(path=self.service.cas.path_for(record["object_id"][7:]))
-            dimensions = self.service._validate_media_file(staged, entry["media_type"])
+            # Dimensions are an enrichment: bytes the local decoder cannot read
+            # leave the verified row as the catalog stored it.
+            try:
+                dimensions = self.service._validate_media_file(staged, entry["media_type"])
+            except ValidationError:
+                dimensions = None
             if dimensions:
                 result.update(dimensions)
         return result

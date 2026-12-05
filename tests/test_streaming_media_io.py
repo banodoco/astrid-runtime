@@ -187,6 +187,28 @@ def test_image_import_and_legacy_catalog_verified_dimensions(service):
     assert tuple(service.store.conn.iterdump()) == before
 
 
+
+def test_verified_image_read_without_dimensions_survives_an_undecodable_probe(service, monkeypatch):
+    project = service.create_project({'name': 'Images', 'slug': 'images'}, idempotency_key='images')['id']
+    imported = service.import_media(project, PNG, media_type='image/png', actor_id='owner',
+                                    idempotency_key='image')['data']
+    generation = service.get_generation(imported['generation_id'])
+    metadata = generation['metadata']
+    metadata['params']['width'] = metadata['params']['height'] = None
+    service.store.conn.execute('UPDATE generations SET metadata_json=? WHERE id=?',
+                               (json.dumps(metadata), imported['generation_id']))
+    selection = service.get_project_media_selection(project, {
+        'asset': 'legacy', 'generation_id': imported['generation_id'],
+        'variant_id': imported['variant_id']}, authorize=lambda: None)
+    # Dimensions are an optional enrichment: bytes the decoder cannot read must not
+    # turn a verified selection read into a failure.
+    def undecodable(*args, **kwargs):
+        raise ValidationError('media import is not locally decodable')
+    monkeypatch.setattr(service, '_validate_media_file', undecodable)
+    verified = service.get_project_verified_media(project, selection, authorize=lambda: None)
+    assert verified['selection'] == selection
+    assert 'width' not in verified and 'height' not in verified
+
 @pytest.mark.parametrize(('data', 'media_type'), [(b'not a PNG', 'image/png'), (PNG, 'video/mp4'), (PNG, 'image/jpeg'), (b'#EXTM3U\nhttps://example.com/file', 'video/mp4')])
 def test_ui_media_validation_rejects_undecodable_or_mismatched_data(service, data, media_type):
     project = service.create_project({'name': 'Bad media', 'slug': 'bad'}, idempotency_key='bad-project')['id']
