@@ -265,7 +265,7 @@ def self_check(contract):
     """Synthetic, non-native checks of failure modes; never imports product/pytest."""
     import tempfile
     from .observe import Buffer, Observer
-    from .win32 import layout_checks, unchanged_result
+    from .win32 import layout_checks, unchanged_result, scalar, PTR
 
     checks = []
     def check(value, name):
@@ -283,6 +283,8 @@ def self_check(contract):
         else:
             raise ValueError("bad IDs accepted")
     check(layout_checks()["entry"] == 136, "Windows x64 ctypes layout (no DLL load)")
+    check(scalar(None) == 0 and scalar(PTR()) == 0 and scalar(PTR(40)) == 40,
+          "null/raw/ctypes handle values retain failed-call evidence")
     buffer = Buffer(1)
     buffer.append(1)
     check(not buffer.append(2) and buffer.values() == [1] and buffer.dropped == 1, "no-wrap overflow records loss")

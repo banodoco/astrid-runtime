@@ -68,7 +68,8 @@ def layout_checks():
 
 
 def scalar(value):
-    return int(value.value if hasattr(value, "value") else value or 0)
+    raw = value.value if hasattr(value, "value") else value
+    return int(raw or 0)
 
 
 class ErrorState:
