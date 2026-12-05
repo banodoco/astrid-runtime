@@ -1664,6 +1664,8 @@ def test_windows_native_repeated_retention_and_channel_close_release_handles(nat
     for _ in range(20):
         with windows.retain_peer(channel, expected=expected) as retained:
             assert retained.verify()["pid"] == child.pid
+        assert retained._handle is None and retained._close_state == "closed"
+    del retained
     assert count() == before
     pin = windows._pins[channel][0]
     channel.close()
