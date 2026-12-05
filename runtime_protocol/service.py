@@ -1667,6 +1667,27 @@ class RuntimeService:
             "updated_at": value["updated_at"],
         }
 
+    @_verified_mutation
+    def clear_project_selection(self, actor_id, *, idempotency_key):
+        require_idempotency_key(idempotency_key)
+        kind = "project.selection.clear"
+        request_hash = hashlib.sha256(canonical_json({
+            "actor_id": actor_id, "scopes": ["user", "workspace"],
+        }).encode()).hexdigest()
+        with self.store._transaction():
+            replayed, result = self._command_replay_state(
+                kind, actor_id, idempotency_key, request_hash,
+            )
+            if replayed:
+                return result
+            self.store.clear_project_selection(actor_id)
+            # A completed empty clear still fences retries after a later select.
+            # This actor command has no single project or project sequence.
+            return self._command_record(
+                kind, actor_id, idempotency_key, request_hash,
+                result=None, project_id=None,
+            )
+
     def current_project(self, actor_id):
         value = self.store.current_project(actor_id)
         return {

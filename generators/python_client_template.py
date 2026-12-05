@@ -1168,6 +1168,9 @@ class WorkspaceClient:
     def current_project(self) -> Mapping[str, Any]:
         return self._json(self._request("GET", "/v1/projects/selection")[2])
 
+    def clear_project_selection(self, *, idempotency_key: str) -> None:
+        self._request("DELETE", "/v1/projects/selection", headers={"Idempotency-Key": idempotency_key}, expected=(204,))
+
     def ingest_object(self, data: bytes, *, media_type: str, idempotency_key: str, filename: str | None = None, upload_binding: Mapping[str, Any] | None = None) -> MutationResult:
         headers = {"Content-Type": media_type, "Idempotency-Key": idempotency_key}
         if filename:

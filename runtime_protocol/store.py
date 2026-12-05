@@ -2041,6 +2041,13 @@ class RealmStore:
                     )
                 return result
 
+    def clear_project_selection(self, actor_id: str):
+        """Clear both selection scopes so no older user selection resurfaces."""
+        if not actor_id:
+            raise ValidationError("actor_id is required")
+        with self._mutex, self._transaction():
+            self.conn.execute("DELETE FROM project_selections WHERE actor_id=?", (actor_id,))
+
     def current_project(self, actor_id: str):
         """Return the actor's effective selection (workspace precedes user)."""
         if not actor_id:
