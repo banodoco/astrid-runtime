@@ -107,6 +107,14 @@ paths:
       responses:
         '200': { description: Persisted actor-scoped selection with committed receipt, content: { application/json: { schema: { $ref: '#/components/schemas/CommittedMutation' } } } }
         '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: clearProjectSelection
+      description: Clear the authenticated actor's workspace and user selections together. Requires projects:write. Accepts no query parameters or request body and needs no Idempotency-Key. Repeated clear succeeds; subsequent GET returns the existing no-selection 404. Other actors are unchanged.
+      responses:
+        '204': { description: Actor's selections cleared, including when none existed }
+        '400': { description: Query parameters or request body are not accepted, content: { application/json: { schema: { $ref: './schemas/common.json#/$defs/Error' } } } }
+        '401': { description: Missing or invalid credential or projects:write scope, content: { application/json: { schema: { $ref: './schemas/common.json#/$defs/Error' } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
   /v1/preferences/{scope}:
     get:
       operationId: getPreferences

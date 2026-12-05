@@ -1667,6 +1667,10 @@ class RuntimeService:
             "updated_at": value["updated_at"],
         }
 
+    @_verified_mutation
+    def clear_project_selection(self, actor_id):
+        return self.store.clear_project_selection(actor_id)
+
     def current_project(self, actor_id):
         value = self.store.current_project(actor_id)
         return {

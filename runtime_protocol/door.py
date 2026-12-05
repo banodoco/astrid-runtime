@@ -196,7 +196,7 @@ WORKSPACE_ROUTES = (
     _entry("GET", "/v1/realm"),
     _entry("GET,PUT", "/v1/app-state/user/:"),
     _entry("GET,POST", "/v1/projects"),
-    _entry("PUT", "/v1/projects/selection"),
+    _entry("GET,PUT,DELETE", "/v1/projects/selection"),
     _entry("GET,PATCH", "/v1/projects/:"),
     _entry("GET,POST", "/v1/projects/:/timelines"),
     _entry("POST", "/v1/projects/:/timelines/import"),

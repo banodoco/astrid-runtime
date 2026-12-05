@@ -969,10 +969,16 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             if set(body) != {"content", "expected_version"}:
                 raise ProtocolError("app-state requires only content and expected_version")
             return self._send(200, self.runtime.update_app_state(path[3], body["content"], body["expected_version"], self._idempotency_key(), identity=identity))
-        if path == ["v1", "projects", "selection"] and method in ("GET", "PUT"):
+        if path == ["v1", "projects", "selection"] and method in ("GET", "PUT", "DELETE"):
             identity = self._identity("projects:read" if method == "GET" else "projects:write")
             if method == "GET":
                 return self._send(200, self.runtime.current_project(identity["actor"]))
+            if method == "DELETE":
+                body_declared = self._header_values("Content-Length") or self._header_values("Transfer-Encoding")
+                if urlsplit(self.path).query or (body_declared and self._raw_body()):
+                    raise ProtocolError("selection clear accepts no query parameters or request body")
+                self.runtime.clear_project_selection(identity["actor"])
+                return self._send(204, body=b"")
             body = self._project_mutation_body()
             if not isinstance(body, dict) or not body.get("project"):
                 raise ProtocolError("project is required")
