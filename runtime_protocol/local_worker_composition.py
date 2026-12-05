@@ -360,6 +360,22 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
         binding_parent, binding_child = socket.socketpair()
         observer_parent, observer_child = open_host_observer()
         broker = handle = None
+        admission_sealed = False
+        released = set()
+        release_errors = []
+
+        def release_once(key, callback):
+            if sys.platform == "darwin":
+                if key in released:
+                    return
+                released.add(key)
+            try:
+                callback()
+            except BaseException as error:
+                if sys.platform == "darwin":
+                    release_errors.append(error)
+                raise
+
         try:
             # Child materialization admissions use the existing default selector.
             # It selects work only; authenticated actual placement stays machine.
@@ -431,13 +447,15 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
                 if sys.platform == "darwin":
                     broker.bind_original_child(process, reap_guard=retained.guard)
                 for channel in (control_child, activation_child, binding_child):
-                    channel.close()
-                close_observer(observer_child); observer_child = None
+                    release_once(id(channel), channel.close)
+                release_once("observer-child", lambda: close_observer(observer_child)); observer_child = None
                 parent.settimeout(self.timeout_seconds); activation.settimeout(self.timeout_seconds)
-            broker.wait_until_sealed(); retained.bind_actor()
+            broker.wait_until_sealed()
+            admission_sealed = True
+            retained.bind_actor()
             identity = retained.verify(); handle.birth_id = identity["birth_id"]
             verifier.bind_child(verified, child=process, identity=identity)
-            binding_parent.sendall(binding); binding_parent.close()
+            binding_parent.sendall(binding); release_once(id(binding_parent), binding_parent.close)
             from astrid_runtime.custody_broker import _atomic_owner_json
             _atomic_owner_json(handle.owner_session_config_path, profile.host_launch)
             # The private preparation channel reports no engine allocation.
@@ -452,6 +470,34 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
             handle.report_value = self._host_only_report(handle)
             return handle
         except BaseException as primary:
+            if sys.platform == "darwin":
+                def finish(callback):
+                    try:
+                        callback()
+                    except BaseException as cleanup:
+                        if cleanup is not primary:
+                            primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), cleanup)
+                            primary.add_note("Additional host-only preparation cleanup failed: " + str(cleanup))
+                for channel in (control_child, activation_child, binding_child, binding_parent):
+                    finish(lambda: release_once(id(channel), channel.close))
+                finish(lambda: release_once("observer-child", lambda: close_observer(observer_child)))
+                finish(lambda: release_once("observer-parent", lambda: close_observer(observer_parent)))
+                if handle is None:
+                    finish(parent.close)
+                    finish(activation.close)
+                    if broker is not None:
+                        finish(broker.abort_before_spawn)
+                else:
+                    handle._darwin_admission_failed = not admission_sealed
+                    handle._darwin_preparation_close_errors = tuple(release_errors)
+                    try:
+                        self.abort(handle)
+                    except BaseException as cleanup:
+                        self.cleanup_uncertain = "host-only startup cleanup unresolved"
+                        if cleanup is not primary:
+                            primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), cleanup)
+                            primary.add_note(type(cleanup).__name__ + ": host-only cleanup remains retained")
+                raise
             for channel in (control_child, activation_child, binding_child, binding_parent):
                 channel.close()
             close_observer(observer_child)
@@ -481,40 +527,87 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
         from .render_observer import close_observer
         with handle.cleanup_lock:
             if handle.closed: return
-            bound = {k: handle.preparation[k] for k in ("version", "operation_id", "channel_id", "owner_epoch")}
-            request = {**bound, "command": "abort_local_execution", "profile_digest": self.profile.profile_digest,
-                "profile_binding_digest": self._host_only_report(handle)["profile_binding_digest"],
-                "custody_scope": handle.custody_scope, "custody_capabilities": self._host_only_report(handle)["custody_capabilities"]}
-            with handle.rpc_lock:
-                handle.retained.verify()
-                handle.control.settimeout(max(1.0, self.cleanup_timeout_seconds))
-                _frame_send(handle.control, request); response = _frame_receive(handle.control)
-            expected = {**{k: v for k, v in request.items() if k != "command"}, "status": "cleaned", "cleanup": {"host_children": "absent"}}
-            if response != expected:
-                self.cleanup_uncertain = "host-only child cleanup acknowledgement unresolved"
-                raise ConflictError(self.cleanup_uncertain)
-            # Full owned child cleanup was acknowledged, then reap original host.
-            if handle.retained.poll() is None:
-                handle.broker.signal(runtime_platform.TERM, expected_pid=handle.worker.pid)
-            handle.retained.wait(max(1.0, self.cleanup_timeout_seconds))
-            if sys.platform == "darwin":
-                primary = None
+            darwin = sys.platform == "darwin"
+            previous = getattr(handle, "_darwin_cleanup_close_error", None) if darwin else None
+            if previous is not None:
+                raise previous
+            failed = darwin and (getattr(handle, "_darwin_admission_failed", False)
+                                 or getattr(handle.broker, "error", None) is not None)
+            if failed:
+                if (handle.retained.child is not handle.worker
+                        or not handle.broker.failed_admission_never_released(
+                            handle.worker, reap_guard=handle.retained.guard)):
+                    self.cleanup_uncertain = "host-only failed admission may have released user code"
+                    raise ConflictError(self.cleanup_uncertain)
+                if handle.retained.poll() is None:
+                    handle.broker.signal_failed_admission(runtime_platform.KILL, expected_pid=handle.worker.pid)
+                    handle.retained.wait(max(1.0, self.cleanup_timeout_seconds))
+            else:
+                bound = {k: handle.preparation[k] for k in ("version", "operation_id", "channel_id", "owner_epoch")}
+                request = {**bound, "command": "abort_local_execution", "profile_digest": self.profile.profile_digest,
+                    "profile_binding_digest": self._host_only_report(handle)["profile_binding_digest"],
+                    "custody_scope": handle.custody_scope, "custody_capabilities": self._host_only_report(handle)["custody_capabilities"]}
+                with handle.rpc_lock:
+                    handle.retained.verify()
+                    handle.control.settimeout(max(1.0, self.cleanup_timeout_seconds))
+                    _frame_send(handle.control, request); response = _frame_receive(handle.control)
+                expected = {**{k: v for k, v in request.items() if k != "command"}, "status": "cleaned", "cleanup": {"host_children": "absent"}}
+                if response != expected:
+                    self.cleanup_uncertain = "host-only child cleanup acknowledgement unresolved"
+                    raise ConflictError(self.cleanup_uncertain)
+                # Full owned child cleanup was acknowledged, then reap original host.
+                if handle.retained.poll() is None:
+                    handle.broker.signal(runtime_platform.TERM, expected_pid=handle.worker.pid)
+                handle.retained.wait(max(1.0, self.cleanup_timeout_seconds))
+            prior_releases = getattr(handle, "_darwin_preparation_close_errors", ()) if darwin else ()
+            primary = prior_releases[0] if prior_releases else None
+            if primary is not None and len(prior_releases) > 1:
+                primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), *prior_releases[1:])
+            if darwin:
                 for owner in (handle.retained, handle.broker):
                     try:
                         owner.close()
                     except BaseException as error:
                         if primary is None:
                             primary = error
-                        else:
-                            primary.native_release_error = error
+                        elif error is not primary:
+                            primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), error)
                             primary.add_note("Additional host custody release failed: " + str(error))
                 if primary is not None:
-                    raise primary
+                    handle._darwin_cleanup_close_error = primary
             with handle.cleanup_resolution_lock:
                 if handle.cleanup_abandoned:
+                    if primary is not None:
+                        raise primary
                     raise ConflictError("host-only cleanup exceeded terminal shutdown custody")
-                handle.control.close(); handle.activation.close()
-                close_observer(handle.observer_read_fd); handle.observer_read_fd = None
+                if darwin:
+                    descriptor, handle.observer_read_fd = handle.observer_read_fd, None
+                    for name in ("control", "activation"):
+                        channel = getattr(handle, name)
+                        try:
+                            channel.close()
+                        except BaseException as error:
+                            # The terminal channel cleanup helper must not
+                            # retry a consumed but uncertain close.
+                            setattr(handle, name, None)
+                            handle._darwin_consumed_channels = (*getattr(handle, "_darwin_consumed_channels", ()), channel)
+                            if primary is None:
+                                primary = error
+                            elif error is not primary:
+                                primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), error)
+                    try:
+                        close_observer(descriptor)
+                    except BaseException as error:
+                        if primary is None:
+                            primary = error
+                        elif error is not primary:
+                            primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), error)
+                    if primary is not None:
+                        handle._darwin_cleanup_close_error = primary
+                        raise primary
+                else:
+                    handle.control.close(); handle.activation.close()
+                    close_observer(handle.observer_read_fd); handle.observer_read_fd = None
                 handle.closed = True
                 if self._active is handle: self._active = None
 
@@ -543,6 +636,9 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
         parent, child = socket.socketpair()
         broker = None
         handle = None
+        admission_sealed = False
+        child_close_attempted = False
+        child_close_error = None
         try:
             with self._handoff_lock:
                 broker = RoleBoundCustodyBroker(role="relay", identity_provider=default_process_identity,
@@ -562,9 +658,15 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
                 self._active = handle
                 if sys.platform == "darwin":
                     broker.bind_original_child(process, reap_guard=retained.guard)
-                child.close()
+                child_close_attempted = True
+                try:
+                    child.close()
+                except BaseException as error:
+                    child_close_error = error
+                    raise
                 parent.settimeout(self.timeout_seconds)
                 broker.wait_until_sealed()
+                admission_sealed = True
                 retained.bind_actor()
                 handle.birth_id = retained.verify()["birth_id"]
             response = self._rpc(handle, {"version": "runtime.local-execution-control/v1", "command": "prepare", "preparation": request, "config": dict(self.config)})
@@ -574,6 +676,30 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
             handle.report_value = value
             return handle
         except BaseException as primary:
+            if sys.platform == "darwin":
+                def finish(callback):
+                    try:
+                        callback()
+                    except BaseException as cleanup:
+                        if cleanup is not primary:
+                            primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), cleanup)
+                            primary.add_note("Additional relay preparation cleanup failed: " + str(cleanup))
+                if not child_close_attempted:
+                    try:
+                        child.close()
+                    except BaseException as error:
+                        child_close_error = error
+                        if error is not primary:
+                            primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), error)
+                if handle is None:
+                    finish(parent.close)
+                    if broker is not None:
+                        finish(broker.abort_before_spawn)
+                else:
+                    handle._darwin_admission_failed = not admission_sealed
+                    handle._darwin_preparation_close_errors = (() if child_close_error is None else (child_close_error,))
+                    finish(lambda: self.abort(handle))
+                raise
             child.close()
             if handle is None:
                 parent.close()
@@ -596,33 +722,66 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
         from .local_execution_supervisor import RetainedWaitTimeout
         if handle.closed:
             return
-        response = self._rpc(handle, {"version": "runtime.local-execution-control/v1", "command": "abort"})
-        if not isinstance(response.get("host_exit_code"), int) or isinstance(response["host_exit_code"], bool) or response.get("host_result", {}).get("status") != "cleaned":
-            raise ConflictError("relay has no verified full host cleanup acknowledgement")
-        if handle.retained.poll() is None:
-            handle.broker.signal(runtime_platform.TERM, expected_pid=handle.worker.pid)
-            try:
+        darwin = sys.platform == "darwin"
+        previous = getattr(handle, "_darwin_cleanup_close_error", None) if darwin else None
+        if previous is not None:
+            raise previous
+        failed = darwin and (getattr(handle, "_darwin_admission_failed", False)
+                             or getattr(handle.broker, "error", None) is not None)
+        if failed:
+            if (handle.retained.child is not handle.worker
+                    or not handle.broker.failed_admission_never_released(
+                        handle.worker, reap_guard=handle.retained.guard)):
+                raise ConflictError("relay failed admission may have released user code; cleanup unresolved")
+            if handle.retained.poll() is None:
+                handle.broker.signal_failed_admission(runtime_platform.KILL, expected_pid=handle.worker.pid)
                 handle.retained.wait(max(1.0, self.cleanup_timeout_seconds))
-            except RetainedWaitTimeout:
-                handle.broker.signal(runtime_platform.KILL, expected_pid=handle.worker.pid)
-                handle.retained.wait(max(1.0, self.cleanup_timeout_seconds))
-        if sys.platform == "darwin":
-            primary = None
+        else:
+            response = self._rpc(handle, {"version": "runtime.local-execution-control/v1", "command": "abort"})
+            if not isinstance(response.get("host_exit_code"), int) or isinstance(response["host_exit_code"], bool) or response.get("host_result", {}).get("status") != "cleaned":
+                raise ConflictError("relay has no verified full host cleanup acknowledgement")
+            if handle.retained.poll() is None:
+                handle.broker.signal(runtime_platform.TERM, expected_pid=handle.worker.pid)
+                try:
+                    handle.retained.wait(max(1.0, self.cleanup_timeout_seconds))
+                except RetainedWaitTimeout:
+                    handle.broker.signal(runtime_platform.KILL, expected_pid=handle.worker.pid)
+                    handle.retained.wait(max(1.0, self.cleanup_timeout_seconds))
+        prior_releases = getattr(handle, "_darwin_preparation_close_errors", ()) if darwin else ()
+        primary = prior_releases[0] if prior_releases else None
+        if darwin:
             for owner in (handle.retained, handle.broker):
                 try:
                     owner.close()
                 except BaseException as error:
                     if primary is None:
                         primary = error
-                    else:
-                        primary.native_release_error = error
+                    elif error is not primary:
+                        primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), error)
                         primary.add_note("Additional relay custody release failed: " + str(error))
             if primary is not None:
-                raise primary
+                handle._darwin_cleanup_close_error = primary
         with handle.cleanup_resolution_lock:
             if handle.cleanup_abandoned:
+                if primary is not None:
+                    raise primary
                 raise ConflictError("relay cleanup exceeded terminal shutdown custody")
-            handle.control.close()
+            if darwin:
+                channel = handle.control
+                try:
+                    channel.close()
+                except BaseException as error:
+                    handle.control = None
+                    handle._darwin_consumed_channels = (*getattr(handle, "_darwin_consumed_channels", ()), channel)
+                    if primary is None:
+                        primary = error
+                    elif error is not primary:
+                        primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), error)
+                if primary is not None:
+                    handle._darwin_cleanup_close_error = primary
+                    raise primary
+            else:
+                handle.control.close()
             handle.closed = True
             if self._active is handle:
                 self._active = None

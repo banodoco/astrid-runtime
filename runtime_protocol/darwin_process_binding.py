@@ -487,13 +487,45 @@ class OwnedChildHandle(PeerHandle):
 
     def _check_child_locked(self):
         if (_signals.getsignal(_signals.SIGCHLD) != _signals.SIG_DFL
-                or self._child._waitpid_lock is not self._wait_guard
+                or getattr(self._child, "_waitpid_lock", None) is not self._wait_guard
+                or getattr(self._child, "_runtime_retained_wait_ownership_lost", False)
                 or self._child.returncode is not None):
             raise DarwinBindingError("Darwin retained child wait ownership is unavailable")
         row = _live(self._child.pid)
         if row["parent_pid"] != os.getpid() or not _same_birth(row, self._row):
             raise DarwinBindingError("Darwin retained child incarnation changed")
         return row
+
+    def verify(self, expected=None):
+        with self._reap_guard, self._wait_guard, self._lock:
+            self._check_child_locked()
+            value = self._verify_locked(expected)
+            self._check_child_locked()
+            return value
+
+    def verify_suspended(self):
+        """Verify the stopped original before the broker commits release intent.
+
+        This observation alone does not establish that user code never ran;
+        the trusted suspended SETEXEC and the owner's no-attempt latch do.
+        """
+        with self._reap_guard, self._wait_guard, self._lock:
+            if self._resume_consumed or self._check_child_locked()["status"] != 4:
+                raise DarwinBindingError("Darwin owned launch is not an unreleased suspended child")
+            value = self._verify_locked()
+            if self._check_child_locked()["status"] != 4:
+                raise DarwinBindingError("Darwin owned launch suspension changed")
+            return value
+
+    def signal(self, signum, *, words=None):
+        _admit_signal(signum)
+        with self._reap_guard, self._wait_guard, self._lock:
+            self._check_child_locked()
+            value = self._verify_locked()
+            self._check_child_locked()
+            if words is not None and list(words) != value["words"]:
+                raise DarwinBindingError("Darwin process token differs from retained authority")
+            _send_signal(value["words"], signum)
 
     def refresh_after_exec(self):
         """Capture the original unreaped child's new task, never a cached peer PID.
@@ -570,6 +602,8 @@ def signal(words, signum, *, authority=None):
     _token_from_words(words)
     if not isinstance(authority, PeerHandle):
         raise DarwinBindingError("Darwin process signal requires retained native authority")
+    if isinstance(authority, OwnedChildHandle):
+        return authority.signal(signum, words=words)
     with authority._lock:
         current = authority._verify_locked()
         if list(words) != current["words"]:

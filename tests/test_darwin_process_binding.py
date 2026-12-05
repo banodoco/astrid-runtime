@@ -516,3 +516,30 @@ def test_native_suspended_setexec_executes_user_code_only_after_one_resume(tmp_p
             owned.close()
         _finish(child)
 
+
+
+def test_peer_signal_remains_independent_of_owned_child_reaper(monkeypatch):
+    row = {"pid": 123, "uid": 501, "parent_pid": 1, "start_sec": 12345,
+           "start_usec": 6, "status": 2}
+    value = {"pid": 123, "uid": 501, "pidversion": 7,
+             "sha256": "peer-token", "words": [7] * 8}
+    native = SimpleNamespace(read=lambda: dict(value), close=lambda: None)
+    monkeypatch.setattr(darwin, "_live", lambda pid: dict(row))
+    sent = []
+    handle = darwin.PeerHandle(native, row, value, _factory=darwin._FACTORY)
+
+    def send(words, signum):
+        assert handle._lock._is_owned()
+        sent.append((words, signum))
+
+    monkeypatch.setattr(darwin, "_send_signal", send)
+    try:
+        # A genuine independently retained peer has no Popen/wait guard.
+        assert handle.verify() == value
+        handle.signal(15)
+        darwin.signal(value["words"], 9, authority=handle)
+        with pytest.raises(darwin.DarwinBindingError, match="token differs"):
+            darwin.signal([8] * 8, 15, authority=handle)
+        assert sent == [(value["words"], 15), (value["words"], 9)]
+    finally:
+        handle.close()

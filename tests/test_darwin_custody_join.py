@@ -20,6 +20,7 @@ from astrid_runtime import custody_broker as custody
 from runtime_protocol import darwin_process_binding as darwin
 from runtime_protocol import platform, process_binding as binding
 from runtime_protocol.local_execution_supervisor import RelayError, RetainedProcess
+from tests.lanes import requires_posix_uid_metadata
 
 
 IDENTITY = {"pid": 73, "uid": 501, "birth_id": "birth-73", "parent_pid": 59}
@@ -27,9 +28,9 @@ PARENT = {"pid": 59, "uid": 501, "birth_id": "birth-59"}
 
 
 def token(version=1, pid=73):
-    return {"pid": pid, "uid": 501, "pidversion": version,
+    return {"pid": pid, "uid": IDENTITY["uid"], "pidversion": version,
             "sha256": f"sha256:portable-{pid}-{version}",
-            "words": [0, 501, 0, 0, 0, pid, 0, version]}
+            "words": [0, IDENTITY["uid"], 0, 0, 0, pid, 0, version]}
 class PeerDouble(darwin.PeerHandle):
     """A Python control-flow double; no Mach right is created."""
 
@@ -70,6 +71,11 @@ class ChildDouble(PeerDouble, darwin.OwnedChildHandle):
         self.original, self.guard = child, guard
         self._child, self._reap_guard = child, guard
         self._resume_consumed = False
+
+    def verify_suspended(self):
+        if self._resume_consumed or not self.fixture.stopped:
+            raise darwin.DarwinBindingError("original child is not unreleased and suspended")
+        return self.verify()
 
     def refresh_after_exec(self):
         with self.guard:
@@ -113,9 +119,17 @@ class Channel:
 
 @pytest.fixture
 def joined(monkeypatch, tmp_path):
+    child = object.__new__(subprocess.Popen)
+    child._child_created = False
+    child.pid, child.returncode, child.args = 73, None, ["portable-not-spawned"]
+    child._waitpid_lock = threading.Lock()
+    def no_wait(*args, **kwargs):
+        pytest.fail("portable fixture must not call a real process wait")
+    child.poll = child.wait = child._internal_poll = no_wait
     f = SimpleNamespace(version=1, stopped=False, events=[], failure=None,
-                        child=SimpleNamespace(pid=73, returncode=None), guard=threading.RLock(),
-                        captures=[], peer=None, target=None, signals=[])
+                        child=child, guard=threading.RLock(),
+                        captures=[], peer=None, target=None, signals=[],
+                        real_uid=platform.current_user())
     channel = f.channel = Channel(f)
     pending = f.pending = [channel]
 
@@ -205,11 +219,20 @@ def joined(monkeypatch, tmp_path):
         _retain_post_exec_connection=False, _post_exec_connection=None,
         _post_exec_authority_validated=False, _native_peer=None, _close_native_peer=None,
         _original_child=None, _original_child_reap_guard=None,
-        _original_child_lock=threading.Lock(), _original_child_ready=threading.Event(),
+        _original_child_lock=threading.RLock(), _original_child_ready=threading.Event(),
+        _thread=SimpleNamespace(is_alive=lambda: False, join=lambda **kw: None),
+        _custody_closed=False, _custody_close_error=None,
+        _darwin_pre_release_token=None, _darwin_resume_attempted=False,
     )
     broker.bind_original_child(f.child, reap_guard=f.guard)
     yield f
-    broker.close()
+    unresolved = broker._custody_close_error
+    if unresolved is None:
+        broker.close()
+    else:
+        with pytest.raises(type(unresolved)) as caught:
+            broker.close()
+        assert caught.value is unresolved
 
 
 def test_original_child_is_retained_before_ack_and_release_intent_precedes_resume(joined):
@@ -763,3 +786,435 @@ def test_native_broker_retains_original_child_through_suspended_exec_ready_signa
                     if child is not None:
                         for stream in (child.stdin, child.stdout, child.stderr):
                             stream.close()
+
+
+@pytest.mark.parametrize("route", ["verify", "direct", "module"])
+@pytest.mark.parametrize("edge", [None, "exited", "wait-guard-replaced", "auto-reap",
+                                  "birth-changed", "nonchild", "wait-loss"])
+def test_owned_signal_rechecks_current_reaper_and_lineage(owned_backend, route, edge):
+    f = owned_backend
+    authority = f.capture()
+    if edge == "exited":
+        f.child.returncode = 0
+    elif edge == "wait-guard-replaced":
+        f.child._waitpid_lock = threading.Lock()
+    elif edge == "auto-reap":
+        f.child_signal = darwin._signals.SIG_IGN
+    elif edge == "birth-changed":
+        f.row["start_usec"] += 1
+    elif edge == "nonchild":
+        f.row["parent_pid"] += 1
+    elif edge == "wait-loss":
+        def lost(*, _deadstate):
+            assert f.retained.guard._is_owned()
+            return _deadstate
+        f.child._internal_poll = lost
+        with pytest.raises(RelayError, match="wait ownership is unknown"):
+            f.retained.poll()
+        assert f.retained.wait_ownership_lost and f.child.returncode is None
+        assert f.child._runtime_retained_wait_ownership_lost is True
+
+    if route == "verify":
+        operation = authority.verify
+    elif route == "direct":
+        operation = lambda: authority.signal(platform.TERM)
+    else:
+        operation = lambda: binding.signal(token()["words"], platform.TERM, authority=authority)
+    if edge is None:
+        if route == "verify":
+            assert operation() == token()
+            assert not f.signals
+        else:
+            operation()
+            assert f.signals == [(token()["words"], platform.TERM)]
+    else:
+        with pytest.raises(darwin.DarwinBindingError):
+            operation()
+        assert not f.signals
+    assert f.captures == [(73, 77)] and not f.releases
+
+
+def test_owned_module_signal_rejects_mismatched_words_under_retained_guard(owned_backend):
+    f = owned_backend
+    authority = f.capture()
+    with pytest.raises(darwin.DarwinBindingError, match="token differs"):
+        binding.signal(token(2)["words"], platform.TERM, authority=authority)
+    assert not f.signals and f.captures == [(73, 77)]
+
+
+def test_owned_suspension_witness_is_not_a_release(owned_backend):
+    f = owned_backend
+    authority = f.capture()
+    assert authority.verify_suspended() == token()
+    assert not authority._resume_consumed and not f.signals
+    f.row["status"] = 2
+    with pytest.raises(darwin.DarwinBindingError, match="suspended"):
+        authority.verify_suspended()
+    assert not f.signals and not authority._resume_consumed
+
+
+def test_owned_delivery_holds_all_three_locks(owned_backend, monkeypatch):
+    f = owned_backend
+    authority = f.capture()
+    observed = []
+
+    def deliver(words, signum):
+        assert f.retained.guard._is_owned()
+        assert f.wait_guard.locked() and authority._lock._is_owned()
+        observed.append((words, signum))
+
+    monkeypatch.setattr(darwin, "_send_signal", deliver)
+    binding.signal(token()["words"], platform.TERM, authority=authority)
+    authority.signal(platform.KILL)
+    assert observed == [(token()["words"], platform.TERM), (token()["words"], platform.KILL)]
+
+
+@pytest.fixture
+def role_checked_failed_join(joined, monkeypatch, tmp_path):
+    """Real role designation and real retained-wait code; only OS leaves doubled."""
+    f = joined
+    monkeypatch.setitem(IDENTITY, "uid", f.real_uid)
+    monkeypatch.setitem(PARENT, "uid", f.real_uid)
+    monkeypatch.setattr(platform, "current_user", lambda: f.real_uid)
+    # Retain actual Python Darwin owned-child and peer handles. Only process
+    # observation, Mach acquisition/read/release and signal delivery are fake.
+    row = {"pid": f.child.pid, "uid": f.real_uid, "parent_pid": PARENT["pid"],
+           "start_sec": 1700000000, "start_usec": 123, "status": 2}
+    monkeypatch.setitem(IDENTITY, "birth_id", darwin._public_identity(row)["birth_id"])
+    monkeypatch.setattr(darwin, "sys", SimpleNamespace(platform="darwin", byteorder=sys.byteorder))
+    monkeypatch.setattr(darwin, "os", SimpleNamespace(getpid=lambda: PARENT["pid"]))
+    monkeypatch.setattr(darwin._signals, "SIGCHLD", getattr(darwin._signals, "SIGCHLD", 17), raising=False)
+    monkeypatch.setattr(darwin._signals, "getsignal", lambda signum: darwin._signals.SIG_DFL)
+    monkeypatch.setattr(darwin, "_live", lambda pid: {**row, "status": 4 if f.stopped else 2})
+
+    class TaskLeaf:
+        def __init__(self, pid):
+            assert pid == f.child.pid
+            if f.failure == "refresh" and f.version == 2:
+                raise darwin.DarwinBindingError("simulated native refresh refused")
+            self.port = 77
+        def read(self):
+            assert self.port
+            return token(f.version)
+        def close(self):
+            self.port = 0
+        def _release_after_failure(self, primary):
+            self.close()
+
+    monkeypatch.setattr(darwin, "_MachTask", TaskLeaf)
+    provider = binding._native_backend()
+    def retain_peer(connection, *, expected=None):
+        assert connection is f.channel
+        return darwin.PeerHandle(TaskLeaf(f.child.pid), row, token(f.version), _factory=darwin._FACTORY)
+    def retain_child(child, *, reap_guard, expected=None):
+        assert child is f.child and reap_guard is f.guard
+        f.target = darwin.retain_child(child, reap_guard=reap_guard, expected=expected)
+        return f.target
+    monkeypatch.setattr(provider, "retain_peer", retain_peer)
+    monkeypatch.setattr(provider, "retain_child", retain_child)
+    monkeypatch.setattr(provider, "resume_once", darwin.resume_once)
+    monkeypatch.setattr(provider, "signal", darwin.signal)
+
+    def send(words, signum):
+        assert words == token(f.version)["words"]
+        assert f.guard._is_owned() and f.child._waitpid_lock.locked()
+        if signum == darwin.DARWIN_SIGCONT:
+            assert f.broker.registration["suspended_release"] == "intent"
+            f.events.append(("resume",))
+            if f.failure == "resume":
+                raise darwin.DarwinBindingError("simulated resume refused")
+            f.stopped = False
+        else:
+            f.signals.append(signum)
+    monkeypatch.setattr(darwin, "_send_signal", send)
+
+    actor = custody.AuthenticatedCleanupActor(lambda: token(pid=PARENT["pid"]),
+        lambda pid: dict(PARENT) if pid == PARENT["pid"] else None)
+    authority = custody.RoleCustodyAuthority(tmp_path / "role-scope", "host")
+    authority.reserve_before_spawn(actor=actor, owner_epoch="epoch", admission_id="run")
+    f.broker.cleanup_actor = f.broker.launch_parent = actor
+    f.broker.role_authority = authority
+    f.broker.owner_epoch = "epoch"
+    f.broker.authority_scope_root = None
+    f.broker._cleanup_deadline = None
+    # Keep the actual original child object. Simulate only its wait leaf, and
+    # ensure every positive exit is recorded by the existing retained waiter.
+    retained = RetainedProcess(f.child)
+    retained.guard = f.guard
+    f.retained = retained
+
+    def poll(*, _deadstate):
+        assert retained.guard._is_owned()
+        if f.signals and f.signals[-1] == platform.KILL:
+            f.child.returncode = -int(platform.KILL)
+        return f.child.returncode
+
+    f.child._internal_poll = poll
+    return f
+
+
+@requires_posix_uid_metadata
+@pytest.mark.parametrize("owner", ["runtime", "session", "host-only", "relay"])
+@pytest.mark.parametrize("fault", ["suspended_release_intent", "resume",
+                                   "suspended_release_completed", "admission_sealed",
+                                   "unvalidated", "cancel-before", "cancel-at-resume"])
+def test_failed_admission_owner_uses_role_checked_cleanup_only_before_release(
+        role_checked_failed_join, monkeypatch, tmp_path, owner, fault):
+    from astrid_runtime import runtime_boundary as boundary
+    from runtime_protocol import local_execution_supervisor as supervisor
+    from runtime_protocol import local_worker_composition as composition
+    from runtime_protocol.errors import ConflictError
+
+    f = role_checked_failed_join
+    broker = f.broker
+    cancellation = KeyboardInterrupt("cancelled admission")
+    f.failure = "refresh" if fault == "unvalidated" else fault
+    if fault == "cancel-before":
+        persist = broker._persist
+        def cancelled(event):
+            if event == "suspended_release_intent":
+                raise cancellation
+            persist(event)
+        monkeypatch.setattr(broker, "_persist", cancelled)
+    elif fault == "cancel-at-resume":
+        def cancelled(native):
+            assert broker.registration["suspended_release"] == "intent"
+            f.events.append(("resume",))
+            raise cancellation
+        monkeypatch.setattr(binding, "resume_once", cancelled)
+    broker._serve()
+    assert broker.error is not None
+    if fault.startswith("cancel-"):
+        with pytest.raises(KeyboardInterrupt) as caught:
+            broker.wait_until_sealed()
+        assert caught.value is cancellation
+    allowed = fault in {"suspended_release_intent", "cancel-before"}
+    assert broker.failed_admission_never_released(f.child, reap_guard=f.guard) is allowed
+    assert not broker.failed_admission_never_released(object(), reap_guard=f.guard)
+    assert not broker.failed_admission_never_released(f.child, reap_guard=threading.RLock())
+
+    # A real active designation is required by the public failed-admission
+    # path. Never stand in for it with a fake successful cleanup ACK.
+    original_signal = broker.role_authority.signal
+    role_calls = []
+    def checked(**kwargs):
+        role_calls.append((kwargs["generation"], kwargs["expected_target"]["pid"]))
+        return original_signal(**kwargs)
+    monkeypatch.setattr(broker.role_authority, "signal", checked)
+
+    def no_rpc(*args, **kwargs):
+        pytest.fail("failed admission cannot invent a descendant cleanup ACK")
+
+    # Simulate the Darwin branch without changing the interpreter's global
+    # platform or running any process/socket operation.
+    fake_sys = SimpleNamespace(platform="darwin", exc_info=sys.exc_info)
+    monkeypatch.setattr(boundary, "sys", fake_sys)
+    monkeypatch.setattr(composition, "sys", fake_sys)
+    monkeypatch.setattr(platform, "sys", fake_sys)
+    from unittest.mock import Mock
+    from runtime_protocol.local_worker_composition import _PreparedWorker
+    control, activation = Mock(), Mock()
+    process = f.child
+    process._runtime_boundary_sole_reaper = True
+    process._runtime_retained_process = f.retained
+    process._runtime_custody_broker = broker
+    process._runtime_admission_failed = True
+    if owner == "runtime":
+        controller = boundary.LocalRuntimeBoundary()
+        controller._process = process
+        run = controller.stop
+        unresolved = boundary.BootstrapError
+        remains = lambda: controller._process is process
+    elif owner == "session":
+        session = supervisor.NativeHostSession.__new__(supervisor.NativeHostSession)
+        session.retained, session.broker, session.timeout = f.retained, broker, 1
+        session._darwin_admission_failed = True
+        session.control, session.activation, session.observer_read_fd = control, activation, None
+        run = session.reap_host
+        unresolved = supervisor.RelayError
+        remains = lambda: not getattr(session, "_darwin_cleanup_closed", False)
+    else:
+        preparer = composition.CrossProcessWorkerPreparer.__new__(composition.CrossProcessWorkerPreparer)
+        preparer.cleanup_timeout_seconds = 1
+        preparer._rpc = preparer._host_only_report = no_rpc
+        handle = _PreparedWorker(process, "", control, {}, tmp_path / "config",
+            retained=f.retained, broker=broker, host_only=owner == "host-only",
+            relay=owner == "relay", activation=activation)
+        handle._darwin_admission_failed = True
+        preparer._active = handle
+        run = lambda: preparer.abort(handle)
+        unresolved = ConflictError
+        remains = lambda: preparer._active is handle and not handle.closed
+    if allowed:
+        run()
+        assert f.retained.exit_code == process.returncode == -int(platform.KILL)
+        assert f.signals == [platform.KILL] and role_calls == [(1, process.pid)]
+        assert not remains()
+    else:
+        # Even an independently retained root exit cannot stand in for the
+        # unknown graph of a potentially released child.
+        def exited(*, _deadstate):
+            assert f.retained.guard._is_owned()
+            process.returncode = 23
+            return 23
+        process._internal_poll = exited
+        assert f.retained.poll() == 23
+        with pytest.raises(unresolved, match="may have released user code"):
+            run()
+        assert remains() and not f.signals and not role_calls
+        control.close.assert_not_called()
+        activation.close.assert_not_called()
+    if fault != "unvalidated":
+        with pytest.raises(custody.CustodyError, match="consumed|original-child"):
+            broker._resume_registered_once()
+    assert f.events.count(("resume",)) <= 1
+
+
+@pytest.mark.parametrize("failure", ["early-mismatch", "refresh-cancel", "persist"])
+def test_final_ready_primary_and_consumed_channel_close_remain_visible(joined, monkeypatch, failure):
+    f = joined
+    broker = f.broker
+    broker._serve()
+    assert broker.error is None
+    cleanup = OSError("channel close outcome unknown")
+    closes = []
+    def close():
+        closes.append(True)
+        raise cleanup
+    broker._post_exec_connection = SimpleNamespace(close=close)
+    primary = KeyboardInterrupt("refresh cancelled") if failure == "refresh-cancel" else OSError("persist refused")
+    identity = dict(IDENTITY)
+    if failure == "early-mismatch":
+        identity["birth_id"] = "foreign"
+    elif failure == "refresh-cancel":
+        def refresh():
+            raise primary
+        monkeypatch.setattr(f.target, "refresh_after_exec", refresh)
+    else:
+        def persist(event):
+            raise primary
+        monkeypatch.setattr(broker, "_persist", persist)
+    expected_type = custody.CustodyError if failure == "early-mismatch" else type(primary)
+    with pytest.raises(expected_type) as caught:
+        broker.bind_ready_token(expected_pid=f.child.pid, expected_identity=identity)
+    if failure != "early-mismatch":
+        assert caught.value is primary
+    assert caught.value.native_release_errors[-1] is cleanup
+    assert broker.error is caught.value and broker._custody_close_error is cleanup
+    for _ in range(2):
+        with pytest.raises(OSError) as closed:
+            broker.close()
+        assert closed.value is cleanup
+    assert closes == [True] and f.target.close_count == 1
+    with pytest.raises(expected_type) as refused:
+        broker.wait_until_sealed()
+    assert refused.value is caught.value
+
+
+def test_serve_native_release_failure_cannot_become_success_on_repeat_close(joined, monkeypatch):
+    f = joined
+    broker = f.broker
+    release_error = OSError("native right release uncertain")
+    original = binding.retain_child
+    primary = KeyboardInterrupt("post-exec refresh cancelled")
+    def retain(*args, **kwargs):
+        handle = original(*args, **kwargs)
+        def refresh():
+            raise primary
+        def close():
+            handle.close_count += 1
+            handle._closed = True
+            raise release_error
+        handle.refresh_after_exec = refresh
+        handle.close = close
+        return handle
+    monkeypatch.setattr(binding, "retain_child", retain)
+    broker._serve()
+    assert broker.error is primary
+    assert primary.native_release_errors[-1] is release_error
+    assert broker._custody_close_error is release_error
+    assert f.target.close_count == 1
+    with pytest.raises(KeyboardInterrupt) as cancelled:
+        broker.wait_until_sealed()
+    assert cancelled.value is primary
+    for _ in range(2):
+        with pytest.raises(OSError) as caught:
+            broker.close()
+        assert caught.value is release_error
+    assert f.target.close_count == 1
+    assert ("actor-closed",) in f.events
+
+
+def test_scope_release_retains_both_errors_without_retry(monkeypatch):
+    broker = object.__new__(custody.RoleBoundCustodyBroker)
+    broker._authority_scope_descriptor = 73
+    broker._authority_scope_guard = threading.Lock()
+    primary = KeyboardInterrupt("unlock cancelled")
+    secondary = OSError("descriptor close uncertain")
+    events = []
+    def unlock(descriptor):
+        events.append(("unlock", descriptor))
+        raise primary
+    def close(descriptor):
+        events.append(("close", descriptor))
+        raise secondary
+    monkeypatch.setattr(binding, "_platform", lambda: "darwin")
+    monkeypatch.setattr(platform, "unlock_file", unlock)
+    monkeypatch.setattr(custody, "os", SimpleNamespace(close=close))
+    for _ in range(2):
+        with pytest.raises(KeyboardInterrupt) as caught:
+            broker._release_authority_scope()
+        assert caught.value is primary
+    assert primary.native_release_errors == (secondary,)
+    assert broker._authority_scope_descriptor is None
+    assert events == [("unlock", 73), ("close", 73)]
+
+
+def test_pre_spawn_abort_closes_independent_resources_after_primary_failure(monkeypatch):
+    broker = object.__new__(custody.RoleBoundCustodyBroker)
+    primary = OSError("listener close uncertain")
+    secondary = OSError("scope release uncertain")
+    events = []
+    def fail(name, error):
+        events.append(name)
+        raise error
+    broker.__dict__.update(
+        registration=None, _original_child=None, _original_child_lock=threading.RLock(),
+        timeout=.1, _thread=SimpleNamespace(is_alive=lambda: False, join=lambda **kw: None),
+        listener=SimpleNamespace(close=lambda: fail("listener", primary)),
+        socket_path=SimpleNamespace(unlink=lambda **kw: events.append("unlink")),
+        socket_root=SimpleNamespace(rmdir=lambda: events.append("rmdir")),
+        cleanup_actor=SimpleNamespace(close=lambda: events.append("actor")),
+        _release_authority_scope=lambda: fail("scope", secondary))
+    monkeypatch.setattr(binding, "_platform", lambda: "darwin")
+    with pytest.raises(OSError) as caught:
+        broker.abort_before_spawn()
+    assert caught.value is primary
+    assert primary.native_release_errors == (secondary,)
+    assert events == ["listener", "unlink", "rmdir", "scope", "actor"]
+    with pytest.raises(OSError) as closed:
+        broker.close()
+    assert closed.value is primary
+    assert events == ["listener", "unlink", "rmdir", "scope", "actor"]
+
+
+def test_final_ready_successful_write_cannot_hide_consumed_channel_failure(joined):
+    f = joined
+    broker = f.broker
+    broker._serve()
+    assert broker.error is None
+    cleanup = OSError("uncertain final-ready channel release")
+    closes = []
+    def close():
+        closes.append(True)
+        raise cleanup
+    broker._post_exec_connection = SimpleNamespace(close=close)
+    with pytest.raises(OSError) as caught:
+        broker.bind_ready_token(expected_pid=f.child.pid, expected_identity=IDENTITY)
+    assert caught.value is cleanup
+    assert broker.state == "ready-bound"
+    for _ in range(2):
+        with pytest.raises(OSError) as refused:
+            broker.wait_until_sealed()
+        assert refused.value is cleanup
+    assert closes == [True]
