@@ -482,10 +482,45 @@ def close_authority_scope(scope_root: Path, *, deadline: float) -> dict[str, obj
     """Deny later admissions and drain every admission begun before the close."""
 
     root = Path(os.path.abspath(scope_root))
+    darwin = process_binding.backend() == "darwin"
+
+    def release_descriptor(fd, primary, *, unlock=False):
+        if not darwin:
+            # Preserve the existing non-Darwin release ordering and error
+            # behavior for the scope, marker and directory descriptors.
+            if unlock:
+                try:
+                    platform.unlock_file(fd)
+                finally:
+                    os.close(fd)
+            else:
+                os.close(fd)
+            return
+        first = primary
+        for release in ((platform.unlock_file, os.close) if unlock else (os.close,)):
+            try:
+                release(fd)
+            except BaseException as cleanup:
+                if first is None:
+                    first = cleanup
+                elif cleanup is not first and not any(
+                        existing is cleanup for existing in getattr(first, "native_release_errors", ())):
+                    first.native_release_errors = (*getattr(first, "native_release_errors", ()), cleanup)
+                    first.add_note("Additional Darwin authority scope release failed: " + str(cleanup))
+        # A successful body cannot return a drained receipt after an
+        # uncertain release. An already failing body retains its primary.
+        if primary is None and first is not None:
+            raise first
+
+    scope_primary = None
     descriptor = _open_authority_scope_lock(root)
-    marker = root / AUTHORITY_SCOPE_CLOSED
-    errors: list[dict[str, object]] = []
+    if not darwin:
+        marker = root / AUTHORITY_SCOPE_CLOSED
+        errors: list[dict[str, object]] = []
     try:
+        if darwin:
+            marker = root / AUTHORITY_SCOPE_CLOSED
+            errors = []
         try:
             marker_descriptor = os.open(
                 marker,
@@ -495,6 +530,7 @@ def close_authority_scope(scope_root: Path, *, deadline: float) -> dict[str, obj
         except FileExistsError:
             marker_descriptor = -1
         if marker_descriptor >= 0:
+            marker_primary = None
             try:
                 payload = _canonical({
                     "version": "astrid.plan-a.authority-scope-close/v1",
@@ -502,13 +538,20 @@ def close_authority_scope(scope_root: Path, *, deadline: float) -> dict[str, obj
                 }) + b"\n"
                 _write_all(marker_descriptor, payload)
                 os.fsync(marker_descriptor)
+            except BaseException as error:
+                marker_primary = error
+                raise
             finally:
-                os.close(marker_descriptor)
+                release_descriptor(marker_descriptor, marker_primary)
+            directory_primary = None
             directory = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             try:
                 os.fsync(directory)
+            except BaseException as error:
+                directory_primary = error
+                raise
             finally:
-                os.close(directory)
+                release_descriptor(directory, directory_primary)
         drained = False
         while time.monotonic() < deadline:
             try:
@@ -527,11 +570,11 @@ def close_authority_scope(scope_root: Path, *, deadline: float) -> dict[str, obj
             "closed": True, "drained": drained, "errors": errors,
             "deadline_monotonic": deadline,
         }
+    except BaseException as error:
+        scope_primary = error
+        raise
     finally:
-        try:
-            platform.unlock_file(descriptor)
-        finally:
-            os.close(descriptor)
+        release_descriptor(descriptor, scope_primary, unlock=True)
 
 
 def _read_owner_file(path: Path) -> tuple[bytes, os.stat_result]:
@@ -812,6 +855,8 @@ class RoleCustodyAuthority:
 
     @contextmanager
     def _guard(self, *, exclusive: bool):
+        darwin = process_binding.backend() == "darwin"
+        primary = None
         descriptor = os.open(self.root / "cleanup.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             observed = os.fstat(descriptor)
@@ -827,9 +872,30 @@ class RoleCustodyAuthority:
                         raise CustodyError("custody cleanup guard timed out; authority unresolved")
                     time.sleep(min(0.005, max(0.0, deadline - time.monotonic())))
             yield
+        except BaseException as error:
+            primary = error
+            raise
         finally:
-            platform.unlock_file(descriptor)
-            os.close(descriptor)
+            if darwin:
+                # The guard owns this fd from open until its one close
+                # attempt. Unlock failure cannot suppress that attempt or
+                # replace the role body's original refusal/cancellation.
+                first = primary
+                for release in (platform.unlock_file, os.close):
+                    try:
+                        release(descriptor)
+                    except BaseException as cleanup:
+                        if first is None:
+                            first = cleanup
+                        elif cleanup is not first and not any(
+                                existing is cleanup for existing in getattr(first, "native_release_errors", ())):
+                            first.native_release_errors = (*getattr(first, "native_release_errors", ()), cleanup)
+                            first.add_note("Additional Darwin role guard release failed: " + str(cleanup))
+                if primary is None and first is not None:
+                    raise first
+            else:
+                platform.unlock_file(descriptor)
+                os.close(descriptor)
 
     def _read(self) -> dict[str, object]:
         raw, _ = _read_owner_file(self.path)

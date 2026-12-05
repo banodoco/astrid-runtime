@@ -2507,3 +2507,413 @@ def test_scope_open_other_platform_validation_refusal_preserves_prior_behavior(
     # This comparison characterizes unchanged non-Darwin behavior, not a
     # claim that its exception composition has been hardened.
     assert not getattr(caught.value, "native_release_errors", ())
+
+
+def _role_guard_release_leaves(f, monkeypatch, *, fail_on, unlock_error=None, close_error=None):
+    """Simulate only the role cleanup.lock fd and its lock/release leaves.
+
+    Keep the real owner-only designation record, actor checks, token binding,
+    public role reference/signal and all non-guard filesystem reads intact.
+    """
+    authority = f.broker.role_authority
+    guard_path = authority.root / "cleanup.lock"
+    real_os = custody.os
+    observed = real_os.lstat(guard_path)
+    assert platform.is_owner_only(observed)
+    original_lock, original_unlock = platform.lock_file, platform.unlock_file
+    leaf = SimpleNamespace(calls=[], descriptors=[], held=set(), consumed=set())
+
+    class GuardFilesystem:
+        def __getattr__(self, name):
+            return getattr(real_os, name)
+
+        def open(self, path, *args, **kwargs):
+            if path != guard_path:
+                return real_os.open(path, *args, **kwargs)
+            assert args == (real_os.O_RDWR | real_os.O_CREAT | getattr(real_os, "O_NOFOLLOW", 0), 0o600)
+            assert not kwargs
+            descriptor = 1000000 + len(leaf.descriptors)
+            leaf.descriptors.append(descriptor)
+            leaf.calls.append(("open", descriptor))
+            return descriptor
+
+        def fstat(self, descriptor):
+            if descriptor not in leaf.descriptors:
+                return real_os.fstat(descriptor)
+            assert descriptor not in leaf.consumed
+            leaf.calls.append(("fstat", descriptor))
+            return observed
+
+        def close(self, descriptor):
+            if descriptor not in leaf.descriptors:
+                return real_os.close(descriptor)
+            assert descriptor not in leaf.consumed
+            leaf.consumed.add(descriptor)
+            leaf.calls.append(("close", descriptor))
+            if leaf.descriptors.index(descriptor) + 1 == fail_on and close_error is not None:
+                raise close_error
+
+    def lock(descriptor, *, exclusive=True, blocking=True):
+        if descriptor not in leaf.descriptors:
+            return original_lock(descriptor, exclusive=exclusive, blocking=blocking)
+        assert descriptor not in leaf.held and descriptor not in leaf.consumed
+        leaf.held.add(descriptor)
+        leaf.calls.append(("lock", descriptor, exclusive, blocking))
+
+    def unlock(descriptor):
+        if descriptor not in leaf.descriptors:
+            return original_unlock(descriptor)
+        assert descriptor in leaf.held and descriptor not in leaf.consumed
+        leaf.calls.append(("unlock", descriptor))
+        if leaf.descriptors.index(descriptor) + 1 == fail_on and unlock_error is not None:
+            raise unlock_error
+        leaf.held.remove(descriptor)
+
+    monkeypatch.setattr(custody, "os", GuardFilesystem())
+    monkeypatch.setattr(platform, "lock_file", lock)
+    monkeypatch.setattr(platform, "unlock_file", unlock)
+    return leaf
+
+
+@requires_posix_uid_metadata
+@pytest.mark.parametrize("owner", ["runtime", "session", "host-only", "relay"])
+@pytest.mark.parametrize("fault,release", [
+    ("stale-generation", "unlock"), ("stale-generation", "close"), ("stale-generation", "both"),
+    ("cancel-identity", "unlock"), ("cancel-identity", "close"), ("cancel-identity", "both"),
+    ("delivered", "unlock"), ("delivered", "close"), ("delivered", "both"),
+    ("valid", "ok"),
+])
+def test_actual_role_guard_preserves_primary_release_and_no_ack_graph_fence(
+        role_checked_failed_join, monkeypatch, tmp_path, owner, fault, release):
+    f = role_checked_failed_join
+    broker = f.broker
+    f.failure = "suspended_release_intent"
+    broker._serve()
+    assert broker.failed_admission_never_released(f.child, reap_guard=f.guard)
+    role = {"runtime": "runtime_owner", "relay": "relay"}.get(owner, "host")
+    assert broker.role_authority.reference()["role"] == role == broker.role
+    generation = broker.custody_generation
+    identity_provider = broker.identity_provider
+    cancellation = KeyboardInterrupt("actual role identity observation cancelled")
+    unlock_error = OSError("role guard unlock outcome uncertain") if release in {"unlock", "both"} else None
+    close_error = KeyboardInterrupt("role guard close outcome uncertain") if release in {"close", "both"} else None
+    # Public failed-admission takes a reference guard first, then the actual
+    # signal guard. Fail release of the second, not the preparatory read.
+    leaf = _role_guard_release_leaves(f, monkeypatch, fail_on=2,
+                                      unlock_error=unlock_error, close_error=close_error)
+    original_send = darwin._send_signal
+    def send(words, signum):
+        assert len(leaf.descriptors) == 2
+        assert leaf.descriptors[-1] in leaf.held
+        assert leaf.descriptors[-1] not in leaf.consumed
+        return original_send(words, signum)
+    monkeypatch.setattr(darwin, "_send_signal", send)
+
+    if fault == "stale-generation":
+        broker.custody_generation += 1
+    elif fault == "cancel-identity":
+        def cancelled(pid):
+            assert pid == f.child.pid and leaf.descriptors[-1] in leaf.held
+            raise cancellation
+        broker.identity_provider = cancelled
+
+    if fault == "valid":
+        broker.signal_failed_admission(platform.KILL, expected_pid=f.child.pid)
+        assert broker.failed_admission_never_released(f.child, reap_guard=f.guard)
+        assert not broker._darwin_pre_release_invalidated
+        assert f.signals == [platform.KILL]
+    else:
+        expected = (custody.CustodyError if fault == "stale-generation" else
+                    KeyboardInterrupt if fault == "cancel-identity" else
+                    type(unlock_error or close_error))
+        with pytest.raises(expected) as caught:
+            broker.signal_failed_admission(platform.KILL, expected_pid=f.child.pid)
+        if fault == "stale-generation":
+            assert str(caught.value) == "stale cleanup actor or custody generation"
+        elif fault == "cancel-identity":
+            assert caught.value is cancellation
+        else:
+            assert caught.value is (unlock_error or close_error)
+        secondary = tuple(error for error in (unlock_error, close_error)
+                          if error is not None and error is not caught.value)
+        assert getattr(caught.value, "native_release_errors", ()) == secondary
+        assert broker._darwin_pre_release_invalidated
+        assert not broker.failed_admission_never_released(f.child, reap_guard=f.guard)
+        assert f.signals == ([platform.KILL] if fault == "delivered" else [])
+
+    assert len(leaf.descriptors) == 2
+    expected_calls = []
+    for descriptor in leaf.descriptors:
+        expected_calls += [("open", descriptor), ("fstat", descriptor),
+                           ("lock", descriptor, False, False),
+                           ("unlock", descriptor), ("close", descriptor)]
+    assert leaf.calls == expected_calls
+    assert leaf.consumed == set(leaf.descriptors)
+
+    # Restore the original live role inputs, never the contradicted witness.
+    broker.custody_generation = generation
+    broker.identity_provider = identity_provider
+    case = _failed_admission_owner_case(f, monkeypatch, tmp_path, owner)
+    if fault == "valid":
+        assert f.retained.wait(1) == -int(platform.KILL)
+        case.run()
+        assert not case.remains() and f.signals == [platform.KILL]
+    else:
+        with pytest.raises(custody.CustodyError, match="witness is invalidated"):
+            broker.signal_failed_admission(platform.KILL, expected_pid=f.child.pid)
+        if fault == "delivered":
+            assert f.retained.wait(1) == -int(platform.KILL)
+        else:
+            def exited(*, _deadstate):
+                assert f.retained.guard._is_owned()
+                f.child.returncode = 23
+                return 23
+            f.child._internal_poll = exited
+            assert f.retained.poll() == 23
+        # A delivered signal can precede release uncertainty; neither its
+        # return value nor later root exit is a successful graph receipt.
+        for _ in range(2):
+            with pytest.raises(case.unresolved, match="may have released user code"):
+                case.run()
+            assert case.remains()
+        assert f.signals == ([platform.KILL] if fault == "delivered" else [])
+        case.control.close.assert_not_called()
+        case.activation.close.assert_not_called()
+    assert leaf.calls == expected_calls
+    assert f.events.count(("resume",)) == 0
+
+
+@requires_posix_uid_metadata
+@pytest.mark.parametrize("exclusive", [False, True])
+def test_actual_role_guard_success_keeps_shared_and_exclusive_modes(
+        role_checked_failed_join, monkeypatch, exclusive):
+    f = role_checked_failed_join
+    f.failure = "suspended_release_intent"
+    f.broker._serve()
+    leaf = _role_guard_release_leaves(f, monkeypatch, fail_on=None)
+    with f.broker.role_authority._guard(exclusive=exclusive):
+        assert len(leaf.descriptors) == 1
+        descriptor = leaf.descriptors[0]
+        assert descriptor in leaf.held and descriptor not in leaf.consumed
+        # Read the actual role record within the guard, not a fixture ACK.
+        assert f.broker.role_authority._read()["state"] == "active"
+    assert leaf.calls == [("open", descriptor), ("fstat", descriptor),
+                          ("lock", descriptor, exclusive, False),
+                          ("unlock", descriptor), ("close", descriptor)]
+    assert leaf.consumed == {descriptor} and not leaf.held
+    assert not f.signals
+
+
+@requires_posix_uid_metadata
+def test_actual_role_guard_legacy_linux_unlock_failure_keeps_prior_behavior(
+        role_checked_failed_join, monkeypatch):
+    f = role_checked_failed_join
+    f.failure = "suspended_release_intent"
+    f.broker._serve()
+    primary = KeyboardInterrupt("role guard body cancelled")
+    release = OSError("legacy role unlock failure")
+    leaf = _role_guard_release_leaves(f, monkeypatch, fail_on=1, unlock_error=release)
+    monkeypatch.setattr(binding, "_platform", lambda: "linux")
+    monkeypatch.setattr(custody, "sys", SimpleNamespace(platform="linux"))
+    with pytest.raises(OSError) as caught:
+        with f.broker.role_authority._guard(exclusive=False):
+            raise primary
+    assert caught.value is release
+    descriptor = leaf.descriptors[0]
+    assert leaf.calls == [("open", descriptor), ("fstat", descriptor),
+                          ("lock", descriptor, False, False), ("unlock", descriptor)]
+    assert not leaf.consumed and not f.signals
+    # This is intentionally a compatibility witness with fake descriptors,
+    # not a claim that the legacy non-Darwin release path is hardened.
+    monkeypatch.setattr(binding, "_platform", lambda: "darwin")
+    monkeypatch.setattr(custody, "sys", SimpleNamespace(platform="darwin"))
+
+
+@pytest.fixture
+def scope_close_leaves(scope_open_leaves, monkeypatch):
+    """Actual scope-open and scope-close protocol, simulated descriptor leaves."""
+    f = scope_open_leaves
+    f.primary = KeyboardInterrupt("authority scope close interrupted")
+    f.fault = None
+    f.release_errors = {}
+    f.opened_fds, f.consumed_fds = set(), set()
+    f.clock, f.deadline = 100.0, 100.01
+    original_open = f.os.open
+    for name in ("O_WRONLY", "O_EXCL", "O_RDONLY", "O_DIRECTORY"):
+        setattr(f.os, name, getattr(os, name, 0))
+
+    def opened(path, flags, *args):
+        if path == f.root / custody.AUTHORITY_SCOPE_LOCK:
+            descriptor = original_open(path, flags, *args)
+        elif path == f.root / custody.AUTHORITY_SCOPE_CLOSED:
+            assert flags == f.os.O_WRONLY | f.os.O_CREAT | f.os.O_EXCL | f.os.O_NOFOLLOW
+            assert args == (0o600,)
+            f.calls.append("marker-open")
+            if f.fault == "marker-open":
+                raise f.primary
+            if f.fault == "already-closed":
+                raise FileExistsError("scope close marker already exists")
+            descriptor = 74
+        else:
+            assert path == f.root
+            assert flags == f.os.O_RDONLY | f.os.O_DIRECTORY and not args
+            f.calls.append("directory-open")
+            if f.fault == "directory-open":
+                raise f.primary
+            descriptor = 75
+        assert descriptor not in f.opened_fds
+        f.opened_fds.add(descriptor)
+        return descriptor
+
+    def write(descriptor, payload):
+        assert descriptor == 74 and descriptor in f.opened_fds - f.consumed_fds
+        assert payload == custody._canonical({
+            "version": "astrid.plan-a.authority-scope-close/v1", "closed": True}) + b"\n"
+        f.calls.append("marker-write")
+        if f.fault == "marker-write":
+            raise f.primary
+        return len(payload)
+
+    def sync(descriptor):
+        assert descriptor in {74, 75} and descriptor in f.opened_fds - f.consumed_fds
+        stage = "marker-fsync" if descriptor == 74 else "directory-fsync"
+        f.calls.append(stage)
+        if f.fault == stage:
+            raise f.primary
+
+    def lock(descriptor, *, exclusive=True, blocking=True):
+        assert descriptor == 73 and descriptor in f.opened_fds - f.consumed_fds
+        assert exclusive is True and blocking is False
+        f.calls.append("exclusive-drain")
+        if f.fault == "drain-lock":
+            raise f.primary
+        if f.fault == "timeout":
+            raise BlockingIOError("scope admission is still live")
+
+    def sleep(seconds):
+        assert 0 < seconds <= 0.01
+        f.calls.append("drain-sleep")
+        f.clock = f.deadline
+
+    def unlock(descriptor):
+        assert descriptor == 73 and descriptor in f.opened_fds - f.consumed_fds
+        f.calls.append("scope-unlock")
+        if "unlock" in f.release_errors:
+            raise f.release_errors["unlock"]
+
+    def close(descriptor):
+        assert descriptor in f.opened_fds - f.consumed_fds
+        f.consumed_fds.add(descriptor)
+        stage = {73: "scope-close", 74: "marker-close", 75: "directory-close"}[descriptor]
+        f.calls.append(stage)
+        if stage in f.release_errors:
+            raise f.release_errors[stage]
+
+    f.os.open, f.os.write, f.os.fsync, f.os.close = opened, write, sync, close
+    monkeypatch.setattr(platform, "lock_file", lock)
+    monkeypatch.setattr(platform, "unlock_file", unlock)
+    monkeypatch.setattr(custody, "time", SimpleNamespace(monotonic=lambda: f.clock, sleep=sleep))
+    return f
+
+
+@pytest.mark.parametrize("fault", ["marker-open", "marker-write", "marker-fsync",
+                                   "marker-close", "directory-open", "directory-fsync",
+                                   "directory-close", "drain-lock", "drained", "timeout"])
+def test_darwin_scope_close_preserves_primary_across_inner_and_outer_release_failures(
+        scope_close_leaves, fault):
+    f = scope_close_leaves
+    f.fault = fault
+    unlock_error = OSError("scope unlock uncertain")
+    scope_error = KeyboardInterrupt("scope descriptor close interrupted")
+    f.release_errors.update(unlock=unlock_error, **{"scope-close": scope_error})
+    inner_error = OSError("inner scope marker/directory descriptor release uncertain")
+    if fault in {"marker-write", "marker-fsync", "marker-close"}:
+        f.release_errors["marker-close"] = inner_error
+    if fault in {"directory-fsync", "directory-close"}:
+        f.release_errors["directory-close"] = inner_error
+
+    body_failed = fault in {"marker-open", "marker-write", "marker-fsync",
+                            "directory-open", "directory-fsync", "drain-lock"}
+    primary = (f.primary if body_failed else inner_error
+               if fault in {"marker-close", "directory-close"} else unlock_error)
+    with pytest.raises(type(primary)) as caught:
+        custody.close_authority_scope(f.root, deadline=f.deadline)
+    assert caught.value is primary
+    secondaries = []
+    if body_failed and fault in {"marker-write", "marker-fsync", "directory-fsync"}:
+        secondaries.append(inner_error)
+    if primary is not unlock_error:
+        secondaries.append(unlock_error)
+    secondaries.append(scope_error)
+    assert caught.value.native_release_errors == tuple(secondaries)
+
+    setup = ["mkdir", "lstat", "root-owner", "open", "inheritable", "fstat", "fd-owner"]
+    expected = setup + ["marker-open"]
+    if fault != "marker-open":
+        expected += ["marker-write"]
+        if fault != "marker-write":
+            expected += ["marker-fsync"]
+        expected += ["marker-close"]
+        if fault not in {"marker-write", "marker-fsync", "marker-close"}:
+            expected += ["directory-open"]
+            if fault != "directory-open":
+                expected += ["directory-fsync", "directory-close"]
+                if fault not in {"directory-fsync", "directory-close"}:
+                    expected += ["exclusive-drain"]
+                    if fault == "timeout":
+                        expected += ["drain-sleep"]
+    assert f.calls == expected + ["scope-unlock", "scope-close"]
+    assert f.consumed_fds == f.opened_fds
+    assert f.calls.count("scope-close") == 1
+    assert f.calls.count("marker-close") == (74 in f.opened_fds)
+    assert f.calls.count("directory-close") == (75 in f.opened_fds)
+
+
+@pytest.mark.parametrize("selected", ["darwin", "linux", "win32"])
+@pytest.mark.parametrize("fault", ["new-marker", "already-closed", "timeout"])
+def test_scope_close_success_and_drain_deadline_preserve_existing_receipt(
+        scope_close_leaves, selected, fault):
+    f = scope_close_leaves
+    f.sys.platform = selected
+    f.fault = fault
+    result = custody.close_authority_scope(f.root, deadline=f.deadline)
+    errors = ([{
+        "stage": "drain", "type": "TimeoutError",
+        "message": "custody authority scope admission drain exceeded its deadline",
+    }] if fault == "timeout" else [])
+    assert result == {
+        "version": "astrid.plan-a.authority-scope-close/v1",
+        "closed": True, "drained": fault != "timeout", "errors": errors,
+        "deadline_monotonic": f.deadline,
+    }
+    expected = ["mkdir", "lstat", "root-owner", "open", "inheritable", "fstat", "fd-owner", "marker-open"]
+    if fault != "already-closed":
+        expected += ["marker-write", "marker-fsync", "marker-close",
+                     "directory-open", "directory-fsync", "directory-close"]
+    expected += ["exclusive-drain"]
+    if fault == "timeout":
+        expected += ["drain-sleep"]
+    assert f.calls == expected + ["scope-unlock", "scope-close"]
+    assert f.consumed_fds == f.opened_fds
+
+
+@pytest.mark.parametrize("selected", ["linux", "win32"])
+def test_scope_close_non_darwin_keeps_prior_nested_finally_error_precedence(
+        scope_close_leaves, selected):
+    f = scope_close_leaves
+    f.sys.platform = selected
+    f.fault = "marker-fsync"
+    marker_error = OSError("legacy marker close failure")
+    unlock_error = OSError("legacy scope unlock failure")
+    scope_error = OSError("legacy scope close failure")
+    f.release_errors.update(unlock=unlock_error,
+                            **{"marker-close": marker_error, "scope-close": scope_error})
+    with pytest.raises(OSError) as caught:
+        custody.close_authority_scope(f.root, deadline=f.deadline)
+    # This is the pre-existing non-Darwin priority, not a hardening claim.
+    assert caught.value is scope_error
+    assert not getattr(caught.value, "native_release_errors", ())
+    assert f.calls == ["mkdir", "lstat", "root-owner", "open", "inheritable", "fstat",
+                       "fd-owner", "marker-open", "marker-write", "marker-fsync",
+                       "marker-close", "scope-unlock", "scope-close"]
+    assert f.consumed_fds == f.opened_fds == {73, 74}
