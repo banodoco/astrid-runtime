@@ -2630,7 +2630,7 @@ def signal_sealed_capability(
     signum: int,
     identity_provider: Callable[[int], Mapping[str, object] | None] = default_process_identity,
     token_details_provider: Callable[[Sequence[int]], Mapping[str, object]] = audit_token_details,
-    signal_provider: Callable[[Sequence[int], int], None] = signal_audit_token,
+    signal_provider: Callable[[Sequence[int], int], None] | None = None,
     actor: AuthenticatedCleanupActor | None = None,
     generation: int | None = None,
 ) -> dict[str, object]:
@@ -2648,9 +2648,55 @@ def signal_sealed_capability(
     authority = RoleCustodyAuthority(Path(str(role_reference["scope_root"])), "runtime_owner")
     if (actor is None) != (generation is None):
         raise CustodyError("Runtime claimed actor and generation must be supplied together")
-    authority.signal(actor=actor or AuthenticatedCleanupActor.current(), generation=role_reference["generation"] if generation is None else generation,
-                     expected_target=role_reference["target"], signum=signum,
-                     identity_provider=identity_provider, signal_provider=signal_provider)
+    selected_actor = actor or AuthenticatedCleanupActor.current()
+    selected_generation = role_reference["generation"] if generation is None else generation
+
+    def checked_signal(deliver):
+        authority.signal(actor=selected_actor, generation=selected_generation,
+                         expected_target=role_reference["target"], signum=signum,
+                         identity_provider=identity_provider, signal_provider=deliver)
+
+    if signal_provider is None and process_binding.backend() == "darwin":
+        # The CLI/default route has no inherited native handle. The selected
+        # owner-only discovery and lock are only a rendezvous locator; the
+        # retained daemon-origin peer and exact role token grant delivery.
+        from runtime_protocol.native_owner_peer import retain_owner_peer
+
+        def selected_instance():
+            try:
+                discovery = json.loads(_read_owner_file(sidecar_path.parent / "discovery.json")[0])
+                marker = json.loads(_read_owner_file(sidecar_path.parent / "instance.lock")[0])
+            except (OSError, ValueError, UnicodeDecodeError) as exc:
+                raise CustodyError("Runtime Darwin owner rendezvous metadata is unavailable") from exc
+            if not isinstance(discovery, dict) or not isinstance(marker, dict):
+                raise CustodyError("Runtime Darwin owner rendezvous metadata is invalid")
+            instance = discovery.get("runtime_instance_id")
+            if (not isinstance(instance, str) or not instance
+                    or marker.get("runtime_instance_id") != instance
+                    or any(record.get("pid") != expected_identity.get("pid")
+                           or record.get("process_birth_id") != expected_identity.get("birth_id")
+                           for record in (discovery, marker))
+                    or not isinstance(discovery.get("realm_root"), str)
+                    or not discovery["realm_root"]
+                    or discovery["realm_root"] != marker.get("realm_root")
+                    or not isinstance(discovery.get("active_realm"), str)
+                    or not discovery["active_realm"]
+                    or discovery["active_realm"] != marker.get("realm_id")):
+                raise CustodyError("Runtime Darwin owner rendezvous differs from selected owner")
+            return instance
+
+        instance = selected_instance()
+        with retain_owner_peer(instance, expected=expected_identity) as native:
+            def deliver(words, requested_signal):
+                if selected_instance() != instance:
+                    raise CustodyError("Runtime Darwin owner rendezvous changed during signal")
+                token = _retained_peer_token(native, expected_identity)
+                if token["words"] != list(words):
+                    raise CustodyError("Runtime sealed token differs from retained Darwin owner peer")
+                signal_audit_token(words, requested_signal, authority=native)
+            checked_signal(deliver)
+    else:
+        checked_signal(signal_audit_token if signal_provider is None else signal_provider)
     sidecar_raw, _ = _read_owner_file(sidecar_path)
     ledger_raw, _ = _read_owner_file(Path(str(loaded["reference"]["ledger_path"])))  # type: ignore[index]
     journal_raw, _ = _read_owner_file(Path(str(loaded["reference"]["journal_path"])))  # type: ignore[index]

@@ -805,3 +805,324 @@ def test_actual_darwin_self_identity_and_boundary_use_native_shared_marker(monke
     assert actual["parent_pid"] == os.getppid()
     assert actual["birth_id"].startswith("ps-lstart:")
     assert LocalRuntimeBoundary.process_birth_identity(os.getpid()) == actual["birth_id"]
+
+
+# 38-02 B1: the detached operator does not own the original Popen. The test
+# harness alone owns/reaps the disposable child; the actual operator must
+# retain the fresh daemon-origin native peer and preserve the role fences.
+_DETACHED_OWNER_CHILD = r"""
+import json, os, signal, sys, threading
+from pathlib import Path
+from astrid_runtime import custody_broker as custody
+from runtime_protocol.native_owner_peer import OwnerPeerListener
+instance, support, record, stubborn = sys.argv[1:]
+done = threading.Event()
+signal.signal(signal.SIGTERM, lambda *_: None if stubborn == "yes" else done.set())
+threading.Thread(target=lambda: (sys.stdin.read(1), done.set()), daemon=True).start()
+listener = OwnerPeerListener(instance)
+try:
+    identity = custody.default_process_identity(os.getpid())
+    token = custody.current_process_audit_token(os.getpid())
+    if record == "native":
+        native = custody.NativeProcessCustody(Path(support), identity)
+        native.publish()
+        native.release()
+    print(json.dumps({"identity": identity, "token": token}), flush=True)
+    done.wait(40)
+finally:
+    listener.close()
+"""
+
+
+def _sealed_detached_fixture(support, identity, token, *, relinquished):
+    """Use actual protected role and sealed ledger readers/writers; fixture admission only."""
+    from pathlib import Path
+    scope = support / "runtime-custody" / "fixture"
+    authority = custody.RoleCustodyAuthority(scope, "runtime_owner")
+    actor = custody.AuthenticatedCleanupActor.current()
+    authority.designate_pending(actor=actor, identity=identity, token=token, owner_epoch="fixture-run")
+    authority.bind_target(actor=actor, generation=1, identity=identity, token=token)
+    broker = object.__new__(custody.RoleBoundCustodyBroker)
+    broker.run_id = "fixture-run"
+    broker.role = "runtime_owner"
+    broker.state, broker.sequence = "ready-bound", 3
+    broker.registration = {"identity": identity, "audit_token_words": token["words"],
+                           "audit_token_sha256": token["sha256"],
+                           "audit_token_pidversion": token["pidversion"]}
+    broker.ack, broker.chain_head = {}, None
+    broker.ledger_path, broker.journal_path = scope / "ledger.json", scope / "journal.jsonl"
+    broker.role_authority = authority
+    broker.wait_until_sealed = lambda: None
+    broker._persist("readiness_token_bound")
+    custody.publish_active_capability(support / custody.ACTIVE_CAPABILITY_NAME, broker)
+    if relinquished:
+        authority.relinquish(actor=actor, generation=1, transition_id="fixture-release",
+                             owner_epoch="fixture-run")
+    return authority
+
+
+@pytest.fixture
+def native_detached_owner(tmp_path, request):
+    import json
+    from pathlib import Path
+    import select
+    import subprocess
+    import sys
+    import uuid
+    from runtime_protocol import native_owner_peer
+
+    record = getattr(request, "param", "sealed")
+    stubborn = record == "sealed-stubborn"
+    record = "sealed" if stubborn else record
+    support = (tmp_path / "support").resolve()
+    realm = (tmp_path / "realm").resolve()
+    support.mkdir(mode=0o700)
+    realm.mkdir(mode=0o700)
+    instance = uuid.uuid4().hex
+    child = subprocess.Popen([sys.executable, "-c", _DETACHED_OWNER_CHILD,
+                              instance, str(support), record, "yes" if stubborn else "no"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, start_new_session=True)
+    path = Path(native_owner_peer._address(instance))
+    owned = None
+    waiter = None
+    exit_codes = []
+    try:
+        assert select.select([child.stdout], [], [], 10)[0], "detached owner startup timed out"
+        line = child.stdout.readline()
+        assert line, child.stderr.read()
+        result = json.loads(line)
+        identity, token = result["identity"], result["token"]
+        assert identity["pid"] == child.pid and identity["uid"] == os.getuid()
+        assert identity == custody.default_process_identity(child.pid)
+        assert token == custody.current_process_audit_token(child.pid)
+        owned = (native_owner_peer._path_identity(path.parent, directory=True),
+                 native_owner_peer._path_identity(path, directory=False))
+        # Only the test harness owns/reaps this Popen. The Runtime boundary is
+        # deliberately detached and must never manufacture its own wait.
+        waiter = threading.Thread(target=lambda: exit_codes.append(child.wait(timeout=45)), daemon=True)
+        waiter.start()
+        marker = {"pid": child.pid, "process_birth_id": identity["birth_id"],
+                  "runtime_instance_id": instance, "realm_id": "realm", "realm_root": str(realm)}
+        discovery = dict(marker, endpoint="http://127.0.0.1:1234", active_realm="realm")
+        custody._atomic_owner_json(support / "instance.lock", marker)
+        custody._atomic_owner_json(support / "discovery.json", discovery)
+        yield SimpleNamespace(child=child, path=path, instance=instance, identity=identity, token=token,
+                              support=support, realm=realm, marker=marker, discovery=discovery,
+                              record=record, stubborn=stubborn, exits=exit_codes, waiter=waiter)
+    finally:
+        if child.returncode is None:
+            try:
+                child.stdin.write("\n")
+                child.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+        if waiter is not None:
+            waiter.join(timeout=8)
+        if child.returncode is None:
+            # Fixture emergency cleanup only: the harness owns this Popen.
+            child.kill()
+        if waiter is not None:
+            waiter.join(timeout=8)
+            assert not waiter.is_alive()
+        else:
+            child.wait(timeout=8)
+        child.stdin.close()
+        child.stdout.close()
+        child.stderr.close()
+        # SIGKILL cannot run the daemon's finally. Remove only the exact
+        # test-owned path recorded before delivery, not a substituted entry.
+        if owned is not None and path.parent.exists():
+            assert native_owner_peer._path_identity(path.parent, directory=True) == owned[0]
+            if path.exists():
+                assert native_owner_peer._path_identity(path, directory=False) == owned[1]
+                path.unlink()
+            path.parent.rmdir()
+
+
+def _detached_boundary(f, monkeypatch):
+    from astrid_runtime import runtime_boundary as boundary
+    from astrid_runtime.bootstrap import SourceProfile
+    controller = boundary.LocalRuntimeBoundary()
+    controller._source = SourceProfile(profile="astrid", runtime_checkout=str(f.realm),
+                                      source_checkout=str(f.realm), capability_digest="fixture")
+    controller._support_root, controller._realm_root, controller._realm_id = f.support, f.realm, "realm"
+    controller._detached_pid = f.child.pid
+    assert controller._process is None
+    monkeypatch.setattr(controller, "_http_health_payload", lambda _: {
+        "status": "ok", "runtime_instance_id": f.instance})
+    monkeypatch.setattr(controller, "endpoint_metadata", lambda **_: {
+        "runtime_instance_id": f.instance, "realm_id": "realm"})
+    kwargs = dict(endpoint=f.discovery["endpoint"], pid=f.child.pid, instance_id=f.instance,
+                  process_birth_id=f.identity["birth_id"], realm_id="realm",
+                  owner_lock=f.support / "instance.lock", discovery_path=f.support / "discovery.json")
+    return controller, kwargs
+
+
+@pytest.mark.darwin_native
+@pytest.mark.parametrize("native_detached_owner", ["native", "sealed", "sealed-stubborn"], indirect=True)
+def test_native_darwin_detached_restart_retains_one_daemon_peer_through_delivery(
+        native_detached_owner, monkeypatch):
+    from astrid_runtime import runtime_boundary as boundary
+    from runtime_protocol import native_owner_peer
+    from runtime_protocol.darwin_process_binding import PeerHandle, OwnedChildHandle
+
+    f = native_detached_owner
+    authority = (_sealed_detached_fixture(f.support, f.identity, f.token, relinquished=True)
+                 if f.record == "sealed" else None)
+    controller, kwargs = _detached_boundary(f, monkeypatch)
+    captures, delivered = [], []
+    original_retain, original_signal = native_owner_peer.retain_owner_peer, custody.signal_audit_token
+
+    def retain(instance_id, *, expected):
+        assert instance_id == f.instance
+        assert expected == {key: f.identity[key] for key in ("pid", "uid", "birth_id")}
+        handle = original_retain(instance_id, expected=expected)
+        assert isinstance(handle, PeerHandle) and not isinstance(handle, OwnedChildHandle)
+        captures.append(handle)
+        return handle
+
+    def send(words, signum, *, authority=None):
+        assert len(captures) == 1 and authority is captures[0]
+        assert list(words) == f.token["words"]
+        delivered.append(signum)
+        return original_signal(words, signum, authority=authority)
+
+    monkeypatch.setattr(native_owner_peer, "retain_owner_peer", retain)
+    monkeypatch.setattr(custody, "signal_audit_token", send)
+    monkeypatch.setattr(boundary, "signal_audit_token", send)
+    outcome = controller.stop_owner(**kwargs)
+    assert controller._detached_pid is None and controller._process is None
+    assert outcome.get("state", outcome.get("status")) == "stopped"
+    assert "reap" not in outcome
+    if authority is not None:
+        assert outcome["exit_evidence"] == "nonchild_absence_observed"
+        assert authority.reference()["generation"] == 3
+        assert [x["intent"]["kind"] for x in authority._read()["transitions"]] == ["relinquish", "claim"]
+    f.waiter.join(8)
+    assert f.exits == ([-signal.SIGKILL] if f.stubborn else [0])
+    assert delivered == ([runtime_platform.TERM, runtime_platform.KILL] if f.stubborn else [runtime_platform.TERM])
+    assert len(captures) == 1
+    from runtime_protocol import process_binding
+    with pytest.raises(process_binding.ProcessBindingError, match="closed"):
+        captures[0].verify()
+
+
+@pytest.mark.darwin_native
+@pytest.mark.parametrize("native_detached_owner", ["sealed"], indirect=True)
+def test_native_darwin_detached_missing_peer_refuses_before_claim(
+        native_detached_owner, monkeypatch):
+    import uuid
+    from astrid_runtime.bootstrap import BootstrapError
+    f = native_detached_owner
+    authority = _sealed_detached_fixture(f.support, f.identity, f.token, relinquished=True)
+    controller, kwargs = _detached_boundary(f, monkeypatch)
+    # The protected metadata is internally consistent but names an absent
+    # rendezvous. It cannot grant an audit-token/PID fallback or claim.
+    f.instance = uuid.uuid4().hex
+    f.marker["runtime_instance_id"] = f.discovery["runtime_instance_id"] = f.instance
+    custody._atomic_owner_json(f.support / "instance.lock", f.marker)
+    custody._atomic_owner_json(f.support / "discovery.json", f.discovery)
+    kwargs["instance_id"] = f.instance
+    with pytest.raises(BootstrapError, match="authority refused"):
+        controller.stop_owner(**kwargs)
+    assert f.child.returncode is None and controller._detached_pid == f.child.pid
+    assert authority._read()["state"] == "relinquished"
+    assert [t["intent"]["kind"] for t in authority._read()["transitions"]] == ["relinquish"]
+
+
+@pytest.mark.darwin_native
+@pytest.mark.parametrize("native_detached_owner", ["sealed"], indirect=True)
+def test_native_darwin_sealed_cli_requires_protected_locator_role_and_live_peer(
+        native_detached_owner, monkeypatch, capsys):
+    import json
+    import sys
+    from runtime_protocol import native_owner_peer
+    f = native_detached_owner
+    authority = _sealed_detached_fixture(f.support, f.identity, f.token, relinquished=False)
+    sidecar = f.support / custody.ACTIVE_CAPABILITY_NAME
+    identity = {key: f.identity[key] for key in ("pid", "uid", "birth_id")}
+    wrong = dict(f.marker, runtime_instance_id="wrong-instance")
+    custody._atomic_owner_json(f.support / "instance.lock", wrong)
+    with pytest.raises(custody.CustodyError, match="rendezvous differs"):
+        custody.signal_sealed_capability(sidecar, expected_identity=identity, signum=runtime_platform.TERM)
+    assert f.child.returncode is None
+    custody._atomic_owner_json(f.support / "instance.lock", f.marker)
+    with pytest.raises(custody.CustodyError, match="stale cleanup actor"):
+        custody.signal_sealed_capability(sidecar, expected_identity=identity,
+                                        signum=runtime_platform.TERM,
+                                        actor=custody.AuthenticatedCleanupActor.current(), generation=2)
+    assert f.child.returncode is None and authority.reference()["generation"] == 1
+    from runtime_protocol import process_binding
+    with pytest.raises(process_binding.ProcessBindingError, match="expected"):
+        native_owner_peer.retain_owner_peer(f.instance, expected=dict(identity, birth_id="wrong"))
+    assert f.child.returncode is None
+    monkeypatch.setattr(sys, "argv", ["custody", "signal", "--sidecar", str(sidecar),
+        "--pid", str(identity["pid"]), "--birth-id", identity["birth_id"], "--uid", str(identity["uid"]),
+        "--signal", str(runtime_platform.TERM)])
+    assert custody.main() == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["ok"] and receipt["pid"] == identity["pid"] and receipt["birth_id"] == identity["birth_id"]
+    f.waiter.join(8)
+    assert f.exits == [0]
+
+
+@pytest.mark.darwin_native
+@pytest.mark.parametrize("native_detached_owner", ["sealed"], indirect=True)
+def test_native_darwin_owner_listener_collision_does_not_replace_selected_peer(native_detached_owner):
+    from runtime_protocol import native_owner_peer
+    f = native_detached_owner
+    identity = {key: f.identity[key] for key in ("pid", "uid", "birth_id")}
+    before = native_owner_peer._path_identity(f.path, directory=False)
+    with pytest.raises(FileExistsError):
+        native_owner_peer.OwnerPeerListener(f.instance)
+    assert native_owner_peer._path_identity(f.path, directory=False) == before
+    with native_owner_peer.retain_owner_peer(f.instance, expected=identity) as native:
+        assert native.verify(identity)["words"] == f.token["words"]
+    assert f.child.returncode is None
+
+
+@pytest.mark.darwin_native
+@pytest.mark.parametrize("native_detached_owner", ["sealed"], indirect=True)
+def test_native_darwin_detached_sealed_token_drift_refuses_before_claim(
+        native_detached_owner, monkeypatch):
+    from astrid_runtime.bootstrap import BootstrapError
+    f = native_detached_owner
+    # Valid token shape, same selected pid/uid/birth, but a different kernel
+    # token incarnation in the synthetic sealed record. The real peer must
+    # win; no stale serialized token can authorize a claim or signal.
+    words = list(f.token["words"])
+    words[7] = (words[7] + 1) & 0x7fffffff
+    assert words != f.token["words"]
+    stale = dict(custody.audit_token_details(words), words=words)
+    assert stale["pid"] == f.identity["pid"] and stale["uid"] == f.identity["uid"]
+    authority = _sealed_detached_fixture(f.support, f.identity, stale, relinquished=True)
+    controller, kwargs = _detached_boundary(f, monkeypatch)
+    with pytest.raises(BootstrapError, match="token differs"):
+        controller.stop_owner(**kwargs)
+    assert f.child.returncode is None and controller._detached_pid == f.child.pid
+    assert authority._read()["state"] == "relinquished"
+    assert [x["intent"]["kind"] for x in authority._read()["transitions"]] == ["relinquish"]
+
+
+def test_darwin_owner_rendezvous_address_uses_private_short_parent_and_refuses_symlink(monkeypatch, tmp_path):
+    import hashlib
+    from runtime_protocol import native_owner_peer, process_binding
+    from pathlib import Path
+    monkeypatch.setattr(process_binding, "_platform", lambda: "darwin")
+    parent = Path("/private/tmp")
+    if not parent.is_dir():
+        parent = Path("/tmp")
+    monkeypatch.setattr(runtime_platform, "handoff_socket_parent", lambda: parent)
+    instance = "selected-instance"
+    address = Path(native_owner_peer._address(instance))
+    assert address == parent / ("astrid-owner-" + hashlib.sha256(instance.encode()).hexdigest()) / "s"
+    assert len(os.fsencode(str(address))) <= 103
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    symlink = tmp_path / "link"
+    symlink.symlink_to(actual, target_is_directory=True)
+    monkeypatch.setattr(runtime_platform, "handoff_socket_parent", lambda: symlink)
+    with pytest.raises(process_binding.ProcessBindingError, match="parent is unsafe"):
+        native_owner_peer._address(instance)
+    assert symlink.is_symlink() and actual.is_dir()

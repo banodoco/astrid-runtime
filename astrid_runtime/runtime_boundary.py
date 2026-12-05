@@ -1338,7 +1338,7 @@ class LocalRuntimeBoundary:
                 try:
                     with ExitStack() as retained:
                         native = None
-                        if sys.platform == "linux":
+                        if sys.platform in ("linux", "darwin"):
                             from runtime_protocol.native_owner_peer import retain_owner_peer
                             native = retained.enter_context(retain_owner_peer(expected_instance, expected=identity))
                         custody = NativeProcessCustody(support, identity, authority=native)
@@ -1359,61 +1359,93 @@ class LocalRuntimeBoundary:
                 if not start_after_stop:
                     return {"state": "stopped", "realm_id": realm_id}
                 return self.start(realm_id=realm_id, realm_root=root, owner_lock=owner_lock, source_profile=source)
-            loaded = load_sealed_capability(support / ACTIVE_CAPABILITY_NAME, expected_identity=identity)
-            sealed = loaded["reference"]["role_custody"]
-            authority = RoleCustodyAuthority(Path(str(sealed["scope_root"])), "runtime_owner")
-            actor = AuthenticatedCleanupActor.current()
-            claimed = self._commit_owner_transition(authority, kind="claim", actor=actor,
-                                                    generation=authority.reference()["generation"],
-                                                    owner_epoch=loaded["owner_epoch"], sealed=sealed)
-            attempted = False
+            # Hold the single daemon-origin reference across claim, TERM,
+            # possible KILL and the nonchild absence check. Do not reconnect
+            # after discovery is withdrawn during shutdown.
+            with ExitStack() as retained:
+                native = None
+                if sys.platform == "darwin":
+                    from runtime_protocol.native_owner_peer import retain_owner_peer
+                    try:
+                        native = retained.enter_context(retain_owner_peer(expected_instance, expected=identity))
+                    except process_binding.ProcessBindingError as exc:
+                        raise BootstrapError(f"Runtime detached owner authority refused: {exc}") from exc
+                loaded = load_sealed_capability(support / ACTIVE_CAPABILITY_NAME, expected_identity=identity)
+                sealed = loaded["reference"]["role_custody"]
+                authority = RoleCustodyAuthority(Path(str(sealed["scope_root"])), "runtime_owner")
+                actor = AuthenticatedCleanupActor.current()
+                if native is not None:
+                    # Reject a mismatched live peer before mutating durable role
+                    # ownership. Delivery repeats the token check under its guard.
+                    try:
+                        observed = native.verify(identity)
+                    except process_binding.ProcessBindingError as exc:
+                        raise BootstrapError(f"Runtime detached owner authority refused: {exc}") from exc
+                    if observed["words"] != loaded["registration"]["audit_token_words"]:
+                        raise BootstrapError("Runtime sealed token differs from retained Darwin owner peer")
+                claimed = self._commit_owner_transition(authority, kind="claim", actor=actor,
+                                                        generation=authority.reference()["generation"],
+                                                        owner_epoch=loaded["owner_epoch"], sealed=sealed)
+                attempted = False
 
-            def deliver(words, signum):
-                nonlocal attempted
-                attempted = True
-                signal_audit_token(words, signum)
+                def deliver(words, signum):
+                    nonlocal attempted
+                    if native is not None:
+                        # The role guard still owns the generation/target check.
+                        # Compare the live task token with that exact designation.
+                        try:
+                            observed = native.verify(identity)
+                        except process_binding.ProcessBindingError as exc:
+                            raise CustodyError(str(exc)) from exc
+                        if observed["words"] != list(words):
+                            raise CustodyError("Runtime sealed token differs from retained Darwin owner peer")
+                        attempted = True
+                        signal_audit_token(words, signum, authority=native)
+                    else:
+                        attempted = True
+                        signal_audit_token(words, signum)
 
-            def selected_owner_absent():
-                observed = default_process_identity(detached)
-                return observed is None or any(observed.get(k) != identity[k] for k in identity)
+                def selected_owner_absent():
+                    observed = default_process_identity(detached)
+                    return observed is None or any(observed.get(k) != identity[k] for k in identity)
 
-            try:
-                validate_before_signal(require_health=require_health)
-                signal_sealed_capability(
-                    support / ACTIVE_CAPABILITY_NAME,
-                    expected_identity=identity, signum=platform.TERM,
-                    actor=actor, generation=claimed["generation"], signal_provider=deliver,
-                )
-                deadline = time.monotonic() + shutdown_grace
-                while time.monotonic() < deadline and self.is_pid_alive(detached):
-                    time.sleep(0.05)
-                if self.is_pid_alive(detached):
-                    validate_escalation_target()
+                try:
+                    validate_before_signal(require_health=require_health)
                     signal_sealed_capability(
-                        support / ACTIVE_CAPABILITY_NAME, expected_identity=identity, signum=platform.KILL,
+                        support / ACTIVE_CAPABILITY_NAME,
+                        expected_identity=identity, signum=platform.TERM,
                         actor=actor, generation=claimed["generation"], signal_provider=deliver,
                     )
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline and self.is_pid_alive(detached):
-                    time.sleep(0.05)
-                if not selected_owner_absent():
-                    raise BootstrapError("Runtime detached cleanup remains uncertain after bounded wait.")
-            except Exception as exc:
-                absent = False
-                if attempted:
-                    try:
-                        absent = selected_owner_absent()
-                    except CustodyError:
-                        pass
-                if not absent:
-                    try:
-                        self._commit_owner_transition(authority, kind="relinquish", actor=actor,
-                                                      generation=claimed["generation"], owner_epoch=loaded["owner_epoch"])
-                    except Exception as release_error:
-                        failure = BootstrapCustodyUncertain("Runtime cleanup/release remains uncertain; support state preserved, cleanup unresolved.", controller=self)
-                        self._custody_transition_uncertain = failure
-                        raise failure from release_error
-                    raise BootstrapError(f"Runtime detached cleanup uncertain; claim relinquished; signal attempted={attempted}: {exc}") from exc
+                    deadline = time.monotonic() + shutdown_grace
+                    while time.monotonic() < deadline and self.is_pid_alive(detached):
+                        time.sleep(0.05)
+                    if self.is_pid_alive(detached):
+                        validate_escalation_target()
+                        signal_sealed_capability(
+                            support / ACTIVE_CAPABILITY_NAME, expected_identity=identity, signum=platform.KILL,
+                            actor=actor, generation=claimed["generation"], signal_provider=deliver,
+                        )
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and self.is_pid_alive(detached):
+                        time.sleep(0.05)
+                    if not selected_owner_absent():
+                        raise BootstrapError("Runtime detached cleanup remains uncertain after bounded wait.")
+                except Exception as exc:
+                    absent = False
+                    if attempted:
+                        try:
+                            absent = selected_owner_absent()
+                        except CustodyError:
+                            pass
+                    if not absent:
+                        try:
+                            self._commit_owner_transition(authority, kind="relinquish", actor=actor,
+                                                          generation=claimed["generation"], owner_epoch=loaded["owner_epoch"])
+                        except Exception as release_error:
+                            failure = BootstrapCustodyUncertain("Runtime cleanup/release remains uncertain; support state preserved, cleanup unresolved.", controller=self)
+                            self._custody_transition_uncertain = failure
+                            raise failure from release_error
+                        raise BootstrapError(f"Runtime detached cleanup uncertain; claim relinquished; signal attempted={attempted}: {exc}") from exc
             # This operator is not the daemon's parent. Its observation is
             # useful public stop evidence, never a retained wait/reap claim.
             exit_evidence = "nonchild_absence_observed"

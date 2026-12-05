@@ -491,7 +491,22 @@ def _detached_runtime(tmp_path, monkeypatch, *, release=True):
     monkeypatch.setattr(boundary, "_http_health_payload", lambda _: {"status": "ok", "runtime_instance_id": "instance"})
     monkeypatch.setattr(boundary, "endpoint_metadata", lambda **_: {"runtime_instance_id": "instance", "realm_id": "realm"})
     monkeypatch.setattr(module.platform, "process_group", lambda _: 103)
-    monkeypatch.setattr(module, "load_sealed_capability", lambda *a, **kw: {"reference": {"role_custody": sealed}, "owner_epoch": "runtime-A"})
+    # This fixture proves the portable role/transition behavior with a
+    # synthetic selected peer. Actual Darwin peer capture and delivery are
+    # covered separately by the native detached-owner controls.
+    from runtime_protocol import native_owner_peer
+    class Peer:
+        def verify(self, expected):
+            assert expected == identities[103]
+            return {"words": [103] * 8}
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            pass
+    monkeypatch.setattr(native_owner_peer, "retain_owner_peer", lambda *a, **kw: Peer())
+    monkeypatch.setattr(module, "load_sealed_capability", lambda *a, **kw: {
+        "reference": {"role_custody": sealed}, "owner_epoch": "runtime-A",
+        "registration": {"audit_token_words": [103] * 8}})
     monkeypatch.setattr(module, "RoleCustodyAuthority", lambda *args, **kwargs: authority)
     monkeypatch.setattr(module.AuthenticatedCleanupActor, "current", classmethod(lambda cls: actors[102]))
     signals = []
@@ -506,7 +521,7 @@ def _detached_runtime(tmp_path, monkeypatch, *, release=True):
 
 def test_detached_down_claims_before_signal_and_reports_only_nonchild_absence(tmp_path, monkeypatch):
     module, boundary, authority, _, identities, _, signals, kwargs = _detached_runtime(tmp_path, monkeypatch)
-    def deliver(words, signum):
+    def deliver(words, signum, **_):
         signals.append((words, signum))
         identities.pop(103)
     monkeypatch.setattr(module, "signal_audit_token", deliver)
@@ -533,7 +548,7 @@ def test_detached_presignal_failure_relinquishes_for_next_authenticated_claim(tm
 
 def test_detached_live_target_after_escalation_releases_and_reports_uncertainty(tmp_path, monkeypatch):
     module, boundary, authority, _, _, _, signals, kwargs = _detached_runtime(tmp_path, monkeypatch)
-    monkeypatch.setattr(module, "signal_audit_token", lambda words, signum: signals.append(signum))
+    monkeypatch.setattr(module, "signal_audit_token", lambda words, signum, **_: signals.append(signum))
     ticks = iter(range(0, 1000, 10))
     monkeypatch.setattr(module.time, "monotonic", lambda: next(ticks))
     with pytest.raises(BootstrapError, match="uncertain"):
