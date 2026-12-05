@@ -19,16 +19,25 @@ broker refuses it before any signal.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
+import ctypes
+import stat
 import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import select
+import signal as _signals
 import socket
 import struct
 import subprocess
+import sys
+import tempfile
 import threading
+import time
 from typing import Mapping, Sequence
 
 from . import platform
@@ -873,3 +882,557 @@ def birth_ticks(pid: int) -> str | None:
     """
     record = _read_census_record(_proc_root(), pid, None)
     return record[2] if record is not None and record[1] == "live" else None
+
+
+# Delegated cgroup v2 custody
+_DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_LEAF = re.compile(r'astrid-[0-9a-f]{32}')
+_CGROUP2 = 0x63677270
+_DEFAULT_TIMEOUT = 5.0
+
+
+class _ExecFailed(Exception):
+    def __init__(self, err, command):
+        self.error = OSError(err, os.strerror(err), command)
+
+
+class CgroupError(RuntimeError):
+    """Delegation, membership or custody closure could not be verified."""
+
+
+def _end(deadline):
+    return time.monotonic() + _DEFAULT_TIMEOUT if deadline is None else deadline
+
+
+def _remaining(end):
+    left = end - time.monotonic()
+    if left <= 0:
+        raise CgroupError('delegated cgroup operation exceeded its deadline')
+    return left
+
+
+def _pause(end):
+    time.sleep(min(0.01, _remaining(end)))
+
+
+def _cgroup_fs(fd):
+    # f_type is the first native long of Linux struct statfs on supported ABIs.
+    buf = (ctypes.c_long * 128)()
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.fstatfs(fd, ctypes.byref(buf)) != 0 or buf[0] != _CGROUP2:
+        raise CgroupError('delegation requires a real cgroup v2 filesystem')
+
+
+def _current_path():
+    def unescape(path):
+        return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), path)
+    rows = Path('/proc/self/cgroup').read_text().splitlines()
+    current, = [Path(row[3:]) for row in rows if row.startswith('0::/')]
+    if '..' in current.parts:
+        raise CgroupError('current cgroup is outside the visible hierarchy')
+    for row in Path('/proc/self/mountinfo').read_text().splitlines():
+        left, _, right = row.partition(' - ')
+        if right.startswith('cgroup2 '):
+            fields = left.split()
+            root = Path(unescape(fields[3]))
+            mount = Path(unescape(fields[4]))
+            if current.is_relative_to(root):
+                candidate = mount / current.relative_to(root)
+                if candidate.is_dir():
+                    return candidate
+    raise CgroupError('current cgroup is outside a visible cgroup v2 mount')
+
+
+def _open_dir(path):
+    fd = os.open(path, _DIR)
+    try:
+        _cgroup_fs(fd)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read(fd, name):
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), 'r', encoding='ascii') as stream:
+        return stream.read()
+
+
+def _write(fd, name, value):
+    control = os.open(name, os.O_WRONLY | os.O_NOFOLLOW, dir_fd=fd)
+    try:
+        data = value.encode('ascii')
+        if os.write(control, data) != len(data):
+            raise CgroupError(f'incomplete write to {name}')
+    finally:
+        os.close(control)
+
+
+def _events(fd):
+    pairs = [line.split() for line in _read(fd, 'cgroup.events').splitlines()]
+    data = dict(pairs)
+    if len(data) != len(pairs) or any(data.get(k) not in ('0', '1') for k in ('populated', 'frozen')):
+        raise CgroupError('cgroup.events contains invalid population or freeze state')
+    return data
+
+
+def _boot_id():
+    return _census_boot(_proc_root())
+
+
+@contextmanager
+def _locked(record_path, end):
+    import fcntl
+    try:
+        fd = os.open(record_path.parent, _DIR)
+        try:
+            while True:
+                _remaining(end)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    _pause(end)
+            yield fd
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise CgroupError(f'cannot verify or operate delegated cgroup: {exc}') from exc
+
+
+def _persist(record_path, record, parent_fd, *, replace=False):
+    with tempfile.NamedTemporaryFile(dir=record_path.parent, mode='w', delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            json.dump(record, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            if replace:
+                os.replace(tmp, record_path)
+            else:
+                os.link(tmp, record_path)  # Exclusive publication for a new workload.
+            os.fsync(parent_fd)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def _load(record_path):
+    record = json.loads(record_path.read_text())
+    if not isinstance(record, dict) or record.get('version') != 1 or record.get('phase', 'live') not in ('live', 'drained'):
+        raise CgroupError('invalid cgroup custody record')
+    path = Path(record['path'])
+    if not path.is_absolute() or '..' in path.parts or not _LEAF.fullmatch(path.name):
+        raise CgroupError('invalid custody child cgroup path')
+    if any(type(record.get(k)) is not int or record[k] <= 0 for k in ('pid', 'dev', 'ino')):
+        raise CgroupError('invalid cgroup or process identity in custody record')
+    birth = record.get('birth_id')
+    try:
+        _parse_birth(birth)
+    except LinuxBindingError as exc:
+        raise CgroupError('invalid birth identity in custody record') from exc
+    if record.get('boot') != _boot_id() or f";boot:{record['boot']};" not in birth:
+        raise CgroupError('custody record belongs to another boot')
+    return record
+
+
+def _installed_root():
+    from .custody_setup import hierarchy
+    uid = os.geteuid()
+    try:
+        mount = hierarchy()
+    except (OSError, RuntimeError) as exc:
+        raise CgroupError(str(exc)) from exc
+    outer = mount / f'astrid-{uid}'
+    for directory in (mount, outer):
+        fd = _open_dir(directory)
+        try:
+            stat = os.fstat(fd)
+            if uid == 0 or stat.st_uid or stat.st_mode & 0o022:
+                raise CgroupError('unprotected cgroup migration boundary')
+            for name in ('cgroup.procs', 'cgroup.threads'):
+                control = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if control.st_uid or os.access(name, os.W_OK, dir_fd=fd, effective_ids=True):
+                    raise CgroupError('unprotected cgroup migration boundary')
+        finally:
+            os.close(fd)
+    return outer / 'launches'
+
+
+def _setup_hint():
+    return 'sudo "$(command -v astrid-custody-setup)" --uid "$(id -u)" (from the nonroot workload account)'
+
+
+class _FileHandle(ctypes.Structure):
+    # Linux MAX_HANDLE_SZ is 128. The kernel fills the type and opaque bytes.
+    _fields_ = [('size', ctypes.c_uint), ('kind', ctypes.c_int),
+                ('data', ctypes.c_ubyte * 128)]
+
+
+def _directory_identity(fd):
+    st = os.fstat(fd)
+    handle = _FileHandle(size=128)
+    mount = ctypes.c_int()
+    libc = ctypes.CDLL(None, use_errno=True)
+    lookup = getattr(libc, 'name_to_handle_at', None)
+    if (lookup is None or lookup(fd, b'.', ctypes.byref(handle), ctypes.byref(mount), 0)
+            or not 0 < handle.size <= len(handle.data)):
+        raise CgroupError('cannot bind cgroup generation for retirement')
+    return [st.st_dev, st.st_ino, mount.value, handle.kind,
+            bytes(handle.data[:handle.size]).hex()]
+
+
+def _confirm_absence(record, directory):
+    # kernfs permits a rename within the same parent. A missing name alone
+    # cannot prove that the originally observed leaf was removed.
+    name = Path(record['path']).name
+    def children():
+        result = {}
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name == name:
+                    raise CgroupError('retired cgroup name exists again')
+                st = os.stat(entry.name, dir_fd=directory, follow_symlinks=False)
+                if stat.S_ISDIR(st.st_mode):
+                    identity = (st.st_dev, st.st_ino)
+                    if identity == (record['dev'], record['ino']):
+                        raise CgroupError('retired child cgroup was renamed')
+                    result[entry.name] = identity
+        return result
+    if children() != children():
+        raise CgroupError('retirement parent changed during observation')
+
+
+@contextmanager
+def _verified_location(record, *, allow_retired=False):
+    path = Path(record['path'])
+    if not path.is_relative_to(_installed_root()):
+        raise CgroupError('recorded cgroup is outside the installed custody root')
+    directory = _open_dir(path.parent)
+    try:
+        if 'retirement_parent' in record and record['retirement_parent'] != _directory_identity(directory):
+            raise CgroupError('recorded cgroup parent was replaced')
+        try:
+            fd = os.open(path.name, _DIR, dir_fd=directory)
+        except FileNotFoundError:
+            if not (allow_retired and record.get('phase') == 'drained'
+                    and 'retirement_parent' in record and 'retirement_leaf' in record):
+                raise
+            _check_record_privilege(None, record)
+            _confirm_absence(record, directory)
+            yield directory, None
+            return
+        try:
+            _cgroup_fs(fd)
+            st = os.fstat(fd)
+            if ((st.st_dev, st.st_ino) != (record['dev'], record['ino'])
+                    or ('retirement_leaf' in record and record['retirement_leaf'] != _directory_identity(fd))):
+                raise CgroupError('recorded child cgroup was replaced')
+            _check_record_privilege(fd, record)
+            yield directory, fd
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory)
+
+
+def _all_pids(fd):
+    pids = set(map(int, _read(fd, 'cgroup.procs').split()))
+    if any(pid <= 0 for pid in pids):
+        raise CgroupError('cgroup membership is outside the observer PID namespace')
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                child = os.open(entry.name, _DIR, dir_fd=fd)
+                try:
+                    pids.update(_all_pids(child))
+                finally:
+                    os.close(child)
+    return pids
+
+
+def _check_workload_privilege(fd):
+    from .custody_setup import private_hierarchy, verify_workload_privilege, _inspect_container
+    try:
+        if private_hierarchy():
+            verify_workload_privilege(os.geteuid(), () if fd is None else _all_pids(fd))
+            return _inspect_container(os.geteuid())
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise CgroupError(f'cannot verify container workload privilege: {exc}') from exc
+
+
+def _check_record_privilege(fd, record):
+    if _check_workload_privilege(fd) != record.get('container_privilege'):
+        raise CgroupError('container privileged profile differs from admission')
+
+
+@contextmanager
+def _frozen(fd, end):
+    _write(fd, 'cgroup.freeze', '1')
+    try:
+        while _events(fd)['frozen'] != '1':
+            _pause(end)
+        yield
+    finally:
+        _write(fd, 'cgroup.freeze', '0')
+
+
+class CgroupWorkload:
+    def __init__(self, record_path, record, process=None):
+        self.record_path = record_path
+        self._record = dict(record)
+        self.process = process
+
+    @property
+    def record(self):
+        return dict(self._record)
+
+    @contextmanager
+    def _operation(self, deadline):
+        end = _end(deadline)
+        with _locked(self.record_path, end) as parent:
+            if _load(self.record_path) != self._record:
+                raise CgroupError('cgroup custody record changed')
+            with _verified_location(self._record, allow_retired=True) as (_directory, fd):
+                if fd is None:
+                    yield None, end, parent
+                else:
+                    with _frozen(fd, end):
+                        _check_record_privilege(fd, self._record)
+                        yield fd, end, parent
+
+    def is_closed(self, *, deadline=None):
+        with self._operation(deadline) as (fd, _, _parent):
+            return fd is None or _events(fd)['populated'] == '0'
+
+    def members(self, *, deadline=None):
+        with self._operation(deadline) as (fd, _, _parent):
+            if fd is None:
+                return ()
+            pids = _all_pids(fd)
+            if not pids and _events(fd)['populated'] == '1':
+                raise CgroupError('populated cgroup has no observable members')
+            return tuple(sorted(pids))
+
+    def member_identities(self, *, deadline=None):
+        with self._operation(deadline) as (fd, end, _parent):
+            if fd is None:
+                return {}
+            observed = {}
+            for pid in _all_pids(fd):
+                identity = platform.process_identity(pid, timeout=_remaining(end))
+                if identity is None or f";boot:{self._record['boot']}" not in identity['birth_id']:
+                    raise CgroupError('cgroup member birth identity is unavailable')
+                observed[pid] = identity['birth_id']
+            if set(observed) != _all_pids(fd) or (not observed and _events(fd)['populated'] == '1'):
+                raise CgroupError('cgroup membership changed during observation')
+            return observed
+
+    def send_signal(self, signum, *, deadline=None):
+        if signum not in (_signals.SIGTERM, _signals.SIGKILL, _signals.SIGUSR1):
+            raise CgroupError('signal is outside the admitted custody set')
+        with self._operation(deadline) as (fd, end, _parent), ExitStack() as stack:
+            if fd is None:
+                return
+            pids = _all_pids(fd)
+            handles = []
+            for pid in pids:
+                _remaining(end)
+                handle = platform.pidfd_open(pid)
+                stack.callback(os.close, handle)
+                handles.append(handle)
+            # External exits can race a freeze. Never signal a replacement PID
+            # outside the frozen subtree. pidfds pin every subsequent delivery.
+            if pids != _all_pids(fd) or (not pids and _events(fd)['populated'] == '1'):
+                raise CgroupError('cgroup membership changed during signal binding')
+            for handle in handles:
+                platform.pidfd_send_signal(handle, signum)
+
+    def kill(self, *, deadline=None):
+        with self._operation(deadline) as (fd, end, _parent):
+            if fd is None:
+                return
+            _all_pids(fd)
+            _write(fd, 'cgroup.kill', '1')
+            while _events(fd)['populated'] != '0':
+                _pause(end)
+
+    def close(self, *, deadline=None):
+        end = _end(deadline)
+        with _locked(self.record_path, end) as parent:
+            self._close_locked(parent, end)
+
+    def _close_locked(self, parent, end):
+        if _load(self.record_path) != self._record:
+            raise CgroupError('cgroup custody record changed')
+        with _verified_location(self._record, allow_retired=True) as (directory, fd):
+            if fd is not None:
+                with _frozen(fd, end):
+                    _check_record_privilege(fd, self._record)
+                    if _events(fd)['populated'] != '0':
+                        raise CgroupError('delegated cgroup descendants remain')
+                    drained = {**self._record, 'phase': 'drained',
+                               'retirement_parent': _directory_identity(directory),
+                               'retirement_leaf': _directory_identity(fd)}
+                    _persist(self.record_path, drained, parent, replace=True)
+                    self._record = drained
+                with os.scandir(fd) as entries:
+                    if any(entry.is_dir(follow_symlinks=False) for entry in entries):
+                        return
+                name = Path(self._record['path']).name
+                st = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if (st.st_dev, st.st_ino) != (self._record['dev'], self._record['ino']):
+                    raise CgroupError('recorded child cgroup was replaced')
+                os.rmdir(name, dir_fd=directory)
+        # Resolve the canonical parent again immediately before consuming
+        # the record, including on retries after rmdir succeeded.
+        with _verified_location(self._record, allow_retired=True) as (_directory, fd):
+            if fd is not None:
+                raise CgroupError('retired cgroup name exists again')
+            self.record_path.unlink()
+            os.fsync(parent)
+
+
+def recover(record_path, *, expected_pid=None, expected_birth_id=None, deadline=None):
+    path = Path(record_path).absolute()
+    with _locked(path, _end(deadline)):
+        record = _load(path)
+        if ((expected_pid is not None and expected_pid != record['pid']) or
+                (expected_birth_id is not None and expected_birth_id != record['birth_id'])):
+            raise CgroupError('recorded cgroup differs from requested custody root')
+        with _verified_location(record, allow_retired=True):
+            return CgroupWorkload(path, record)
+
+
+# The isolated interpreter has no site hooks or workload-supplied environment.
+# It joins the leaf itself, then waits for the observer's durable commit.
+_SHIM = """import json, os, sys
+control, gate, ack, config = map(int, sys.argv[1:5])
+if control >= 0:
+    os.write(control, b'0')
+    os.close(control)
+os.write(ack, b'J')
+os.set_inheritable(ack, False)
+if os.read(gate, 1) != b'G':
+    os._exit(125)
+os.close(gate)
+with os.fdopen(config) as stream:
+    argv, env = json.load(stream)
+try:
+    os.execvpe(argv[0], argv, env)
+except OSError as exc:
+    os.write(ack, str(exc.errno).encode())
+    os._exit(126)
+"""
+
+
+def _ack(fd, end):
+    if not select.select([fd], [], [], _remaining(end))[0]:
+        raise CgroupError('timed out waiting for cgroup launch gate')
+    return os.read(fd, 512)
+
+
+def _launch_at(root, argv, record_path, options, end):
+    if not argv or isinstance(argv, (str, bytes)) or options.get('preexec_fn') or options.get('shell') or options.get('executable'):
+        raise CgroupError('unsupported delegated cgroup launch options')
+    env = options.pop('env', None)
+    env = os.environ if env is None else env
+    argv = [os.fsdecode(arg) for arg in argv]
+    child_env = {os.fsdecode(k): os.fsdecode(v) for k, v in env.items()}
+    with _locked(record_path, end) as parent, ExitStack() as stack:
+        if os.path.lexists(record_path):
+            raise CgroupError('a cgroup custody record already exists')
+        root_fd = _open_dir(root)
+        stack.callback(os.close, root_fd)
+        for name in ('cgroup.procs', 'cgroup.subtree_control'):
+            control = os.open(name, os.O_WRONLY, dir_fd=root_fd)
+            try:
+                if os.fstat(control).st_uid != os.geteuid() and os.geteuid() != 0:
+                    raise CgroupError('delegated cgroup controls are not observer-owned')
+            finally:
+                os.close(control)
+        leaf = root / ('astrid-' + secrets.token_hex(16))
+        os.mkdir(leaf.name, dir_fd=root_fd)
+        published = False
+        process = None
+        try:
+            leaf_fd = os.open(leaf.name, _DIR, dir_fd=root_fd)
+            stack.callback(os.close, leaf_fd)
+            # Check all operation controls before starting even the gated child.
+            _events(leaf_fd)
+            for name in ('cgroup.freeze', 'cgroup.kill'):
+                os.close(os.open(name, os.O_WRONLY | os.O_NOFOLLOW, dir_fd=leaf_fd))
+            outside = not _current_path().is_relative_to(root)
+            procs = -1
+            if not outside:
+                procs = os.open('cgroup.procs', os.O_WRONLY, dir_fd=leaf_fd)
+                stack.callback(os.close, procs)
+            gate_read, gate_write = os.pipe()
+            ack_read, ack_write = os.pipe()
+            for fd in (gate_read, gate_write, ack_read):
+                stack.callback(os.close, fd)
+            ack_writer = stack.enter_context(os.fdopen(ack_write, 'wb', buffering=0))
+            config = stack.enter_context(tempfile.TemporaryFile(mode='w+'))
+            json.dump([argv, child_env], config)
+            config.flush()
+            config.seek(0)
+            extra = (*options.pop('pass_fds', ()), *((procs,) if procs >= 0 else ()), gate_read, ack_write, config.fileno())
+            options['close_fds'] = True
+            shim = [sys.executable, '-I', '-S', '-c', _SHIM, *map(str, (procs, gate_read, ack_write, config.fileno()))]
+            if outside:
+                shim = [f'/usr/local/libexec/astrid/admit-{os.geteuid()}', leaf.name, *shim]
+            process = subprocess.Popen(shim, env={}, pass_fds=extra, **options)
+            # The parent must release its copy for EOF-on-exec to be observable.
+            ack_writer.close()
+            if _ack(ack_read, end) != b'J':
+                raise CgroupError('launcher could not enter delegated cgroup')
+            handle = platform.pidfd_open(process.pid)
+            stack.callback(os.close, handle)
+            birth = platform.process_identity(process.pid, timeout=_remaining(end))
+            if birth is None or _all_pids(leaf_fd) != {process.pid} or select.select([handle], [], [], 0)[0]:
+                raise CgroupError('failed to bind live gated root to delegated cgroup')
+            privilege = _check_workload_privilege(leaf_fd)
+            st = os.fstat(leaf_fd)
+            record = dict(version=1, path=str(leaf), dev=st.st_dev, ino=st.st_ino,
+                          pid=process.pid, birth_id=birth['birth_id'], boot=_boot_id())
+            if privilege is not None:
+                record['container_privilege'] = privilege
+            _persist(record_path, record, parent)
+            published = True
+            if _load(record_path) != record:
+                raise CgroupError('durable cgroup root binding failed verification')
+            with _verified_location(record):
+                os.write(gate_write, b'G')
+            error = _ack(ack_read, end)
+            if error:
+                raise _ExecFailed(int(error), argv[0])
+            return CgroupWorkload(record_path, record, process)
+        except BaseException as exc:
+            if process is not None:
+                process.kill()
+                process.wait()
+            if not published:
+                os.rmdir(leaf.name, dir_fd=root_fd)
+            elif isinstance(exc, _ExecFailed) and _events(leaf_fd)['populated'] == '0':
+                # The shim reported exec failure and was reaped. Use the same
+                # recoverable retirement if interrupted while cleaning it up.
+                CgroupWorkload(record_path, record)._close_locked(parent, end)
+            raise
+
+
+def launch(argv, *, record_path, root=None, deadline=None, **popen_options):
+    """Launch a workload after binding its gated root and persisting custody."""
+    try:
+        current = _current_path().resolve(strict=True)
+        configured = root if root is not None else os.environ.get('ASTRID_CGROUP_ROOT')
+        if configured and any(re.fullmatch(r'user@\d+\.service', part)
+                              for part in Path(configured).parts):
+            raise CgroupError('delegation via a systemd user scope is refused')
+        installed = _installed_root()
+        if configured is not None and Path(configured) != installed:
+            raise CgroupError('configured root differs from installed root')
+        base = current if current.is_relative_to(installed) else installed
+        return _launch_at(base, argv, Path(record_path).absolute(), popen_options, _end(deadline))
+    except _ExecFailed as exc:
+        raise exc.error from None
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise CgroupError(f'no usable delegated cgroup v2 subtree: {exc}. Run {_setup_hint()}') from exc
