@@ -1017,7 +1017,16 @@ def _validated_matching_owner_identity(
                 details['stuck_tasks'] = stuck
         except Exception:
             pass
-        return BootstrapError(identity_refusal_message(paths.app_support), details=details)
+        try:
+            caller_identity = normalize_startup_identity(requested_identity)
+        except (StartupIdentityError, TypeError, ValueError):
+            caller_identity = None
+        try:
+            owner_identity = normalize_startup_identity(owner_health.get("identity"))
+        except (AttributeError, StartupIdentityError, TypeError, ValueError):
+            owner_identity = None
+        return BootstrapError(identity_refusal_message(
+            paths.app_support, caller_identity, owner_identity), details=details)
 
     try:
         observed = validate_live_owner_identity(owner_health, instance_id=instance_id)

@@ -1,5 +1,6 @@
 from __future__ import annotations
-from astrid_runtime.identity import identity_refusal_message
+from astrid_runtime.identity import StartupIdentityError, identity_refusal_message, normalize_startup_identity
+
 
 import json
 import gc
@@ -992,9 +993,15 @@ class BootstrapTests(unittest.TestCase):
                 connect(self.paths, self.boundary, self.config)
             else:
                 bootstrap(self.paths, self.boundary, self.config)
+        def known(value):
+            try:
+                return normalize_startup_identity(value)
+            except (StartupIdentityError, TypeError, ValueError):
+                return None
         self.assertEqual(
             str(caught.exception),
-            identity_refusal_message(self.paths.app_support),
+            identity_refusal_message(self.paths.app_support, known(expected_identity),
+                                     known(observed_identity)),
         )
         self.assertEqual(caught.exception.details, {"code": "identity_mismatch"})
         self.assertEqual(before, {file: file.read_bytes() for file in files})
@@ -3218,3 +3225,11 @@ def test_discovery_recovery_refuses_changed_owner_without_publication(changed):
     finally:
         case.tearDown()
         case.doCleanups()
+
+def test_identity_refusal_explains_launcher_for_unmanaged_sdk_caller():
+    message = identity_refusal_message("/data", {"release": 0, "managed_by": None},
+                                       {"release": 15, "managed_by": "pinokio"})
+    assert "Caller identity release 0, managed_by None" in message
+    assert "running owner identity release 15, managed_by pinokio" in message
+    assert "run-astrid python <script>" in message
+    assert "Restart" not in message
