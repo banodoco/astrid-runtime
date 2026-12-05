@@ -8,6 +8,7 @@ from runtime_protocol.errors import (
 )
 from runtime_protocol.server import RuntimeHandler
 from runtime_protocol.timeline_commit_provider import TimelineCommitUnavailable
+from test_timeline_commit_acceptance import realm  # noqa: F401 (fixture)
 
 
 class CapturingHandler(RuntimeHandler):
@@ -122,3 +123,255 @@ def test_ambiguous_responses_keep_pre_change_wire_payload():
         status, payload = error_reply(error)
         assert status == error.status
         assert payload == previous_payload
+
+
+_DOOR_OUTCOME_PATHS = (
+    "/api/runtime/v1/projects/p/timelines/t/commit",
+    "/api/runtime/v1/projects/p/media-imports",
+    "/api/runtime/v1/projects/p/timelines/t/composition-revisions/r/restore",
+)
+
+
+def test_door_privacy_and_options_keep_exact_route_independent_payloads(tmp_path):
+    from tests.door_helpers import HOSTED, start_door_world
+
+    world = start_door_world(tmp_path)
+    try:
+        for path in (*_DOOR_OUTCOME_PATHS, "/api/runtime/v1/projects", "/not-a-route"):
+            for kwargs, code in (
+                ({"host": "evil.test"}, "invalid_host"),
+                ({"origin": "https://evil.test"}, "hosted_origin_required"),
+                ({"origin": None}, "hosted_origin_required"),
+            ):
+                for method in ("POST", "OPTIONS"):
+                    reply = world.call(path, method, body=b"{}", **kwargs)
+                    assert reply.status == 403
+                    assert reply.body == ('{"error": "' + code + '"}').encode()
+                    assert "access-control-allow-origin" not in reply.headers
+        for path in _DOOR_OUTCOME_PATHS:
+            reply = world.call(path, "OPTIONS", headers={"Access-Control-Request-Method": "POST"})
+            assert reply.status == 204 and reply.body == b""
+            assert reply.headers["access-control-allow-origin"] == HOSTED
+            reply = world.call(path, "OPTIONS", headers={
+                "Access-Control-Request-Method": "POST", "Authorization": "Bearer ignored",
+            })
+            assert reply.status == 403
+            assert reply.json() == {"error": "browser_credentials_forbidden"}
+            reply = world.call(path, "OPTIONS", headers={
+                "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "cookie",
+            })
+            assert reply.status == 403
+            assert reply.json() == {"error": "header_not_allowed"}
+    finally:
+        world.stop()
+
+
+def test_admitted_door_errors_have_outcomes_only_for_matched_operations(tmp_path, monkeypatch):
+    from tests.door_helpers import HOSTED, start_door_world
+
+    monkeypatch.setenv("RUNTIME_MAX_OBJECT_BYTES", "4096")
+    world = start_door_world(tmp_path)
+    try:
+        for path in _DOOR_OUTCOME_PATHS:
+            for kwargs, status, code in (
+                ({"headers": {"Authorization": "Bearer ignored"}, "body": b"{}"}, 403, "browser_credentials_forbidden"),
+                ({"headers": {"Cookie": "ignored=true"}, "body": b"{}"}, 403, "browser_credentials_forbidden"),
+                ({"headers": {"Content-Length": "invalid"}}, 400, "invalid_request"),
+                ({"body": b"x" * (4097 if path.endswith("media-imports") else 1048577)}, 413, "payload_too_large"),
+            ):
+                reply = world.call(path, "POST", **kwargs)
+                assert reply.status == status
+                assert reply.json() == {"error": code, "details": {"outcome": "refused"}}
+                assert reply.headers["access-control-allow-origin"] == HOSTED
+                assert reply.headers["cache-control"] == "no-store"
+        # Matching a path suffix is insufficient; the admitted route and method
+        # must identify the operation before any outcome is exposed.
+        for path, method, status, code in (
+            ("/api/runtime/v1/projects", "POST", 403, "browser_credentials_forbidden"),
+            ("/api/runtime/v1/projects/p/media-imports/operation", "GET", 403, "browser_credentials_forbidden"),
+            (_DOOR_OUTCOME_PATHS[0], "GET", 404, "route_not_allowed"),
+            (_DOOR_OUTCOME_PATHS[1] + "/extra", "POST", 404, "route_not_allowed"),
+        ):
+            reply = world.call(path, method, body=b"{}", headers={"Authorization": "Bearer ignored"})
+            assert reply.status == status and reply.json() == {"error": code}
+    finally:
+        world.stop()
+
+
+def test_admitted_chunked_import_limit_is_refused_without_import(tmp_path, monkeypatch):
+    from tests.door_helpers import HOSTED, start_door_world
+
+    monkeypatch.setenv("RUNTIME_MAX_OBJECT_BYTES", "4096")
+    world = start_door_world(tmp_path)
+    calls = []
+    monkeypatch.setattr(world.daemon.service, "import_media", lambda *a, **k: calls.append((a, k)))
+    try:
+        chunked = b"1001\r\n" + b"x" * 4097 + b"\r\n0\r\n\r\n"
+        reply = world.call(_DOOR_OUTCOME_PATHS[1], "POST", body=chunked, headers={
+            "Transfer-Encoding": "chunked", "Content-Type": "application/octet-stream",
+            "Idempotency-Key": "chunked-outcome",
+        })
+        assert reply.status == 413
+        assert reply.json() == {"error": "payload_too_large", "details": {"outcome": "refused"}}
+        assert reply.headers["access-control-allow-origin"] == HOSTED
+        assert calls == []
+    finally:
+        world.stop()
+
+
+def test_admitted_door_readiness_is_unavailable_without_changing_other_routes(tmp_path, monkeypatch):
+    from tests.door_helpers import start_door_world
+
+    world = start_door_world(tmp_path, provision=False)
+    try:
+        for path in _DOOR_OUTCOME_PATHS:
+            reply = world.call(path, "POST", body=b"{}")
+            assert reply.status == 503
+            assert reply.json() == {"error": "runtime_unavailable", "details": {"outcome": "unavailable"}}
+        reply = world.call("/api/runtime/v1/projects", "POST", body=b"{}")
+        assert reply.status == 503 and reply.json() == {"error": "runtime_unavailable"}
+
+        token = world.provision()
+        monkeypatch.setattr("runtime_protocol.door._owner_only_json", lambda _: {
+            "token": token, "actor_id": "different-product-actor",
+        })
+        for path in _DOOR_OUTCOME_PATHS:
+            reply = world.call(path, "POST", body=b"{}")
+            assert reply.status == 503
+            assert reply.json() == {"error": "runtime_identity_mismatch", "details": {"outcome": "unavailable"}}
+        reply = world.call("/api/runtime/v1/projects", "POST", body=b"{}")
+        assert reply.status == 503 and reply.json() == {"error": "runtime_identity_mismatch"}
+    finally:
+        world.stop()
+
+
+def test_commit_route_identity_mismatch_refuses_before_service(tmp_path, monkeypatch):
+    import json
+    from tests.door_helpers import start_door_world
+
+    world = start_door_world(tmp_path)
+    calls = []
+    monkeypatch.setattr(world.daemon.service, "commit_timeline", lambda *a, **k: calls.append((a, k)))
+    try:
+        status, body = world.owner("POST", "/v1/projects/p/timelines/t/commit",
+                                   {"project_id": "other", "timeline_id": "t"},
+                                   headers={"Idempotency-Key": "identity-mismatch"})
+        reply = json.loads(body)
+        assert status == 409 and reply["code"] == "conflict"
+        assert reply["message"] == "commit project/timeline identity does not match the route"
+        assert reply["details"] == {"outcome": "refused"}
+        assert calls == []
+    finally:
+        world.stop()
+
+
+@pytest.mark.parametrize("completion", ["returned", "raised", "forged_marker"])
+@pytest.mark.parametrize("semantic_status", ["conflict", "refused", "invalid"])
+def test_same_head_dependency_changed_is_unattributed_for_registered_provider(realm, completion, semantic_status):
+    import copy
+
+    from runtime_protocol.contract_metadata import SCHEMA_DIGEST
+    from runtime_protocol.errors import RuntimeErrorBase
+    from runtime_protocol.timeline_commit import CommitRejected
+    from runtime_protocol.timeline_commit_port import route_path
+    from test_timeline_commit_acceptance import context, counts
+
+    service, commits, project, head, _ = realm
+    details = {"status": semantic_status, "reason": "dependency_changed",
+               "base": head, "current": head, "conflicts": []}
+    failure = {"http_status": 409, "code": "conflict", "message": "same-head guard",
+               "details": details}
+    seen = []
+
+    class Substitute:
+        provider_id = "astrid-v1"
+        interface_version = 1
+        contract_digest = SCHEMA_DIGEST
+
+        def commit(self, request_context, port):
+            seen.append(copy.deepcopy(request_context))
+            assert port.head() == head
+            if completion == "returned":
+                return copy.deepcopy(failure)
+            if completion == "forged_marker":
+                cause = RuntimeError("not an authenticated authored guard")
+                cause.kind = "dependency_changed"
+                cause._original_authored_guard = True
+                raise CommitRejected(failure) from cause
+            raise CommitRejected(failure)
+
+    service.register_timeline_commit_provider(Substitute())
+    body = context(service, project, head, "same-head-unknown")["request"]
+    before = counts(service)
+    for _ in range(2):
+        with pytest.raises(RuntimeErrorBase) as caught:
+            service.commit_timeline(project, "main", body, idempotency_key="same-head-unknown",
+                                    publisher="author", invocation_path=route_path(project, "main"),
+                                    authorize=lambda: None)
+        assert caught.value.status == 409 and caught.value.code == "conflict"
+        assert caught.value.details == details
+        status, wire = error_reply(caught.value)
+        assert status == 409 and wire["details"] == details
+        assert "outcome" not in wire["details"]
+        assert commits.head(project, "main") == head
+        assert counts(service) == before
+    assert len(seen) == 2
+    assert all(value["request"] == body and value["idempotency_key"] == "same-head-unknown"
+               for value in seen)
+
+
+@pytest.mark.parametrize("completion", ["returned", "raised"])
+@pytest.mark.parametrize("unverified", ["current", "base"])
+def test_matched_http_does_not_infer_movement_from_unverified_provider_heads(tmp_path, completion, unverified):
+    import copy
+    import json
+
+    from runtime_protocol.contract_metadata import SCHEMA_DIGEST
+    from runtime_protocol.timeline_commit import CommitRejected
+    from test_timeline_commit_acceptance import context, counts
+    from tests.door_helpers import start_door_world
+
+    world = start_door_world(tmp_path)
+    try:
+        service = world.daemon.service
+        project = service.create_project({"slug": "unverified", "name": "Unverified"},
+                                         idempotency_key="unverified-project")["id"]
+        service.create_timeline(project, "main", name="Main", idempotency_key="unverified-timeline")
+        seen = []
+
+        class Substitute:
+            provider_id = "astrid-v1"
+            interface_version = 1
+            contract_digest = SCHEMA_DIGEST
+
+            def commit(self, request_context, port):
+                seen.append(copy.deepcopy(request_context))
+                assert port.head() == head
+                if completion == "returned":
+                    return copy.deepcopy(failure)
+                raise CommitRejected(failure)
+
+        service.register_timeline_commit_provider(Substitute())
+        commits = service._timeline_commits()[0]
+        head = commits.bootstrap(project, "main", authorize=lambda: None)
+        details = {"status": "conflict", "reason": "dependency_changed",
+                   "base": dict(head), "current": dict(head), "conflicts": []}
+        details[unverified] = {"revision_id": "unverified-revision", "publication_id": "unverified-publication"}
+        failure = {"http_status": 409, "code": "conflict", "message": "unverified provider heads",
+                   "details": details}
+        body = context(service, project, head, "unverified-heads")["request"]
+        before = counts(service)
+        status, raw = world.owner("POST", f"/v1/projects/{project}/timelines/main/commit", body,
+                                  headers={"Idempotency-Key": "unverified-heads"})
+        wire = json.loads(raw)
+        assert status == 409 and wire["code"] == "conflict"
+        assert wire["message"] == failure["message"]
+        assert isinstance(wire["request_id"], str) and wire["request_id"]
+        assert len(seen) == 1 and seen[0]["request"] == body
+        assert seen[0]["idempotency_key"] == "unverified-heads"
+        assert counts(service) == before
+        assert commits.head(project, "main") == head
+        assert wire["details"] == details
+        assert "outcome" not in wire["details"]
+    finally:
+        world.stop()

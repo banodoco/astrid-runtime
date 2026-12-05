@@ -520,7 +520,8 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 body, sort_keys=True, separators=(",", ":"), ensure_ascii=True
             ).encode("utf-8")))
         if body.get("project_id") != project_id or body.get("timeline_id") != timeline_id:
-            raise ConflictError("commit project/timeline identity does not match the route")
+            raise ConflictError("commit project/timeline identity does not match the route",
+                                details={"outcome": "refused"})
         key = self._commit_idempotency_key()
         commit = getattr(self.runtime, "commit_timeline", None)
         if not callable(commit):
@@ -685,11 +686,17 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 and path[3] == "timelines" and path[5] in ("commits", "verified-head"))
 
     def _is_commit_or_import_error(self):
-        if self._is_timeline_commit():
-            return True
-        path = [unquote(x) for x in urlsplit(getattr(self, "path", "")).path.split("/") if x]
-        return (getattr(self, "command", None) == "POST" and len(path) == 4
-                and path[:2] == ["v1", "projects"] and path[3] == "media-imports")
+        return self._commit_or_import_path(getattr(self, "command", None), getattr(self, "path", ""))
+
+    @staticmethod
+    def _commit_or_import_path(command, raw_path):
+        path = [unquote(x) for x in urlsplit(raw_path).path.split("/") if x]
+        if command != "POST" or path[:2] != ["v1", "projects"]:
+            return False
+        return ((len(path) == 4 and path[3] == "media-imports")
+                or (len(path) == 6 and path[3] == "timelines" and path[5] == "commit")
+                or (len(path) == 8 and path[3] == "timelines"
+                    and path[5] == "composition-revisions" and path[7] == "restore"))
 
     @staticmethod
     def _commit_import_outcome(status, details):
@@ -701,6 +708,11 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         if status >= 500 or status == 401 or reason in (
                 "head_busy", "runtime_unavailable", "dependency_unavailable"):
             return "unavailable"
+        # R17 has no trusted authored-guard provenance. A provider cannot make
+        # same-head dependency_changed terminal by relabelling it as refused
+        # or invalid; only a genuine, attributable conflict can mean movement.
+        if reason == "dependency_changed" and details.get("status") != "conflict":
+            return None
         if reason == "idempotency_mismatch":
             return "refused"
         if details.get("status") == "conflict":

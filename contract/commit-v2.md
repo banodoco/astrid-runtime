@@ -1271,12 +1271,22 @@ with complete, different base and current head pairs; `refused` is terminal for
 the submitted request. A preview is not an acceptance; successful commit/import
 envelopes retain their existing acceptance and receipt semantics.
 
-The four-outcome contract is not yet complete: a naked 409, a conflict lacking a
-complete changed head pair, HTTP 403/408/429, non-object details and preexisting
-provider outcomes preserve their old wire shape pending RS1's classification.
-Clients must continue the existing compatibility handling when `outcome` is
-absent and must not infer head movement from an incomplete or contradictory
-reply. No existing error is reclassified to complete this field artificially.
+The outcome applies to attributable errors for admitted, matched commit/import
+operations, including the restore adapter. The browser Door's Host and Origin
+rejections and OPTIONS remain route-independent and do not carry an outcome.
+After admission, matched framing, browser-credential and size refusals carry
+`refused`; a missing or mismatched product credential carries `unavailable`.
+Their existing error fields, status and CORS behavior remain unchanged.
+
+A naked 409, a conflict lacking verified distinct request-bound head pairs,
+unattributable HTTP 403/408/429, non-object details and preexisting provider
+outcomes retain their existing wire shape. Clients retain custody for
+unattributable, malformed or contradictory replies. In Release 17, same-head
+`dependency_changed` is fail-closed for every provider: the existing loader
+cannot establish the authored guard's provenance. A provider ID, ABI match or
+mutable marker does not establish that provenance. Durable acceptance still
+takes priority over a provider failure; no head movement may be inferred to
+complete an outcome artificially.
 
 Failures keep the existing `http_status`/`code`/`message`/`details` error shape
 and have no acceptance receipt. The structured semantic `code`, `path` (JSON
