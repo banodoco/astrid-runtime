@@ -1647,7 +1647,62 @@ def test_windows_native_close_signal_race_keeps_original_handle_custody(native_c
 
 
 @requires_windows_process_and_lock_apis
-def test_windows_native_repeated_retention_and_channel_close_release_handles(native_channel):
+def test_windows_native_repeated_retention_and_channel_close_release_handles(request):
+    if not getattr(request.config, "_windows_handle_count_isolated", False):
+        # The oracle counts every handle in its process. Run the same node in
+        # a fresh pytest process so earlier tests cannot affect that interval.
+        # Acquire native_channel only there, with its normal pytest teardown.
+        import xml.etree.ElementTree as ET
+
+        report = request.getfixturevalue("tmp_path") / "handle-count.xml"
+        code = r'''
+import sys, pytest
+class IsolatedHandleCount:
+    def pytest_configure(self, config):
+        config._windows_handle_count_isolated = True
+raise SystemExit(pytest.main(sys.argv[1:], plugins=[IsolatedHandleCount()]))
+'''
+        process = platform.spawn_tree(
+            [sys.executable, "-u", "-c", code,
+             "-p", "pytest_timeout", "-o", "addopts=", "-o", "timeout=600",
+             "-o", "xfail_strict=true", "-vv", "-rA", "-m", "",
+             "--process-control", request.config.getoption("--process-control"),
+             "--junitxml", str(report), request.node.nodeid],
+            cwd=Path(__file__).resolve().parents[1],
+            close_fds=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            # Leave cleanup time inside the enclosing 600-second hang guard.
+            output, _ = process.communicate(timeout=540)
+            print(output, end="")
+            receipt = report.read_text(encoding="utf-8") if report.is_file() else ""
+            print(receipt)
+            assert process.returncode == 0, output
+            assert receipt, "isolated handle-count node produced no JUnit receipt"
+            result = ET.fromstring(receipt)
+            cases = result.findall(".//testcase")
+            assert [(case.get("classname"), case.get("name")) for case in cases] == [
+                ("tests.test_windows_process_binding", request.node.name)
+            ], receipt
+            assert not any(result.findall(f".//{tag}") for tag in ("failure", "error", "skipped")), receipt
+        except subprocess.TimeoutExpired as error:
+            if error.output:
+                print(error.output, end="")
+            raise
+        finally:
+            # Retained Job custody includes the fixture child, even if pytest
+            # times out or fails. Cleanup errors remain failures with context.
+            try:
+                platform.stop_tree(process, grace=0, stop_channel=True)
+            finally:
+                try:
+                    process._runtime_job.close()
+                finally:
+                    _reap(process)
+        return
+
+    native_channel = request.getfixturevalue("native_channel")
     from ctypes import wintypes
 
     channel, child, expected = native_channel
