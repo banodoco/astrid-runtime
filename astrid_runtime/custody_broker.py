@@ -80,6 +80,23 @@ def _create_compact_socket_root() -> Path:
     ):
         raise CustodyError("custody socket parent is unsafe")
     root = Path(tempfile.mkdtemp(prefix="runtime-cb-", dir=parent))
+    if process_binding.backend() == "darwin":
+        try:
+            platform.owner_only(root)
+            if len(os.fsencode(str(root / "s"))) > DARWIN_UNIX_SOCKET_PATH_MAX_BYTES:
+                raise CustodyError("custody socket path exceeds AF_UNIX limit")
+        except BaseException as primary:
+            # mkdtemp already transferred this directory to us. Consume the
+            # one removal attempt even if its outcome is uncertain; preserve
+            # the original setup/cancellation rather than masking it.
+            try:
+                root.rmdir()
+            except BaseException as cleanup:
+                if cleanup is not primary:
+                    primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), cleanup)
+                    primary.add_note("Additional Darwin socket-root release failed: " + str(cleanup))
+            raise
+        return root
     platform.owner_only(root)
     if len(os.fsencode(str(root / "s"))) > DARWIN_UNIX_SOCKET_PATH_MAX_BYTES:
         try:
@@ -406,9 +423,13 @@ def _open_authority_scope_lock(scope_root: Path) -> int:
 
 
 def _acquire_scope_admission(scope_root: Path, *, timeout: float) -> int:
+    darwin = process_binding.backend() == "darwin"
     descriptor = _open_authority_scope_lock(scope_root)
-    deadline = time.monotonic() + timeout
+    if not darwin:
+        deadline = time.monotonic() + timeout
     try:
+        if darwin:
+            deadline = time.monotonic() + timeout
         while True:
             try:
                 platform.lock_file(descriptor, exclusive=False, blocking=False)
@@ -420,7 +441,20 @@ def _acquire_scope_admission(scope_root: Path, *, timeout: float) -> int:
         if (Path(scope_root) / AUTHORITY_SCOPE_CLOSED).exists():
             raise CustodyError("custody authority scope is closed")
         return descriptor
-    except BaseException:
+    except BaseException as primary:
+        if darwin:
+            # The descriptor was acquired but never returned. Unlock and
+            # consume close independently, retaining the actual primary and
+            # every secondary failure. Do not retry an uncertain fd number.
+            for release in (platform.unlock_file, os.close):
+                try:
+                    release(descriptor)
+                except BaseException as cleanup:
+                    if cleanup is not primary and not any(
+                            existing is cleanup for existing in getattr(primary, "native_release_errors", ())):
+                        primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), cleanup)
+                        primary.add_note("Additional Darwin admission scope release failed: " + str(cleanup))
+            raise
         try:
             platform.unlock_file(descriptor)
         finally:
@@ -1653,23 +1687,44 @@ class RoleBoundCustodyBroker:
         authenticated the post-exec audit token and current process incarnation.
         """
 
-        if int(signum) not in _admitted_signals():
-            raise CustodyError("custody signal is outside the admitted set")
-        if (
-            self.error is None
-            or not self._post_exec_authority_validated
-            or self.registration is None
-        ):
-            raise CustodyError("failed admission has no validated post-exec authority")
-        identity = self.registration.get("identity")
-        if not isinstance(identity, dict) or identity.get("pid") != expected_pid:
-            raise CustodyError("registered custody PID differs from the process handle")
-        self.role_authority.signal(
-            actor=self.cleanup_actor, generation=self.custody_generation,
-            expected_target=self.role_authority.reference()["target"], signum=signum,
-            identity_provider=self._observe_registered_identity,
-            signal_provider=self._signal_registered,
-        )
+        darwin = process_binding.backend() == "darwin"
+        try:
+            if darwin:
+                # The native signal callback takes role guard -> original
+                # child lock -> reap lock. Do not hold the original-child
+                # lock across role_authority.signal (reverse lock order).
+                with self._original_child_lock:
+                    if getattr(self, "_darwin_pre_release_invalidated", False):
+                        raise CustodyError("Darwin never-released witness is invalidated")
+            if int(signum) not in _admitted_signals():
+                raise CustodyError("custody signal is outside the admitted set")
+            if (
+                self.error is None
+                or not self._post_exec_authority_validated
+                or self.registration is None
+            ):
+                raise CustodyError("failed admission has no validated post-exec authority")
+            identity = self.registration.get("identity")
+            if not isinstance(identity, dict) or identity.get("pid") != expected_pid:
+                raise CustodyError("registered custody PID differs from the process handle")
+            self.role_authority.signal(
+                actor=self.cleanup_actor, generation=self.custody_generation,
+                expected_target=self.role_authority.reference()["target"], signum=signum,
+                identity_provider=self._observe_registered_identity,
+                signal_provider=self._signal_registered,
+            )
+        except BaseException:
+            if darwin:
+                # Covers refusals before _signal_registered as well: stale
+                # actor/generation, target observation, malformed request,
+                # cancellation, etc. A later successful root wait cannot
+                # undo this known refusal of the no-ACK cleanup route.
+                with self._original_child_lock:
+                    if (getattr(self, "_darwin_resume_attempted", None) is False
+                            and getattr(self, "_darwin_pre_release_token", None) is not None):
+                        self._darwin_pre_release_invalidated = True
+            raise
+
 
     def signal_from_launch_parent(self, *, requester: AuthenticatedCleanupActor,
                                   generation: int, expected_target: Mapping[str, object], signum: int) -> None:

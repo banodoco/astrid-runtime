@@ -1799,3 +1799,529 @@ def test_failed_admission_actual_launch_owners_preserve_primary_and_graph(
     else:
         assert f.child.returncode is None
         assert not f.signals and f.events.count(("resume",)) == 1
+
+
+@requires_posix_uid_metadata
+@pytest.mark.parametrize("owner", ["runtime", "session", "relay"])
+@pytest.mark.parametrize("fault", ["stale-generation", "wrong-actor", "wrong-pid",
+                                   "wrong-signal", "identity-unavailable", "cancel-before-provider"])
+def test_public_failed_admission_refusal_consumes_witness_before_owner_cleanup(
+        role_checked_failed_join, monkeypatch, tmp_path, owner, fault):
+    """The public role-checked API, not an owner's exception handler, latches refusal."""
+    f = role_checked_failed_join
+    broker = f.broker
+    f.failure = "suspended_release_intent"
+    broker._serve()
+    assert broker.failed_admission_never_released(f.child, reap_guard=f.guard)
+    assert broker.role_authority.reference()["role"] == broker.role
+    assert broker.role == {"runtime": "runtime_owner", "relay": "relay"}.get(owner, "host")
+    actor, generation = broker.cleanup_actor, broker.custody_generation
+    identity_provider = broker.identity_provider
+    reference = broker.role_authority.reference
+    cancellation = KeyboardInterrupt("role reference cancelled")
+    expected_pid, signum = f.child.pid, platform.KILL
+    if fault == "stale-generation":
+        broker.custody_generation += 1
+    elif fault == "wrong-actor":
+        alien = {"pid": 60, "uid": f.real_uid, "birth_id": "unselected-owner"}
+        broker.cleanup_actor = custody.AuthenticatedCleanupActor(
+            lambda: token(pid=60), lambda pid: dict(alien) if pid == 60 else None)
+    elif fault == "wrong-pid":
+        expected_pid += 1
+    elif fault == "wrong-signal":
+        signum = 0
+    elif fault == "identity-unavailable":
+        broker.identity_provider = lambda pid: None
+    else:
+        def cancelled():
+            raise cancellation
+        monkeypatch.setattr(broker.role_authority, "reference", cancelled)
+    with pytest.raises((custody.CustodyError, KeyboardInterrupt)) as caught:
+        broker.signal_failed_admission(signum, expected_pid=expected_pid)
+    if fault == "cancel-before-provider":
+        assert caught.value is cancellation
+    assert broker._darwin_pre_release_invalidated is True
+    assert not broker.failed_admission_never_released(f.child, reap_guard=f.guard)
+    assert not f.signals and f.events.count(("resume",)) == 0
+    # Restore the correct selection, but never restore the historical witness.
+    broker.cleanup_actor, broker.custody_generation = actor, generation
+    broker.identity_provider = identity_provider
+    monkeypatch.setattr(broker.role_authority, "reference", reference)
+    with pytest.raises(custody.CustodyError, match="witness is invalidated"):
+        broker.signal_failed_admission(platform.KILL, expected_pid=f.child.pid)
+    case = _failed_admission_owner_case(f, monkeypatch, tmp_path, owner)
+    def exited(*, _deadstate):
+        assert f.retained.guard._is_owned()
+        f.child.returncode = 23
+        return 23
+    f.child._internal_poll = exited
+    assert f.retained.poll() == 23
+    with pytest.raises(case.unresolved, match="may have released user code"):
+        case.run()
+    assert case.remains() and not f.signals
+    case.control.close.assert_not_called()
+    case.activation.close.assert_not_called()
+
+
+@requires_posix_uid_metadata
+@pytest.mark.parametrize("owner", ["runtime", "session", "relay"])
+def test_public_failed_admission_valid_role_still_delivers_and_waits(
+        role_checked_failed_join, owner):
+    f = role_checked_failed_join
+    broker = f.broker
+    f.failure = "suspended_release_intent"
+    broker._serve()
+    assert broker.failed_admission_never_released(f.child, reap_guard=f.guard)
+    broker.signal_failed_admission(platform.KILL, expected_pid=f.child.pid)
+    assert f.signals == [platform.KILL] and f.events.count(("resume",)) == 0
+    assert f.retained.wait(1) == f.child.returncode == -int(platform.KILL)
+    assert broker.failed_admission_never_released(f.child, reap_guard=f.guard)
+
+
+@pytest.mark.parametrize("fault", ["lock", "closed-scope", "deadline"])
+def test_darwin_scope_admission_preserves_primary_and_both_release_failures(
+        monkeypatch, tmp_path, fault):
+    primary = KeyboardInterrupt("admission interrupted")
+    unlock_error = OSError("scope unlock uncertain")
+    close_error = OSError("scope descriptor release uncertain")
+    calls = []
+
+    def opened(root):
+        assert root == tmp_path
+        calls.append(("open", 73))
+        return 73
+
+    def lock(descriptor, *, exclusive, blocking):
+        assert not exclusive and not blocking
+        calls.append(("lock", descriptor))
+        if fault == "lock":
+            raise primary
+
+    def unlock(descriptor):
+        calls.append(("unlock", descriptor))
+        raise unlock_error
+
+    def close(descriptor):
+        calls.append(("close", descriptor))
+        raise close_error
+
+    monkeypatch.setattr(binding, "_platform", lambda: "darwin")
+    monkeypatch.setattr(custody, "_open_authority_scope_lock", opened)
+    monkeypatch.setattr(platform, "lock_file", lock)
+    monkeypatch.setattr(platform, "unlock_file", unlock)
+    monkeypatch.setattr(custody, "os", SimpleNamespace(close=close))
+    if fault == "closed-scope":
+        (tmp_path / custody.AUTHORITY_SCOPE_CLOSED).touch()
+    elif fault == "deadline":
+        def deadline():
+            raise primary
+        monkeypatch.setattr(custody, "time", SimpleNamespace(monotonic=deadline))
+
+    expected = custody.CustodyError if fault == "closed-scope" else KeyboardInterrupt
+    with pytest.raises(expected) as caught:
+        custody._acquire_scope_admission(tmp_path, timeout=1)
+    if fault == "closed-scope":
+        assert "scope is closed" in str(caught.value)
+    else:
+        assert caught.value is primary
+    assert caught.value.native_release_errors == (unlock_error, close_error)
+    assert calls == ([("open", 73)] + ([] if fault == "deadline" else [("lock", 73)])
+                     + [("unlock", 73), ("close", 73)])
+
+
+@pytest.mark.parametrize("selected", ["darwin", "linux", "win32"])
+def test_scope_admission_returns_owned_descriptor_without_early_release(
+        monkeypatch, tmp_path, selected):
+    calls = []
+    monkeypatch.setattr(binding, "_platform", lambda: selected)
+    monkeypatch.setattr(custody, "_open_authority_scope_lock", lambda root: 73)
+    def lock(descriptor, *, exclusive, blocking):
+        calls.append(("lock", descriptor, exclusive, blocking))
+    monkeypatch.setattr(platform, "lock_file", lock)
+    monkeypatch.setattr(platform, "unlock_file", lambda fd: pytest.fail("unexpected unlock"))
+    monkeypatch.setattr(custody, "os", SimpleNamespace(close=lambda fd: pytest.fail("unexpected close")))
+    assert custody._acquire_scope_admission(tmp_path, timeout=1) == 73
+    assert calls == [("lock", 73, False, False)]
+
+
+@pytest.mark.parametrize("fault", ["owner-only", "path-length"])
+@pytest.mark.parametrize("remove_fails", [False, True])
+def test_darwin_socket_root_setup_consumes_removal_and_preserves_primary(
+        monkeypatch, tmp_path, fault, remove_fails):
+    primary = KeyboardInterrupt("owner-only setup cancelled")
+    secondary = OSError("root removal uncertain")
+    actual_root = tmp_path / "socket-root"
+    actual_root.mkdir()
+    calls = []
+
+    class RootPath(type(actual_root)):
+        def rmdir(self):
+            calls.append("remove")
+            if remove_fails:
+                raise secondary
+            return super().rmdir()
+
+    def create(*, prefix, dir):
+        assert prefix == "runtime-cb-" and dir == tmp_path
+        calls.append("create")
+        return str(actual_root)
+
+    def owner_only(root):
+        assert root == actual_root
+        calls.append("owner-only")
+        if fault == "owner-only":
+            raise primary
+
+    monkeypatch.setattr(binding, "_platform", lambda: "darwin")
+    monkeypatch.setattr(platform, "handoff_socket_parent", lambda: tmp_path)
+    monkeypatch.setattr(platform, "owner_only", owner_only)
+    monkeypatch.setattr(custody, "Path", RootPath)
+    monkeypatch.setattr(custody, "tempfile", SimpleNamespace(mkdtemp=create))
+    monkeypatch.setattr(custody, "DARWIN_UNIX_SOCKET_PATH_MAX_BYTES", 1 if fault == "path-length" else 65535)
+    expected = KeyboardInterrupt if fault == "owner-only" else custody.CustodyError
+    with pytest.raises(expected) as caught:
+        custody._create_compact_socket_root()
+    if fault == "owner-only":
+        assert caught.value is primary
+    else:
+        assert "AF_UNIX limit" in str(caught.value)
+    assert getattr(caught.value, "native_release_errors", ()) == ((secondary,) if remove_fails else ())
+    assert calls == ["create", "owner-only", "remove"]
+    assert actual_root.exists() is remove_fails
+
+
+@pytest.mark.parametrize("fault", [("blocking", 801), ("inheritable", 801),
+                                   ("blocking", 802), ("inheritable", 802)])
+def test_darwin_observer_fallback_partial_setup_closes_each_end_once(
+        monkeypatch, fault):
+    from runtime_protocol import render_observer
+
+    primary = KeyboardInterrupt("observer configuration cancelled")
+    errors = {801: OSError("read end close uncertain"), 802: OSError("write end close uncertain")}
+    calls = []
+
+    def configure(kind, descriptor, value):
+        assert value is False
+        calls.append((kind, descriptor))
+        if (kind, descriptor) == fault:
+            raise primary
+
+    def close(descriptor):
+        calls.append(("close", descriptor))
+        raise errors[descriptor]
+
+    monkeypatch.setattr(platform, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(render_observer, "os", SimpleNamespace(
+        name="posix", O_NONBLOCK=4, O_CLOEXEC=8,
+        pipe=lambda: (801, 802),
+        set_blocking=lambda fd, value: configure("blocking", fd, value),
+        set_inheritable=lambda fd, value: configure("inheritable", fd, value),
+        close=close))
+    with pytest.raises(KeyboardInterrupt) as caught:
+        render_observer.open_host_observer()
+    assert caught.value is primary
+    assert primary.native_release_errors == (errors[801], errors[802])
+    assert calls[-2:] == [("close", 801), ("close", 802)]
+    assert calls.count(("close", 801)) == calls.count(("close", 802)) == 1
+    assert calls[calls.index(fault) + 1:] == [("close", 801), ("close", 802)]
+
+
+@pytest.mark.parametrize("selected", ["darwin", "linux", "win32"])
+def test_observer_close_api_preserves_other_platforms_and_surfaces_darwin_error(
+        monkeypatch, selected):
+    from runtime_protocol import render_observer
+
+    error = OSError("consumed close outcome uncertain")
+    calls = []
+    def close(descriptor):
+        calls.append(descriptor)
+        raise error
+    monkeypatch.setattr(platform, "sys", SimpleNamespace(platform=selected))
+    monkeypatch.setattr(render_observer, "os", SimpleNamespace(close=close))
+    assert render_observer.close_observer(None) is None
+    if selected == "darwin":
+        with pytest.raises(OSError) as caught:
+            render_observer.close_observer(801)
+        assert caught.value is error
+    else:
+        assert render_observer.close_observer(801) is None
+    assert calls == [801]
+
+
+@pytest.mark.parametrize("selected", ["darwin", "linux", "win32"])
+def test_observer_open_api_preserves_descriptor_projection(
+        monkeypatch, selected):
+    from runtime_protocol import render_observer
+    from runtime_protocol.errors import ConflictError
+
+    calls = []
+    def pipe():
+        calls.append(("pipe",))
+        return 801, 802
+    monkeypatch.setattr(platform, "sys", SimpleNamespace(platform=selected))
+    monkeypatch.setattr(render_observer, "os", SimpleNamespace(
+        name="nt" if selected == "win32" else "posix",
+        O_NONBLOCK=4, O_CLOEXEC=8, pipe=pipe,
+        set_blocking=lambda fd, value: calls.append(("blocking", fd, value)),
+        set_inheritable=lambda fd, value: calls.append(("inheritable", fd, value)),
+        close=lambda fd: calls.append(("close", fd))))
+    if selected == "win32":
+        with pytest.raises(ConflictError, match="unavailable on Windows"):
+            render_observer.open_host_observer()
+        assert calls == []
+    else:
+        assert render_observer.open_host_observer() == (801, 802)
+        assert calls == [("pipe",), ("blocking", 801, False), ("inheritable", 801, False),
+                         ("blocking", 802, False), ("inheritable", 802, False)]
+        assert render_observer.close_observer(801) is None
+        assert render_observer.close_observer(802) is None
+        assert calls[-2:] == [("close", 801), ("close", 802)]
+
+
+@requires_posix_uid_metadata
+@pytest.mark.parametrize("owner", ["host-only", "relay"])
+@pytest.mark.parametrize("fault", ["shutdown-cancel", "close-error", "disconnected"])
+def test_terminal_first_cleanup_consumes_channels_and_never_admits_graph_success(
+        role_checked_failed_join, monkeypatch, tmp_path, owner, fault):
+    from runtime_protocol import local_worker_composition as composition, render_observer
+    from runtime_protocol.errors import ConflictError
+
+    f = role_checked_failed_join
+    f.failure = "suspended_release_intent"
+    f.broker._serve()
+    assert f.broker.failed_admission_never_released(f.child, reap_guard=f.guard)
+    monkeypatch.setattr(composition, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(platform, "sys", SimpleNamespace(platform="darwin"))
+    cancellation = KeyboardInterrupt("terminal shutdown cancelled")
+    control_error = OSError("control close uncertain")
+    activation_error = OSError("activation close uncertain")
+    observer_error = OSError("observer close uncertain")
+    events = []
+
+    class Transport:
+        def __init__(self, name):
+            self.name = name
+        def shutdown(self, how):
+            assert how == composition.socket.SHUT_RDWR
+            events.append((self.name, "shutdown"))
+            if self.name == "control":
+                if fault == "shutdown-cancel":
+                    raise cancellation
+                if fault == "disconnected":
+                    raise OSError("peer already disconnected")
+        def close(self):
+            events.append((self.name, "close"))
+            if fault != "disconnected":
+                raise control_error if self.name == "control" else activation_error
+
+    def close_observer_fd(descriptor):
+        events.append(("observer", descriptor))
+        if fault != "disconnected":
+            raise observer_error
+
+    monkeypatch.setattr(render_observer, "os", SimpleNamespace(close=close_observer_fd))
+    preparer = composition.CrossProcessWorkerPreparer.__new__(composition.CrossProcessWorkerPreparer)
+    preparer.cleanup_timeout_seconds = 1
+    def forbidden(*args, **kwargs):
+        pytest.fail("terminal transport release cannot invent a graph ACK")
+    preparer._rpc = preparer._host_only_report = forbidden
+    control = Transport("control")
+    activation = Transport("activation") if owner == "host-only" else None
+    handle = composition._PreparedWorker(f.child, "", control, {}, tmp_path / "config",
+        retained=f.retained, broker=f.broker, host_only=owner == "host-only",
+        relay=owner == "relay", activation=activation,
+        observer_read_fd=801 if owner == "host-only" else None)
+    handle._darwin_admission_failed = True
+    preparer._active = handle
+    primary = cancellation if fault == "shutdown-cancel" else control_error
+    expected_events = [("control", "shutdown"), ("control", "close")]
+    if owner == "host-only":
+        expected_events += [("activation", "shutdown"), ("activation", "close"), ("observer", 801)]
+    if fault == "disconnected":
+        preparer.release_failed_cleanup_channels(handle)
+    else:
+        with pytest.raises(type(primary)) as caught:
+            preparer.release_failed_cleanup_channels(handle)
+        assert caught.value is primary
+        secondary = ([control_error] if fault == "shutdown-cancel" else [])
+        if owner == "host-only":
+            secondary += [activation_error, observer_error]
+        assert getattr(primary, "native_release_errors", ()) == tuple(secondary)
+        assert handle._darwin_terminal_close_error is primary
+        assert handle._darwin_cleanup_close_error is primary
+        assert control in handle._darwin_consumed_channels
+        if activation is not None:
+            assert activation in handle._darwin_consumed_channels
+    assert handle.control is handle.activation is handle.observer_read_fd is None
+    assert events == expected_events
+    assert handle.cleanup_abandoned and not handle.closed and preparer._active is handle
+    # Positive root exit cannot make the terminal graph disposition successful.
+    def exited(*, _deadstate):
+        assert f.retained.guard._is_owned()
+        f.child.returncode = 23
+        return 23
+    f.child._internal_poll = exited
+    assert f.retained.poll() == 23
+    for _ in range(2):
+        if fault == "disconnected":
+            with pytest.raises(ConflictError, match="exceeded terminal shutdown custody"):
+                preparer.abort(handle)
+            preparer.release_failed_cleanup_channels(handle)
+        else:
+            with pytest.raises(type(primary)) as refused:
+                preparer.abort(handle)
+            assert refused.value is primary
+            with pytest.raises(type(primary)) as repeated:
+                preparer.release_failed_cleanup_channels(handle)
+            assert repeated.value is primary
+        assert handle.cleanup_abandoned and not handle.closed and preparer._active is handle
+        assert events == expected_events and not f.signals
+
+
+@requires_posix_uid_metadata
+@pytest.mark.parametrize("owner", ["host-only", "relay"])
+def test_terminal_close_error_survives_concurrent_late_abort_error(
+        role_checked_failed_join, monkeypatch, tmp_path, owner):
+    from runtime_protocol import local_worker_composition as composition, render_observer
+
+    f = role_checked_failed_join
+    f.failure = "suspended_release_intent"
+    f.broker._serve()
+    assert f.broker.failed_admission_never_released(f.child, reap_guard=f.guard)
+    monkeypatch.setattr(composition, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(platform, "sys", SimpleNamespace(platform="darwin"))
+    def exited(*, _deadstate):
+        assert f.retained.guard._is_owned()
+        f.child.returncode = 23
+        return 23
+    f.child._internal_poll = exited
+    assert f.retained.poll() == 23
+
+    terminal_error = OSError("terminal channel close uncertain")
+    late_error = OSError("late ordinary custody close uncertain")
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    ordinary_errors = []
+
+    class Transport:
+        def shutdown(self, how):
+            calls.append("shutdown")
+        def close(self):
+            calls.append("close")
+            raise terminal_error
+
+    original_close = f.broker.close
+    def ordinary_close():
+        entered.set()
+        assert release.wait(5)
+        original_close()
+        raise late_error
+
+    preparer = composition.CrossProcessWorkerPreparer.__new__(composition.CrossProcessWorkerPreparer)
+    preparer.cleanup_timeout_seconds = 1
+    control = Transport()
+    handle = composition._PreparedWorker(f.child, "", control, {}, tmp_path / "config",
+        retained=f.retained, broker=f.broker, host_only=owner == "host-only",
+        relay=owner == "relay")
+    handle._darwin_admission_failed = True
+    preparer._active = handle
+    def forbidden(*args, **kwargs):
+        pytest.fail("terminal cleanup cannot invent a graph ACK")
+    preparer._rpc = preparer._host_only_report = forbidden
+    monkeypatch.setattr(f.broker, "close", ordinary_close)
+    def abort():
+        try:
+            preparer.abort(handle)
+        except BaseException as error:
+            ordinary_errors.append(error)
+
+    thread = threading.Thread(target=abort, daemon=True)
+    thread.start()
+    try:
+        # The real ordinary abort is outside its resolution lock, closing
+        # retained custody, after a positive wait but before graph completion.
+        assert entered.wait(5)
+        with pytest.raises(OSError) as terminal:
+            preparer.release_failed_cleanup_channels(handle)
+        assert terminal.value is terminal_error
+        assert handle._darwin_terminal_close_error is terminal_error
+        assert handle.control is None and handle.cleanup_abandoned and not handle.closed
+        release.set()
+        thread.join(6)
+        assert not thread.is_alive()
+        assert ordinary_errors == [late_error]
+        # The legacy ordinary disposition can now contain the late error,
+        # but terminal uncertainty remains permanently recorded separately.
+        assert handle._darwin_terminal_close_error is terminal_error
+        for _ in range(2):
+            with pytest.raises(OSError) as repeated:
+                preparer.release_failed_cleanup_channels(handle)
+            assert repeated.value is terminal_error
+            assert terminal_error.native_release_errors == (late_error,)
+        assert calls == ["shutdown", "close"]
+        assert handle.cleanup_abandoned and not handle.closed and preparer._active is handle
+        assert not f.signals
+    finally:
+        release.set()
+        thread.join(6)
+        monkeypatch.setattr(f.broker, "close", original_close)
+
+
+@requires_posix_uid_metadata
+@pytest.mark.parametrize("owner", ["session", "host-only"])
+def test_observer_close_uncertainty_remains_latched_by_retained_host_owner(
+        role_checked_failed_join, monkeypatch, tmp_path, owner):
+    from unittest.mock import Mock
+    from runtime_protocol import local_execution_supervisor as supervisor
+    from runtime_protocol import local_worker_composition as composition, render_observer
+
+    f = role_checked_failed_join
+    f.failure = "suspended_release_intent"
+    f.broker._serve()
+    assert f.broker.failed_admission_never_released(f.child, reap_guard=f.guard)
+    monkeypatch.setattr(composition, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(platform, "sys", SimpleNamespace(platform="darwin"))
+    def exited(*, _deadstate):
+        assert f.retained.guard._is_owned()
+        f.child.returncode = 23
+        return 23
+    f.child._internal_poll = exited
+    assert f.retained.poll() == 23
+
+    primary = OSError("observer release uncertain after owned exit")
+    calls = []
+    def close(descriptor):
+        calls.append(descriptor)
+        raise primary
+    monkeypatch.setattr(render_observer, "os", SimpleNamespace(close=close))
+    control, activation = Mock(), Mock()
+    if owner == "session":
+        handle = supervisor.NativeHostSession.__new__(supervisor.NativeHostSession)
+        handle.retained, handle.broker, handle.timeout = f.retained, f.broker, 1
+        handle._darwin_admission_failed = True
+        handle.control, handle.activation, handle.observer_read_fd = control, activation, 801
+        run = handle.reap_host
+        unresolved = lambda: not getattr(handle, "_darwin_cleanup_closed", False)
+    else:
+        preparer = composition.CrossProcessWorkerPreparer.__new__(composition.CrossProcessWorkerPreparer)
+        preparer.cleanup_timeout_seconds = 1
+        handle = composition._PreparedWorker(f.child, "", control, {}, tmp_path / "config",
+            retained=f.retained, broker=f.broker, host_only=True,
+            activation=activation, observer_read_fd=801)
+        handle._darwin_admission_failed = True
+        preparer._active = handle
+        def forbidden(*args, **kwargs):
+            pytest.fail("no descendant ACK may be invented")
+        preparer._rpc = preparer._host_only_report = forbidden
+        run = lambda: preparer.abort(handle)
+        unresolved = lambda: not handle.closed and preparer._active is handle
+    for _ in range(2):
+        with pytest.raises(OSError) as caught:
+            run()
+        assert caught.value is primary
+        assert handle._darwin_cleanup_close_error is primary
+        assert handle.observer_read_fd is None
+        assert unresolved()
+        assert calls == [801] and not f.signals
+    control.close.assert_called_once_with()
+    activation.close.assert_called_once_with()

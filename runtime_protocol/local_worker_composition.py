@@ -829,6 +829,66 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
                 return
             handle.cleanup_abandoned = True
             self.cleanup_uncertain = "retained child cleanup remains unresolved after shutdown"
+            if sys.platform == "darwin":
+                # Ordinary abort may still be closing its retained actor or
+                # broker outside this resolution lock. Keep an independent
+                # terminal disposition so a late ordinary error cannot erase
+                # a consumed terminal release failure.
+                primary = getattr(handle, "_darwin_terminal_close_error", None)
+
+                def record(error):
+                    nonlocal primary
+                    if primary is None:
+                        primary = error
+                    elif primary is not error and not any(
+                            existing is error for existing in getattr(primary, "native_release_errors", ())):
+                        primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), error)
+                    handle._darwin_terminal_close_error = primary
+                    if getattr(handle, "_darwin_cleanup_close_error", None) is None:
+                        handle._darwin_cleanup_close_error = primary
+
+                previous = getattr(handle, "_darwin_cleanup_close_error", None)
+                if previous is not None:
+                    record(previous)
+                for name in ("control", "activation"):
+                    channel = getattr(handle, name)
+                    if channel is None:
+                        continue
+                    # Ownership is consumed before attempting any fallible
+                    # shutdown or close. Late abort sees cleanup_abandoned
+                    # under the same lock and cannot publish graph success.
+                    setattr(handle, name, None)
+                    try:
+                        channel.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        # Shutdown is best effort; a disconnected peer is
+                        # not a release result. Close still must be attempted.
+                        pass
+                    except BaseException as error:
+                        record(error)
+                    try:
+                        channel.close()
+                    except BaseException as error:
+                        # Keep the consumed object for diagnostics, never
+                        # retry a close whose native outcome is unknown.
+                        handle._darwin_consumed_channels = (*getattr(handle, "_darwin_consumed_channels", ()), channel)
+                        record(error)
+                if handle.host_only:
+                    from .render_observer import close_observer
+                    descriptor, handle.observer_read_fd = handle.observer_read_fd, None
+                    try:
+                        close_observer(descriptor)
+                    except BaseException as error:
+                        record(error)
+                # Reconcile a concurrently recorded ordinary release error,
+                # without replacing the terminal disposition. A later call
+                # can also observe a still-later ordinary error.
+                previous = getattr(handle, "_darwin_cleanup_close_error", None)
+                if previous is not None:
+                    record(previous)
+                if primary is not None:
+                    raise primary
+                return
             for channel in (handle.control, handle.activation):
                 if channel is not None:
                     try:
