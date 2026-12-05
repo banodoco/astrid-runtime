@@ -1,0 +1,237 @@
+# One-off Plan 38 Windows transport proof. Not the full Windows CI job.
+# Do not merge this proof-only branch or infer wider CI/installed qualification.
+name: Plan 38 corrected-node and Windows slice proof
+on:
+  push:
+    branches: ['proof/38/windows-lifetime-card']
+permissions:
+  contents: read
+jobs:
+  windows-slice:
+    if: github.repository == 'banodoco/astrid-runtime' && github.event_name == 'push' && github.ref == 'refs/heads/proof/38/windows-lifetime-card'
+    runs-on: windows-latest
+    env:
+      RUNTIME_SHA: 9acd31b30ad45697e42b99456b3545d74022c497
+      RUNTIME_TREE: 6a43384d66fde4dbcad731f885284ef0e0597b1d
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RUNTIME_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Restore pip cache (C-08)
+        id: c08-runtime-ci-5
+        uses: actions/cache/restore@v4
+        with:
+          path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
+          key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('**/requirements.txt', 'pyproject.toml') }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Checkout published Agent alongside Runtime
+        shell: bash
+        env:
+          AGENT_SHA: ff40f2c684fc7ce22e42a5cacda5c63a0c8800a9
+        run: |
+          agent_dir="$GITHUB_WORKSPACE/../astrid-agent"
+          git init --quiet "$agent_dir"
+          git -C "$agent_dir" remote add origin https://github.com/banodoco/astrid-agent
+          git -C "$agent_dir" fetch --depth=1 origin "$AGENT_SHA"
+          git -C "$agent_dir" checkout --detach --quiet FETCH_HEAD
+          test "$(git -C "$agent_dir" rev-parse HEAD)" = "$AGENT_SHA"
+      - name: Record effective Runtime and Agent checkouts
+        shell: bash
+        run: |
+          runtime_sha=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)
+          agent_sha=$(git -C "$GITHUB_WORKSPACE/../astrid-agent" rev-parse HEAD)
+          runtime_tree=$(git -C "$GITHUB_WORKSPACE" rev-parse 'HEAD^{tree}')
+          agent_tree=$(git -C "$GITHUB_WORKSPACE/../astrid-agent" rev-parse 'HEAD^{tree}')
+          test "$runtime_sha" = "$RUNTIME_SHA"
+          test "$runtime_tree" = "$RUNTIME_TREE"
+          test "$agent_sha" = "ff40f2c684fc7ce22e42a5cacda5c63a0c8800a9"
+          test "$agent_tree" = "a0058c7a4de65cda912f5877e3d1009215f993fa"
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/proof/38/windows-lifetime-card
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$GITHUB_SHA" != "$runtime_sha"
+          echo "Workflow SHA: $GITHUB_WORKFLOW_SHA"
+          echo "Workflow event SHA: $GITHUB_SHA"
+          echo "Runtime: $runtime_sha"
+          echo "Runtime tree: $runtime_tree"
+          echo "Agent: $agent_sha"
+          echo "Agent tree: $agent_tree"
+          printf 'Workflow: `%s`\nRuntime: `%s`\nRuntime tree: `%s`\nAgent: `%s`\nAgent tree: `%s`\n' "$GITHUB_WORKFLOW_SHA" "$runtime_sha" "$runtime_tree" "$agent_sha" "$agent_tree" >> "$GITHUB_STEP_SUMMARY"
+      - run: python -m pip install -e '.[test]'
+      - run: python -m pip install -e packages/python
+      - name: Install published Agent from sibling checkout
+        shell: bash
+        run: python -m pip install -e "$GITHUB_WORKSPACE/../astrid-agent"
+      - name: Enforce one implementation of native identity and closure primitives
+        run: python -m pytest -q tests/test_one_implementation.py
+
+      # Bounded Plan 38 Windows transport evidence; this is not the full
+      # 38-03 close or an installed Agent/Runtime qualification.
+      - name: Verify Windows proof checkout and record runner
+        id: p38_identity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_OS -ne 'Windows') { throw 'Windows runner required' }
+          $actual = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:RUNTIME_SHA) { throw 'Runtime checkout differs from the authorized source SHA' }
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          if ($LASTEXITCODE -ne 0 -or $tree -ne $env:RUNTIME_TREE) { throw 'Runtime tree differs from the authorized source tree' }
+          if ($env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF -ne 'refs/heads/proof/38/windows-lifetime-card') { throw 'Dedicated workflow push ref required' }
+          if (-not $env:GITHUB_WORKFLOW_SHA -or $env:GITHUB_WORKFLOW_SHA -ne $env:GITHUB_SHA) { throw 'Workflow SHA differs from push event SHA' }
+          if ($env:GITHUB_SHA -eq $actual) { throw 'Workflow event SHA must be distinct from checked-out Runtime' }
+          git cat-file -e "$($env:GITHUB_SHA):.github/workflows/p38-windows-slice-proof.yml"
+          if ($LASTEXITCODE -ne 0) { throw 'Workflow file absent from the push commit' }
+          $dirty = git status --porcelain --untracked-files=all
+          if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Runtime checkout is not clean before Windows proof' }
+          $agent = (git -C "$env:GITHUB_WORKSPACE/../astrid-agent" rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $agent -ne 'ff40f2c684fc7ce22e42a5cacda5c63a0c8800a9') { throw 'Agent checkout differs from the job pin' }
+          $agentTree = (git -C "$env:GITHUB_WORKSPACE/../astrid-agent" rev-parse 'HEAD^{tree}').Trim()
+          if ($LASTEXITCODE -ne 0 -or $agentTree -ne 'a0058c7a4de65cda912f5877e3d1009215f993fa') { throw 'Agent tree differs from the authorized source tree' }
+          $agentDirty = git -C "$env:GITHUB_WORKSPACE/../astrid-agent" status --porcelain --untracked-files=all
+          if ($LASTEXITCODE -ne 0 -or $agentDirty) { throw 'Agent checkout is not clean before Windows proof' }
+          if (-not $env:ImageOS -or -not $env:ImageVersion) { throw 'GitHub runner image identity is unavailable' }
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/p38-windows-proof" | Out-Null
+          $os = Get-CimInstance Win32_OperatingSystem
+          $record = @(
+            "Workflow SHA: $env:GITHUB_WORKFLOW_SHA", "Workflow event SHA: $env:GITHUB_SHA",
+            "Runtime SHA: $actual", "Runtime tree: $tree", "Agent SHA: $agent", "Agent tree: $agentTree", "Event: $env:GITHUB_EVENT_NAME",
+            "Ref: $env:GITHUB_REF", "Run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID",
+            "Job key: $env:GITHUB_JOB", "Runner OS: $env:RUNNER_OS", "Runner architecture: $env:RUNNER_ARCH",
+            "Runner image: $env:ImageOS", "Runner image version: $env:ImageVersion",
+            "Windows: $($os.Caption) $($os.Version) build $($os.BuildNumber)"
+          )
+          $record | Tee-Object -FilePath "$env:RUNNER_TEMP/p38-windows-proof/identity.txt"
+          python -c "import sys, platform, importlib.metadata as m, astrid, runtime_protocol; print('Python:', sys.version); print('Platform:', platform.platform()); print('Astrid version:', m.version('astrid')); print('Astrid import:', astrid.__file__); print('Runtime import:', runtime_protocol.__file__); print('pytest:', m.version('pytest')); print('pytest-timeout:', m.version('pytest-timeout'))" | Tee-Object -FilePath "$env:RUNNER_TEMP/p38-windows-proof/identity.txt" -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "from pathlib import Path; import os, astrid, runtime_protocol; r=Path(os.environ['GITHUB_WORKSPACE']).resolve(); a=(r.parent/'astrid-agent').resolve(); runtime=Path(runtime_protocol.__file__).resolve(); agent=Path(astrid.__file__).resolve(); print('Runtime origin verified:', runtime); print('Agent origin verified:', agent); raise SystemExit(0 if runtime.is_relative_to(r/'runtime_protocol') and agent.is_relative_to(a/'astrid') else 1)" | Tee-Object -FilePath "$env:RUNNER_TEMP/p38-windows-proof/identity.txt" -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Record actual Windows comparison environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "$env:RUNNER_TEMP/p38-windows-proof"
+          $same = $env:ImageOS -eq 'win25-vs2026' -and $env:ImageVersion -eq '20261129.326.1'
+          "Previous image: win25-vs2026 20261129.326.1; same image: $same" | Tee-Object -FilePath "$dir/identity.txt" -Append
+          python -m pip freeze --all | Tee-Object -FilePath "$dir/dependencies.txt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Collect exact corrected retained-handle node
+        id: p38_corrected_collection
+        shell: pwsh
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+          PYTEST_ADDOPTS: ''
+          PYTEST_PLUGINS: ''
+          PYTHONNOUSERSITE: '1'
+          PYTHONPATH: ''
+          PYTHONHOME: ''
+          PYTHONUSERBASE: ''
+          PYTHONOPTIMIZE: ''
+        run: |
+          python -m pytest -p pytest_timeout -o addopts= -o timeout=600 -o xfail_strict=true --collect-only -q -m "" tests/test_windows_process_binding.py::test_windows_native_repeated_retention_and_channel_close_release_handles | Tee-Object -FilePath "$env:RUNNER_TEMP/p38-windows-proof/corrected-collection.txt"
+          $pytestExit = $LASTEXITCODE
+          if ($pytestExit -ne 0) { exit $pytestExit }
+          $ids = @(Get-Content "$env:RUNNER_TEMP/p38-windows-proof/corrected-collection.txt" | Where-Object { $_.StartsWith('tests/') -and $_.Contains('::') })
+          if ($ids.Count -ne 1 -or $ids[0].Trim() -ne 'tests/test_windows_process_binding.py::test_windows_native_repeated_retention_and_channel_close_release_handles') { throw 'Corrected node collection is not the exact singleton' }
+      - name: Run exact corrected retained-handle node
+        id: p38_corrected_node
+        shell: pwsh
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+          PYTEST_ADDOPTS: ''
+          PYTEST_PLUGINS: ''
+          PYTHONNOUSERSITE: '1'
+          PYTHONPATH: ''
+          PYTHONHOME: ''
+          PYTHONUSERBASE: ''
+          PYTHONOPTIMIZE: ''
+        run: >-
+          python -m pytest -p pytest_timeout -o addopts= -o timeout=600 -o xfail_strict=true -vv -rA -m ""
+          --junitxml="${{ runner.temp }}/p38-windows-proof/corrected-results.xml"
+          tests/test_windows_process_binding.py::test_windows_native_repeated_retention_and_channel_close_release_handles
+      - name: Verify exact corrected-node JUnit; reject any non-passing outcome
+        id: p38_corrected_receipt
+        if: ${{ always() && steps.p38_corrected_node.outcome != 'skipped' }}
+        shell: pwsh
+        run: |
+          python -c "import sys,xml.etree.ElementTree as E; cases=list(E.parse(sys.argv[1]).getroot().iter('testcase')); expected=[line.strip() for line in open(sys.argv[2],encoding='utf-8-sig') if line.startswith('tests/') and '::' in line]; actual=[c.get('classname','').replace('.','/')+'.py::'+c.get('name','') for c in cases]; bad=[x.tag for c in cases for x in c if x.tag in ('failure','error','skipped')]; print('Corrected collected:',len(expected),'JUnit cases:',len(cases),'non-passing:',len(bad),'IDs:',actual,'statuses:',bad or ['passed']); sys.exit(0 if expected==actual==['tests/test_windows_process_binding.py::test_windows_native_repeated_retention_and_channel_close_release_handles'] and not bad else 1)" "$env:RUNNER_TEMP/p38-windows-proof/corrected-results.xml" "$env:RUNNER_TEMP/p38-windows-proof/corrected-collection.txt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Collect exact 38-03 Windows transport nodes
+        id: p38_slice_collection
+        # The two authorized experiments are separate processes. A failed
+        # singleton stays a failed job; still record the independent slice.
+        if: ${{ !cancelled() && steps.p38_identity.outcome == 'success' && steps.p38_corrected_collection.outcome == 'success' && (steps.p38_corrected_receipt.outcome == 'success' || steps.p38_corrected_receipt.outcome == 'failure') }}
+        shell: pwsh
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+          PYTEST_ADDOPTS: ''
+          PYTEST_PLUGINS: ''
+          PYTHONNOUSERSITE: '1'
+          PYTHONPATH: ''
+          PYTHONHOME: ''
+          PYTHONUSERBASE: ''
+          PYTHONOPTIMIZE: ''
+        run: |
+          python -m pytest -p pytest_timeout -o addopts= -o timeout=600 -o xfail_strict=true --collect-only -q -m "" tests/test_windows_process_binding.py tests/test_windows_worker_handoff.py::test_windows_role_broker_rejects_rogue_then_seals_real_child tests/test_windows_worker_handoff.py::test_windows_role_broker_capture_refusal_closes_admission tests/test_windows_worker_handoff.py::test_windows_role_broker_retained_identity_mismatch_closes_admission tests/test_windows_worker_handoff.py::test_windows_role_broker_windows_provider_capture_refusal_closes_admission tests/test_windows_worker_handoff.py::test_windows_role_broker_windows_provider_identity_mismatch_closes_admission | Tee-Object -FilePath "$env:RUNNER_TEMP/p38-windows-proof/collection.txt"
+          $pytestExit = $LASTEXITCODE
+          if ($pytestExit -ne 0) { exit $pytestExit }
+      - name: Run 38-03 Windows transport and broker fixture slice
+        id: p38_windows_transport
+        if: ${{ !cancelled() && steps.p38_slice_collection.outcome == 'success' }}
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+          PYTEST_ADDOPTS: ''
+          PYTEST_PLUGINS: ''
+          PYTHONNOUSERSITE: '1'
+          PYTHONPATH: ''
+          PYTHONHOME: ''
+          PYTHONUSERBASE: ''
+          PYTHONOPTIMIZE: ''
+        run: >-
+          python -m pytest -p pytest_timeout -o addopts= -o timeout=600 -o xfail_strict=true -vv -rA -m ""
+          --junitxml="${{ runner.temp }}/p38-windows-proof/results.xml"
+          tests/test_windows_process_binding.py
+          tests/test_windows_worker_handoff.py::test_windows_role_broker_rejects_rogue_then_seals_real_child
+          tests/test_windows_worker_handoff.py::test_windows_role_broker_capture_refusal_closes_admission
+          tests/test_windows_worker_handoff.py::test_windows_role_broker_retained_identity_mismatch_closes_admission
+          tests/test_windows_worker_handoff.py::test_windows_role_broker_windows_provider_capture_refusal_closes_admission
+          tests/test_windows_worker_handoff.py::test_windows_role_broker_windows_provider_identity_mismatch_closes_admission
+      - name: Refuse empty, skipped or failed Windows slice results
+        if: ${{ always() && steps.p38_windows_transport.outcome != 'skipped' }}
+        shell: pwsh
+        run: |
+          python -c "import sys,xml.etree.ElementTree as E; r=E.parse(sys.argv[1]).getroot(); cases=list(r.iter('testcase')); bad=[x for c in cases for x in c if x.tag in ('failure','error','skipped')]; expected=[line.strip() for line in open(sys.argv[2],encoding='utf-8-sig') if line.startswith('tests/') and '::' in line]; actual=[c.get('classname','').replace('.','/')+'.py::'+c.get('name','') for c in cases]; print('Collected:',len(expected),'JUnit cases:',len(cases),'non-passing:',len(bad)); print('Missing IDs:',sorted(set(expected)-set(actual))); print('Extra IDs:',sorted(set(actual)-set(expected))); sys.exit(0 if cases and not bad and len(expected)==len(set(expected))==len(actual)==len(set(actual)) and set(expected)==set(actual) else 1)" "$env:RUNNER_TEMP/p38-windows-proof/results.xml" "$env:RUNNER_TEMP/p38-windows-proof/collection.txt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dirty = git status --porcelain --untracked-files=all
+          if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Runtime checkout changed during Windows proof' }
+          $agentDirty = git -C "$env:GITHUB_WORKSPACE/../astrid-agent" status --porcelain --untracked-files=all
+          if ($LASTEXITCODE -ne 0 -or $agentDirty) { throw 'Agent checkout changed during Windows proof' }
+      - name: Verify original six-group collection cardinality and unchanged sources
+        if: ${{ always() && steps.p38_identity.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $runtime = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $runtime -ne $env:RUNTIME_SHA) { throw 'Runtime source changed' }
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          if ($LASTEXITCODE -ne 0 -or $tree -ne $env:RUNTIME_TREE) { throw 'Runtime tree changed' }
+          $dirty = git status --porcelain --untracked-files=all
+          if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Runtime checkout changed during proof' }
+          $agent = (git -C "$env:GITHUB_WORKSPACE/../astrid-agent" rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $agent -ne 'ff40f2c684fc7ce22e42a5cacda5c63a0c8800a9') { throw 'Agent source changed' }
+          $agentDirty = git -C "$env:GITHUB_WORKSPACE/../astrid-agent" status --porcelain --untracked-files=all
+          if ($LASTEXITCODE -ne 0 -or $agentDirty) { throw 'Agent checkout changed during proof' }
+          python -c "import sys,collections; lines=[l.strip() for l in open(sys.argv[1],encoding='utf-8-sig') if l.startswith('tests/') and '::' in l]; groups=collections.Counter('provider' if l.startswith('tests/test_windows_process_binding.py::') else l.split('[')[0] for l in lines); expected={'provider':231,'tests/test_windows_worker_handoff.py::test_windows_role_broker_rejects_rogue_then_seals_real_child':4,'tests/test_windows_worker_handoff.py::test_windows_role_broker_capture_refusal_closes_admission':1,'tests/test_windows_worker_handoff.py::test_windows_role_broker_retained_identity_mismatch_closes_admission':3,'tests/test_windows_worker_handoff.py::test_windows_role_broker_windows_provider_capture_refusal_closes_admission':2,'tests/test_windows_worker_handoff.py::test_windows_role_broker_windows_provider_identity_mismatch_closes_admission':3}; print('Original six-group inventory:',dict(groups),'total:',len(lines)); sys.exit(0 if len(lines)==len(set(lines))==244 and groups==expected else 1)" "$env:RUNNER_TEMP/p38-windows-proof/collection.txt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve Windows transport proof files
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: p38-windows-transport-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/p38-windows-proof/
+          if-no-files-found: warn
+
