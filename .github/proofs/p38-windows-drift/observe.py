@@ -291,7 +291,8 @@ class Observer:
             if event == "call":
                 self.census("before_original_count")
             elif event == "return":
-                self.event("original_count", self.site(frame), value=arg if type(arg) is int else None)
+                self.event("original_count", self.site(frame), value=arg if type(arg) is int else None,
+                           caller_line=frame.f_back.f_lineno if frame.f_back and os.path.abspath(frame.f_back.f_code.co_filename) == self.target_file else None)
                 self.census("after_original_count")
         if filename == self.handoff and (qualname.startswith("PeerHandle.") or qualname == "pin_peer.<locals>.close_pin"):
             if event in ("call", "return"):

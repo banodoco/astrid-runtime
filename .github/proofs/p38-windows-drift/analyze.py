@@ -71,7 +71,7 @@ def junit_results(path, expected):
         issues.append("JUNIT_UNREADABLE:" + type(exc).__name__)
     for node in expected:
         if node not in rows:
-            rows[node] = {"outcome": "UNEXECUTED", "phase_detail": "absent from JUnit"}
+            rows[node] = {"outcome": "UNOBSERVED", "phase_detail": "absent from JUnit; execution not inferred"}
             issues.append("MISSING_JUNIT_ID:" + node)
     return rows, issues
 
@@ -92,7 +92,8 @@ def phase_results(reports, expected):
             issues.append("XFAIL_PHASE_REQUIRES_DIFFERENTIAL:" + node)
     for node in expected:
         for phase in ("setup", "call", "teardown"):
-            phases[node].setdefault(phase, "UNEXECUTED")
+            absent = "UNEXECUTED" if phase == "call" and phases[node].get("setup") in ("failed", "skipped") else "UNOBSERVED"
+            phases[node].setdefault(phase, absent)
     return phases, issues
 
 
@@ -176,14 +177,32 @@ def interval(observed, contract):
     lines = Counter(e.get("line") for e in events if e.get("kind") == "target_line" and e.get("node") == contract["target"])
     result = {"original_counts": counts,
               "iterations_reaching_body_assertion": lines[1666],
-              "assertion_lines": {str(n): "REACHED" if lines[n] else "UNEXECUTED" for n in (1667, 1670, 1671)},
-              "channel_close_line": "REACHED" if lines[1669] else "UNEXECUTED",
+              "assertion_lines": {str(n): "REACHED" if lines[n] else "UNOBSERVED" for n in (1667, 1670, 1671)},
+              "channel_close_line": "REACHED" if lines[1669] else "UNOBSERVED",
               "issues": [], "status": "INCOMPLETE"}
-    if len(counts) < 2 or any(type(x.get("value")) is not int for x in counts[:2]):
+    before = [e for e in counts if e.get("caller_line") == 1663]
+    after = [e for e in counts if e.get("caller_line") == 1667]
+    if (len(before) != 1 or len(after) != 1
+            or any(type(x.get("value")) is not int for x in before + after)
+            or before[0]["seq"] >= after[0]["seq"]):
         result["issues"].append("ORIGINAL_COUNT_INTERVAL_MISSING")
         return result
-    first, last = counts[:2]
+    first, last = before[0], after[0]
     result["original_delta"] = last["value"] - first["value"]
+    if first["value"] != last["value"]:
+        # On the frozen, non-optimized source, these exact original returns make
+        # the equality assertion fail. Later teardown cannot execute its tail.
+        result["assertion_lines"]["1667"] = "REACHED"
+        for line in ("1670", "1671"):
+            if result["assertion_lines"][line] == "REACHED":
+                result["issues"].append("SOURCE_COUNT_TRACE_CONTRADICTION")
+            else:
+                result["assertion_lines"][line] = "UNEXECUTED"
+        if result["channel_close_line"] == "REACHED":
+            result["issues"].append("SOURCE_COUNT_TRACE_CONTRADICTION")
+        else:
+            result["channel_close_line"] = "UNEXECUTED"
+        result["tail_disposition_basis"] = "frozen source plus original unequal count returns"
     between = [e for e in events if first["seq"] < e.get("seq", -1) < last["seq"]]
     result["interval_native_acquisitions"] = [e for e in between if e.get("kind") == "native_acquire"]
     result["interval_native_close_attempts"] = [e for e in between if e.get("kind") == "native_close"]
@@ -334,9 +353,14 @@ def self_check(contract):
         p = Path(temp) / "junit.xml"
         p.write_text('<testsuite><testcase classname="tests.x" name="test_x"><error/></testcase><testcase classname="tests.x" name="test_x"/></testsuite>')
         rows, issues = junit_results(p, ["tests/x.py::test_x", "tests/x.py::test_y"])
-        check(rows["tests/x.py::test_x"]["outcome"] == "ERROR" and rows["tests/x.py::test_y"]["outcome"] == "UNEXECUTED"
+        check(rows["tests/x.py::test_x"]["outcome"] == "ERROR" and rows["tests/x.py::test_y"]["outcome"] == "UNOBSERVED"
               and any(x.startswith("DUPLICATE") for x in issues), "JUnit duplicate/error/missing identities fail closed")
     check(interval({"events": []}, contract)["status"] == "INCOMPLETE", "absent measured interval remains incomplete")
+    sample = {"events": [{"kind": "original_count", "node": contract["target"], "seq": 0, "value": 665, "caller_line": 1663},
+                         {"kind": "original_count", "node": contract["target"], "seq": 1, "value": 658, "caller_line": 1667}]}
+    check(interval(sample, contract)["assertion_lines"]["1671"] == "UNEXECUTED"
+          and interval({"events": []}, contract)["assertion_lines"]["1671"] == "UNOBSERVED",
+          "known equality failure leaves tail unexecuted; missing trace stays unknown")
     check(executed_from_log("tests/x.py::test_x FAILED [ 50%]\ntests/x.py::test_y SKIPPED [100%]\n") ==
           ["tests/x.py::test_x", "tests/x.py::test_y"], "actual execution IDs include failed/skipped cases")
     return {"status": "STRUCTURAL_CHECKS_COMPLETED", "checks": checks,
