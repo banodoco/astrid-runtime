@@ -2,12 +2,13 @@
 # Do not merge this proof-only branch or infer wider CI/installed qualification.
 name: Plan 38 one-off Windows slice proof
 on:
-  workflow_dispatch:
+  push:
+    branches: ['proof/38/windows-slice']
 permissions:
   contents: read
 jobs:
   windows-slice:
-    if: github.repository == 'banodoco/astrid-runtime' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/proof/38/windows-slice'
+    if: github.repository == 'banodoco/astrid-runtime' && github.event_name == 'push' && github.ref == 'refs/heads/proof/38/windows-slice'
     runs-on: windows-latest
     env:
       RUNTIME_SHA: a4f84ccec79d3951ba269554332d9fd7e93876ee
@@ -49,7 +50,7 @@ jobs:
           test "$runtime_tree" = "$RUNTIME_TREE"
           test "$agent_sha" = "ff40f2c684fc7ce22e42a5cacda5c63a0c8800a9"
           test "$agent_tree" = "a0058c7a4de65cda912f5877e3d1009215f993fa"
-          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_EVENT_NAME" = push
           test "$GITHUB_REF" = refs/heads/proof/38/windows-slice
           test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
           test "$GITHUB_SHA" != "$runtime_sha"
@@ -79,11 +80,11 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $actual -ne $env:RUNTIME_SHA) { throw 'Runtime checkout differs from the authorized source SHA' }
           $tree = (git rev-parse 'HEAD^{tree}').Trim()
           if ($LASTEXITCODE -ne 0 -or $tree -ne $env:RUNTIME_TREE) { throw 'Runtime tree differs from the authorized source tree' }
-          if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or $env:GITHUB_REF -ne 'refs/heads/proof/38/windows-slice') { throw 'Dedicated workflow dispatch ref required' }
-          if (-not $env:GITHUB_WORKFLOW_SHA -or $env:GITHUB_WORKFLOW_SHA -ne $env:GITHUB_SHA) { throw 'Workflow SHA differs from dispatch event SHA' }
+          if ($env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF -ne 'refs/heads/proof/38/windows-slice') { throw 'Dedicated workflow push ref required' }
+          if (-not $env:GITHUB_WORKFLOW_SHA -or $env:GITHUB_WORKFLOW_SHA -ne $env:GITHUB_SHA) { throw 'Workflow SHA differs from push event SHA' }
           if ($env:GITHUB_SHA -eq $actual) { throw 'Workflow event SHA must be distinct from checked-out Runtime' }
           git cat-file -e "$($env:GITHUB_SHA):.github/workflows/p38-windows-slice-proof.yml"
-          if ($LASTEXITCODE -ne 0) { throw 'Workflow file absent from the dispatch commit' }
+          if ($LASTEXITCODE -ne 0) { throw 'Workflow file absent from the push commit' }
           $dirty = git status --porcelain --untracked-files=all
           if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Runtime checkout is not clean before Windows proof' }
           $agent = (git -C "$env:GITHUB_WORKSPACE/../astrid-agent" rev-parse HEAD).Trim()
