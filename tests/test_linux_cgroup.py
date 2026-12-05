@@ -305,6 +305,7 @@ def test_workload_writable_parent_migration_control_refuses(tmp_path, monkeypatc
     monkeypatch.setattr(custody_setup, "hierarchy", lambda: mount)
     monkeypatch.setattr(cg, "_cgroup_fs", lambda fd: None)
     # Model root-owned controls with a workload ACL granting effective write.
+    monkeypatch.setattr(cg, "os", SimpleNamespace(**vars(cg.os)))
     monkeypatch.setattr(cg.os, "geteuid", lambda: 1234)
     monkeypatch.setattr(cg.os, "fstat", lambda fd: SimpleNamespace(st_uid=0, st_mode=0o755))
     monkeypatch.setattr(cg.os, "stat", lambda *a, **kw: SimpleNamespace(st_uid=0))
