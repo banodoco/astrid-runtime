@@ -1694,14 +1694,50 @@ def test_failed_admission_actual_launch_owners_preserve_primary_and_graph(
             original.__defaults__, original.__closure__)
         constructor.__kwdefaults__ = original.__kwdefaults__
         monkeypatch.setattr(supervisor.NativeHostSession, "__init__", constructor)
-        monkeypatch.setattr(supervisor, "selected_host_argv", lambda *a, **k: [sys.executable, "-m", "fake_host"])
-        preparation = {"profile": {"worker_executable": sys.executable}, "custody_scope": str(tmp_path),
-                       "owner_epoch": "epoch"}
+        # Keep the actual selected_host_argv validator and projection. The
+        # transport leaves are synthetic, but the complete owner/profile/
+        # configuration binding must be valid before launch is even attempted.
+        selected = _prepare_case()[0]["profile"]
+        selected.update(worker_executable=sys.executable, host_executable=sys.executable,
+                        support_root=str(tmp_path))
+        preparation = supervisor.host_prepare_request(
+            operation_id="op", channel_id="channel", owner_epoch="epoch",
+            runtime_owner=supervisor.runtime_owner_record(PARENT, "epoch"),
+            profile=selected, custody_scope=str(tmp_path / "custody"))
+        config = {
+            "host_python": sys.executable, "source_checkout": None,
+            "pack_root": str(tmp_path / "packs"), "runtime_endpoint": "http://127.0.0.1:1",
+            "credential_file": str(tmp_path / "credential"), "support_root": str(tmp_path),
+            "runtime_instance_id": preparation["owner_epoch"], "ready_file": str(tmp_path / "ready"),
+            "state_file": str(tmp_path / "state"), "boot_manifest_path": str(tmp_path / "boot.json"),
+            "boot_manifest_hash": "sha256:" + "b" * 64, "capability_matrix": None,
+            "readiness_profile_path": None, "readiness_profile_hash": None,
+        }
+        projected = []
+        def capture_argv(argv, *, start_new_session):
+            assert start_new_session is True
+            projected.append(list(argv))
+            return {}
+        monkeypatch.setattr(broker, "child_environment", capture_argv)
         with pytest.raises((OSError, custody.CustodyError)) as caught:
-            supervisor.NativeHostSession.create(preparation,
-                {"source_checkout": None, "support_root": str(tmp_path)},
+            supervisor.NativeHostSession.create(preparation, config,
                 timeout=1, launch_verifier=object(), retain=retained_objects.append)
         session = retained_objects[0]
+        assert session.preparation == preparation and session.config == config
+        assert preparation["runtime_owner"] == supervisor.runtime_owner_record(PARENT, "epoch")
+        assert len(projected) == 1
+        argv = projected[0]
+        assert argv[:4] == [sys.executable, "-m", "astrid.core.execution.generic_host", "run"]
+        for flag, value in {
+            "--support-root": config["support_root"],
+            "--runtime-instance-id": preparation["owner_epoch"],
+            "--activation-operation-id": preparation["operation_id"],
+            "--activation-channel-id": preparation["channel_id"],
+            "--activation-fd": str(transports[3].fileno()),
+            "--host-control-fd": str(transports[1].fileno()),
+        }.items():
+            assert argv[argv.index(flag) + 1] == value
+        assert launch_calls[0][1]["pass_fds"] == (transports[1].fileno(), transports[3].fileno(), 802)
         retained = session.retained
         assert retained.child is f.child and retained.guard is f.guard
         assert caught.value is broker.error
