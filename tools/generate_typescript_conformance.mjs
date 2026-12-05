@@ -208,6 +208,7 @@ export interface ManagedOutput {
 export interface ManagedOutputPage { items: ManagedOutput[]; next_cursor: string | null; }
 export interface ManagedOutputAdoption { association_id?: string; manifest_ref?: string | null; object_id?: string; digest?: string; size?: number; filename?: string; media_type?: string; output_port?: string; selector?: Record<string, unknown>; ordinal?: number; role?: string; durability?: ManagedOutputDurability; }
 export interface ManagedOutputLifecycle { operation: "lease" | "release" | "pin" | "unpin" | "expire" | "reclaim" | "promote"; expected_version: number; lease_id?: string; lease_owner?: string; lease_seconds?: number; provenance?: Record<string, unknown>; }
+export interface AppStateAuthority { readonly actor_id: string; readonly realm_id: string; readonly runtime_instance_id: string; readonly runtime_session_id: string }
 export interface AppStateResource { scope: "user"; actor_id: string; key: string; content: Record<string, unknown> | null; version: number; created_at: string | null; updated_at: string | null }
 export type PreferenceScope = "user" | "project";
 export interface PreferenceResource { scope: PreferenceScope; actor_id: string | null; project_id: string | null; document_id: string; content: string; version: number; created_at: string | null; updated_at: string | null }
@@ -301,8 +302,9 @@ export class WorkspaceClient {
   async getUserAppState(key: string): Promise<AppStateResource> {
     return this.appStateResource(this.json((await this.call("getUserAppState", "GET", "/v1/app-state/user/" + encodeURIComponent(key))).body), key);
   }
-  async updateUserAppState(key: string, content: Record<string, unknown>, expectedVersion: number, idempotencyKey: string): Promise<AppStateResource> {
-    const value = this.json<Record<string, unknown>>((await this.call("updateUserAppState", "PUT", "/v1/app-state/user/" + encodeURIComponent(key), new TextEncoder().encode(JSON.stringify({ content, expected_version: expectedVersion })), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey })).body);
+  async updateUserAppState(key: string, content: Record<string, unknown>, expectedVersion: number, idempotencyKey: string, expectedAuthority?: AppStateAuthority): Promise<AppStateResource> {
+    if (key.startsWith("ext.") !== (expectedAuthority !== undefined)) throw new Error("expected_authority is required for extension app-state and forbidden otherwise");
+    const value = this.json<Record<string, unknown>>((await this.call("updateUserAppState", "PUT", "/v1/app-state/user/" + encodeURIComponent(key), new TextEncoder().encode(JSON.stringify({ content, expected_version: expectedVersion, ...(expectedAuthority === undefined ? {} : { expected_authority: expectedAuthority }) })), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey })).body);
     if (!value || typeof value !== "object" || !("data" in value) || value.receipt !== null) throw new Error("invalid app-state mutation: data and null receipt are required");
     return this.appStateResource(value.data, key);
   }

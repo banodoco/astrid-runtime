@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import shutil
+import sys
 
 
 def test_typescript_conformance_generator_is_byte_stable(tmp_path: Path) -> None:
@@ -105,3 +106,71 @@ def test_typescript_generator_check_rejects_source_symlink_escapes(tmp_path: Pat
             result = subprocess.run(check, capture_output=True, text=True)
             assert result.returncode != 0
             assert "symlink" in result.stderr
+
+def test_extension_app_state_contract_and_generated_clients(tmp_path: Path) -> None:
+    root = Path(__file__).parents[1]
+    subprocess.run([sys.executable, str(root / "generators/generate.py"), "--check"], cwd=root, check=True)
+    subprocess.run([sys.executable, str(root / "scripts/artifact_manifest.py"), "--check"], cwd=root, check=True)
+    import yaml
+    from jsonschema import Draft202012Validator
+
+    document = yaml.safe_load((root / "contract/openapi/workspace-v1.yaml").read_text())
+    schema = document["components"]["schemas"]["UpdateAppState"]
+    authority = {"actor_id": "alice", "realm_id": "realm", "runtime_instance_id": "instance",
+                 "runtime_session_id": "boot"}
+    body = {"content": {"value": 1}, "expected_version": 0, "expected_authority": authority}
+    validator = Draft202012Validator(schema)
+    validator.validate(body)
+    validator.validate({"content": {}, "expected_version": 0})
+    assert not validator.is_valid({**body, "expected_authority": {**authority, "actor_id": ""}})
+    assert not validator.is_valid({**body, "expected_authority": {**authority, "extra": "no"}})
+    for field in authority:
+        assert not validator.is_valid({**body, "expected_authority": {k: v for k, v in authority.items() if k != field}})
+
+    # Compile only the two actual client projections and exercise their wire
+    # behavior, including the refusal before transport for an absent condition.
+    product = root / "packages/typescript/src/generated.ts"
+    conformance = root / "conformance/typescript/generated.ts"
+    compiler = shutil.which("tsc")
+    assert compiler, "focused proof requires the locked TypeScript compiler"
+    output = tmp_path / "client-js"
+    subprocess.run([compiler, "--target", "ES2022", "--module", "commonjs", "--strict",
+                    "--skipLibCheck", "--outDir", str(output), "--rootDir", str(root),
+                    str(product), str(conformance)], cwd=root, check=True, capture_output=True, text=True)
+    script = r"""
+const assert = require("node:assert/strict");
+const authority = { actor_id: "alice", realm_id: "realm", runtime_instance_id: "instance", runtime_session_id: "boot" };
+const content = { value: 1 };
+async function check(path) {
+  const { WorkspaceClient } = require(path);
+  const calls = [];
+  const transport = async (method, path, headers, body) => {
+    const data = JSON.parse(new TextDecoder().decode(body));
+    calls.push({ method, path, headers, data });
+    const key = path.split("/").at(-1);
+    return { status: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({
+      data: { scope: "user", actor_id: "alice", key, content: data.content, version: 1, created_at: "t", updated_at: "t" },
+      receipt: null
+    })) };
+  };
+  const client = new WorkspaceClient("http://runtime", "token", transport);
+  await assert.rejects(client.updateUserAppState("ext.demo", content, 0, "missing"), /expected_authority/);
+  assert.equal(calls.length, 0);
+  const saved = await client.updateUserAppState("ext.demo", content, 0, "one", authority);
+  assert.equal(saved.actor_id, "alice");
+  assert.equal(calls[0].method, "PUT");
+  assert.equal(calls[0].path, "/v1/app-state/user/ext.demo");
+  assert.equal(calls[0].headers["Idempotency-Key"], "one");
+  assert.deepEqual(calls[0].data, { content, expected_version: 0, expected_authority: authority });
+  await client.updateUserAppState("editor-tour", content, 0, "two");
+  assert.deepEqual(calls[1].data, { content, expected_version: 0 });
+  await assert.rejects(client.updateUserAppState("editor-tour", content, 0, "extra", authority), /expected_authority/);
+  assert.equal(calls.length, 2);
+}
+(async () => { for (const path of process.argv.slice(1)) await check(path); })().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+    subprocess.run(["node", "-e", script, str(output / "packages/typescript/src/generated.js"),
+                    str(output / "conformance/typescript/generated.js")], check=True)

@@ -4,6 +4,8 @@ from contextlib import closing
 
 import pytest
 
+from astrid_runtime_client import WorkspaceClient
+from runtime_protocol.daemon import RuntimeDaemon
 from runtime_protocol.errors import ConflictError
 from runtime_protocol.service import RuntimeService
 from runtime_protocol.store import RealmStore
@@ -55,12 +57,35 @@ def snapshot(service):
     }
 
 
-def seed_state(value):
+def disposable_listener(tmp_path):
+    root = tmp_path / "realm"
+    RealmStore.initialize(root).close()
+    return RuntimeDaemon(root, support_root=tmp_path / "support")
+
+
+def seed_state(value, daemon):
     project = value.create_project({"slug": "demo", "name": "Demo"})
     first = value.update_app_state("agent.choices", FIRST_CHOICES, 0, "alice-first", identity=ALICE)
     value.update_app_state("agent.choices", SECOND_CHOICES, 1, "alice-second", identity=ALICE)
+    alice, _ = daemon.credentials.provision("alice", ["handshake", "projects:read", "projects:write"])
+    client = WorkspaceClient(daemon.endpoint, alice)
+    health = client.health()
+    handshake = client.handshake("restore-fixture", "1", ["projects:read", "projects:write"])
+    realm = client.get_realm()
+    assert health.status == "ok" and handshake.actor_id == ALICE["actor"]
+    assert handshake.realm_id == realm.realm_id and handshake.schema_digest == health.schema_digest
+    current = client.health()
+    assert current.status == "ok" and current.runtime_instance_id == health.runtime_instance_id
+    assert current.runtime_session_id == health.runtime_session_id and current.schema_digest == health.schema_digest
+    authority = {"actor_id": handshake.actor_id, "realm_id": realm.realm_id,
+                 "runtime_instance_id": health.runtime_instance_id, "runtime_session_id": health.runtime_session_id}
     for key in KEYS[1:]:
-        value.update_app_state(key, {"setting": key}, 0, "alice-" + key, identity=ALICE)
+        if key == "ext.demo":
+            saved = client.update_user_app_state(key, {"setting": key}, 0, "alice-" + key,
+                                                 expected_authority=authority)
+            assert saved.actor_id == ALICE["actor"] and saved.version == 1 and saved.content == {"setting": key}
+        else:
+            value.update_app_state(key, {"setting": key}, 0, "alice-" + key, identity=ALICE)
     value.update_app_state("agent.choices", {"agent": "bob"}, 0, "bob-first", identity=BOB)
     value.select_project("alice", project["id"], scope="user")
     assert value.current_project("alice")["scope"] == "user"
@@ -85,8 +110,9 @@ def backup_restore(value, tmp_path):
 
 
 def test_backup_and_restore_keep_user_state(tmp_path):
-    with closing(service(tmp_path / "realm")) as original:
-        seed_state(original)
+    with disposable_listener(tmp_path) as daemon:
+        original = daemon.service
+        seed_state(original, daemon)
         before = snapshot(original)
         assert before["alice"]["agent.choices"]["version"] == 2
         assert all(before["alice"][key]["version"] == 1 for key in KEYS[1:])
@@ -100,8 +126,9 @@ def test_backup_and_restore_keep_user_state(tmp_path):
 
 
 def test_restored_runtime_replays_old_writes_and_refuses_stale_writers(tmp_path):
-    with closing(service(tmp_path / "realm")) as original:
-        first = seed_state(original)
+    with disposable_listener(tmp_path) as daemon:
+        original = daemon.service
+        first = seed_state(original, daemon)
         before = snapshot(original)
         restored_root = backup_restore(original, tmp_path)
     with closing(RuntimeService(restored_root)) as restored:
@@ -187,8 +214,9 @@ def test_restored_reapproval_replay_does_not_revive_a_later_revocation(tmp_path)
 
 
 def test_user_state_documents_are_in_the_sqlite_backup_not_the_json_export(tmp_path):
-    with closing(service(tmp_path / "realm")) as original:
-        seed_state(original)
+    with disposable_listener(tmp_path) as daemon:
+        original = daemon.service
+        seed_state(original, daemon)
         before = snapshot(original)
         exported = original.export_structured()
         # Plan 35 tracks this gap; a future structured-export change should update this assertion.

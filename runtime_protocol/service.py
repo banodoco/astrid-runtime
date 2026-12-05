@@ -5086,11 +5086,44 @@ class RuntimeService:
             row = self.store.conn.execute("SELECT * FROM user_app_state WHERE actor_id=? AND key=?", (actor, key)).fetchone()
             return self._app_state_resource(key, actor, row)
 
+    def _assert_app_state_authority(self, actor, expected, listener):
+        fields = {"actor_id", "realm_id", "runtime_instance_id", "runtime_session_id"}
+        if (not isinstance(expected, dict) or set(expected) != fields
+                or any(not isinstance(value, str) or not value.strip() for value in expected.values())):
+            raise ValidationError("expected_authority requires exactly four nonempty identity strings")
+
+        # The route supplies its actual server, never a request-supplied
+        # instance. Check ownership here, under the durable mutation fence,
+        # rather than treating an earlier health/handshake as write authority.
+        daemon = getattr(listener, "daemon_runtime", None)
+        instance = getattr(daemon, "startup_identity_instance_id", None)
+        realm = self.store.realm
+        boot = self.store.conn.execute("SELECT boot_id FROM runtime_lifecycle WHERE id=1").fetchone()
+        if (daemon is None or getattr(listener, "runtime", None) is not self
+                or getattr(daemon, "service", None) is not self
+                or not (listener is getattr(daemon, "httpd", None)
+                        or listener is getattr(daemon, "door_httpd", None))
+                or not getattr(listener, "accepting_authenticated_requests", False)
+                or not isinstance(instance, str) or not instance
+                or instance != getattr(daemon, "instance_id", None)
+                or realm is None or realm["id"] != self.realm["id"]
+                or boot is None or boot[0] != self.runtime_session_id
+                or expected != {"actor_id": actor, "realm_id": realm["id"],
+                                "runtime_instance_id": instance,
+                                "runtime_session_id": self.runtime_session_id}):
+            raise ConflictError("app-state authority mismatch",
+                                details={"reason": "app_state_authority_mismatch"})
+
     @_durable_mutation
-    def update_app_state(self, key, content, expected_version, idempotency_key, *, identity):
+    def update_app_state(self, key, content, expected_version, idempotency_key, *,
+                         identity, expected_authority=None, _listener=None):
         actor = self._app_state_target(key, identity)
         if key.startswith(self.GRANT_KEY_PREFIX):
             raise ValidationError("app-state keys starting with 'grants.' belong to the grant ledger")
+        if key.startswith("ext."):
+            self._assert_app_state_authority(actor, expected_authority, _listener)
+        elif expected_authority is not None:
+            raise ValidationError("expected_authority is only for extension app-state")
         require_idempotency_key(idempotency_key)
         if not isinstance(content, dict):
             raise ValidationError("app-state content must be a JSON object")
