@@ -232,17 +232,20 @@ jobs:
           git -C "$ASTRID_CHECKOUT" diff --exit-code HEAD --
           py="$RUNNER_TEMP/p38-03l-venv/bin/python"
           # The verified checkout and pinned venv are used only on this disposable runner.
-          sudo -n -E "$py" - "$REPORT_DIR/root-witness.xml" <<'PY'
+          # The hosted sudo implementation may ignore -E; pass only the verified paths.
+          sudo -n -E "$py" - "$REPORT_DIR/root-witness.xml" "$GITHUB_WORKSPACE" "$ASTRID_CHECKOUT" <<'PY'
           import os
           import sys
           from pathlib import Path
-          import pytest
-          from runtime_protocol import custody_setup, custody_witness, linux_process_binding
-
           print(f"UID={os.getuid()} EUID={os.geteuid()}", flush=True)
           if os.getuid() != 0 or os.geteuid() != 0:
               raise SystemExit("root witness proof requires UID and EUID 0")
-          root = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          root = Path(sys.argv[2]).resolve()
+          if Path.cwd().resolve() != root:
+              raise SystemExit("root proof must run in the verified Runtime checkout")
+          os.environ["ASTRID_CHECKOUT"] = str(Path(sys.argv[3]).resolve())
+          import pytest
+          from runtime_protocol import custody_setup, custody_witness, linux_process_binding
           for module in (custody_setup, custody_witness, linux_process_binding):
               origin = Path(module.__file__).resolve()
               expected = root / "runtime_protocol" / (module.__name__.rsplit(".", 1)[-1] + ".py")
