@@ -7,7 +7,6 @@ import re
 import secrets
 import socket
 import stat
-import struct
 
 from .custody_setup import ContainerProfile, PrivilegedRole, _inspect_profile, _namespace_ids
 
@@ -98,7 +97,9 @@ def _scope(mount_digest):
 
 
 def _peer(connection):
-    return struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    from .linux_process_binding import _peer_credentials
+
+    return _peer_credentials(connection)
 
 
 def _send(connection, obj):
@@ -127,6 +128,8 @@ def _observe(connection):
 
 
 def inspect_container(uid):
+    from .linux_process_binding import _read_boot_id
+
     try:
         address = _directory() / "witness.sock"
         st = address.lstat()
@@ -142,7 +145,7 @@ def inspect_container(uid):
             ns = _namespace_ids(_PROC / "self")
             _require(set(reply) == {"nonce", "uid", "boot", "ns", "binding"} and
                      reply["nonce"] == nonce and type(reply["uid"]) is int and reply["uid"] == uid and
-                     reply["boot"] == (_PROC / "sys/kernel/random/boot_id").read_text().strip() and
+                     reply["boot"] == _read_boot_id(_PROC) and
                      reply["ns"] == list(ns) and _HASH.fullmatch(reply["binding"]))
             return reply["binding"]
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:

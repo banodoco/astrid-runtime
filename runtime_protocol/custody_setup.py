@@ -121,11 +121,9 @@ def _groups(status):
 
 
 def _role(task, pid, tid, status):
-    stat_pid, sep, stat_tail = (task / "stat").read_bytes().rpartition(b")")
-    fields = stat_tail.split()
-    if (not sep or stat_pid.split(b" ", 1)[0] != str(tid).encode()
-            or len(fields) < 20 or not fields[19].isdigit()):
-        raise RuntimeError("cannot verify privileged thread identity")
+    from .linux_process_binding import _read_task_start_ticks
+
+    start_ticks = _read_task_start_ticks(task, tid)
     argv = (task / "cmdline").read_bytes()
     with (task / "exe").open("rb") as stream:
         st = os.fstat(stream.fileno())
@@ -143,7 +141,7 @@ def _role(task, pid, tid, status):
     creds = credential_rows(status)
     if creds != credential_rows((task / "status").read_bytes()):
         raise RuntimeError("privileged credentials changed during observation")
-    return PrivilegedRole(pid, tid, int(fields[19]), st.st_dev, st.st_ino, digest.hexdigest(),
+    return PrivilegedRole(pid, tid, start_ticks, st.st_dev, st.st_ino, digest.hexdigest(),
                           hashlib.sha256(argv).hexdigest(), creds)
 
 
@@ -154,8 +152,10 @@ def _namespace_ids(path):
 def _inspect_profile(uid, profile, *, proc=Path("/proc"), run=Path("/run")):
     if type(uid) is not int or not 0 < uid < 2**32 - 1:
         raise RuntimeError("container custody requires a distinct nonroot workload UID")
+    from .linux_process_binding import _read_boot_id
+
     try:
-        if (uid != profile.uid or (proc / "sys/kernel/random/boot_id").read_text().strip() != profile.boot_id
+        if (uid != profile.uid or _read_boot_id(proc) != profile.boot_id
                 or _namespace_ids(proc / "self") != profile.namespaces
                 or _namespace_ids(proc / "1") != profile.namespaces):
             raise RuntimeError("container privilege observation scope changed")

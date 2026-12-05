@@ -466,9 +466,29 @@ def _proc_root():
     return Path("/proc")
 
 
+def _read_task_start_ticks(task, tid) -> int:
+    """Observe start ticks through the caller's pinned task reference."""
+    stat_pid, sep, stat_tail = (task / "stat").read_bytes().rpartition(b")")
+    fields = stat_tail.split()
+    if (not sep or stat_pid.split(b" ", 1)[0] != str(tid).encode()
+            or len(fields) < 20 or not fields[19].isdigit()):
+        raise RuntimeError("cannot verify privileged thread identity")
+    return int(fields[19])
+
+
+def _read_boot_id(root, *, encoding=None) -> str:
+    """Read boot text from the caller's proc root, without imposing a profile."""
+    return (root / "sys/kernel/random/boot_id").read_text(encoding=encoding).strip()
+
+
+def _peer_credentials(connection):
+    """Observe the entire Linux peer credential tuple in one socket read."""
+    return struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+
+
 def _census_boot(root) -> str:
     import uuid
-    boot = (root / "sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    boot = _read_boot_id(root, encoding="ascii")
     if str(uuid.UUID(boot)) != boot:
         raise ValueError("Linux boot identity is malformed")
     return boot
