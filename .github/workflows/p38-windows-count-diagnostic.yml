@@ -1,0 +1,282 @@
+# One-off Plan 38 Windows handle-count diagnostic. Not the full Windows slice or CI.
+# Do not merge this proof-only branch or infer wider CI/installed qualification.
+name: Plan 38 one-off Windows handle-count diagnostic
+on:
+  push:
+    branches: ['proof/38/windows-count-diagnostic']
+permissions:
+  contents: read
+jobs:
+  windows-count-diagnostic:
+    if: github.repository == 'banodoco/astrid-runtime' && github.event_name == 'push' && github.ref == 'refs/heads/proof/38/windows-count-diagnostic'
+    runs-on: windows-latest
+    env:
+      RUNTIME_SHA: a4f84ccec79d3951ba269554332d9fd7e93876ee
+      RUNTIME_TREE: afed2707c5786e96fda70d35c338cbc4229168c9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RUNTIME_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Restore pip cache (C-08)
+        id: c08-runtime-ci-5
+        uses: actions/cache/restore@v4
+        with:
+          path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
+          key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('**/requirements.txt', 'pyproject.toml') }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Checkout published Agent alongside Runtime
+        shell: bash
+        env:
+          AGENT_SHA: ff40f2c684fc7ce22e42a5cacda5c63a0c8800a9
+        run: |
+          agent_dir="$GITHUB_WORKSPACE/../astrid-agent"
+          git init --quiet "$agent_dir"
+          git -C "$agent_dir" remote add origin https://github.com/banodoco/astrid-agent
+          git -C "$agent_dir" fetch --depth=1 origin "$AGENT_SHA"
+          git -C "$agent_dir" checkout --detach --quiet FETCH_HEAD
+          test "$(git -C "$agent_dir" rev-parse HEAD)" = "$AGENT_SHA"
+      - name: Record effective Runtime and Agent checkouts
+        shell: bash
+        run: |
+          runtime_sha=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)
+          agent_sha=$(git -C "$GITHUB_WORKSPACE/../astrid-agent" rev-parse HEAD)
+          runtime_tree=$(git -C "$GITHUB_WORKSPACE" rev-parse 'HEAD^{tree}')
+          agent_tree=$(git -C "$GITHUB_WORKSPACE/../astrid-agent" rev-parse 'HEAD^{tree}')
+          test "$runtime_sha" = "$RUNTIME_SHA"
+          test "$runtime_tree" = "$RUNTIME_TREE"
+          test "$agent_sha" = "ff40f2c684fc7ce22e42a5cacda5c63a0c8800a9"
+          test "$agent_tree" = "a0058c7a4de65cda912f5877e3d1009215f993fa"
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/proof/38/windows-count-diagnostic
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$GITHUB_SHA" != "$runtime_sha"
+          echo "Workflow SHA: $GITHUB_WORKFLOW_SHA"
+          echo "Workflow event SHA: $GITHUB_SHA"
+          echo "Runtime: $runtime_sha"
+          echo "Runtime tree: $runtime_tree"
+          echo "Agent: $agent_sha"
+          echo "Agent tree: $agent_tree"
+          printf 'Workflow: `%s`\nRuntime: `%s`\nRuntime tree: `%s`\nAgent: `%s`\nAgent tree: `%s`\n' "$GITHUB_WORKFLOW_SHA" "$runtime_sha" "$runtime_tree" "$agent_sha" "$agent_tree" >> "$GITHUB_STEP_SUMMARY"
+      - run: python -m pip install -e '.[test]'
+      - run: python -m pip install -e packages/python
+      - name: Install published Agent from sibling checkout
+        shell: bash
+        run: python -m pip install -e "$GITHUB_WORKSPACE/../astrid-agent"
+      - name: Enforce one implementation of native identity and closure primitives
+        run: python -m pytest -q tests/test_one_implementation.py
+
+      # Preserve the reviewed checkout/guard/identity gates for this diagnostic.
+      - name: Verify Windows proof checkout and record runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_OS -ne 'Windows') { throw 'Windows runner required' }
+          $actual = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:RUNTIME_SHA) { throw 'Runtime checkout differs from the authorized source SHA' }
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          if ($LASTEXITCODE -ne 0 -or $tree -ne $env:RUNTIME_TREE) { throw 'Runtime tree differs from the authorized source tree' }
+          if ($env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF -ne 'refs/heads/proof/38/windows-count-diagnostic') { throw 'Dedicated workflow push ref required' }
+          if (-not $env:GITHUB_WORKFLOW_SHA -or $env:GITHUB_WORKFLOW_SHA -ne $env:GITHUB_SHA) { throw 'Workflow SHA differs from push event SHA' }
+          if ($env:GITHUB_SHA -eq $actual) { throw 'Workflow event SHA must be distinct from checked-out Runtime' }
+          git cat-file -e "$($env:GITHUB_SHA):.github/workflows/p38-windows-count-diagnostic.yml"
+          if ($LASTEXITCODE -ne 0) { throw 'Workflow file absent from the push commit' }
+          $dirty = git status --porcelain --untracked-files=all
+          if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Runtime checkout is not clean before Windows proof' }
+          $agent = (git -C "$env:GITHUB_WORKSPACE/../astrid-agent" rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $agent -ne 'ff40f2c684fc7ce22e42a5cacda5c63a0c8800a9') { throw 'Agent checkout differs from the job pin' }
+          $agentTree = (git -C "$env:GITHUB_WORKSPACE/../astrid-agent" rev-parse 'HEAD^{tree}').Trim()
+          if ($LASTEXITCODE -ne 0 -or $agentTree -ne 'a0058c7a4de65cda912f5877e3d1009215f993fa') { throw 'Agent tree differs from the authorized source tree' }
+          $agentDirty = git -C "$env:GITHUB_WORKSPACE/../astrid-agent" status --porcelain --untracked-files=all
+          if ($LASTEXITCODE -ne 0 -or $agentDirty) { throw 'Agent checkout is not clean before Windows proof' }
+          if (-not $env:ImageOS -or -not $env:ImageVersion) { throw 'GitHub runner image identity is unavailable' }
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/p38-windows-count" | Out-Null
+          $os = Get-CimInstance Win32_OperatingSystem
+          $record = @(
+            "Workflow SHA: $env:GITHUB_WORKFLOW_SHA", "Workflow event SHA: $env:GITHUB_SHA",
+            "Runtime SHA: $actual", "Runtime tree: $tree", "Agent SHA: $agent", "Agent tree: $agentTree", "Event: $env:GITHUB_EVENT_NAME",
+            "Ref: $env:GITHUB_REF", "Run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID",
+            "Job key: $env:GITHUB_JOB", "Runner OS: $env:RUNNER_OS", "Runner architecture: $env:RUNNER_ARCH",
+            "Runner image: $env:ImageOS", "Runner image version: $env:ImageVersion",
+            "Windows: $($os.Caption) $($os.Version) build $($os.BuildNumber)"
+          )
+          $record | Tee-Object -FilePath "$env:RUNNER_TEMP/p38-windows-count/identity.txt"
+          python -c "import sys, platform, importlib.metadata as m, astrid, runtime_protocol; print('Python:', sys.version); print('Platform:', platform.platform()); print('Astrid version:', m.version('astrid')); print('Astrid import:', astrid.__file__); print('Runtime import:', runtime_protocol.__file__); print('pytest:', m.version('pytest')); print('pytest-timeout:', m.version('pytest-timeout'))" | Tee-Object -FilePath "$env:RUNNER_TEMP/p38-windows-count/identity.txt" -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "from pathlib import Path; import os, astrid, runtime_protocol; r=Path(os.environ['GITHUB_WORKSPACE']).resolve(); a=(r.parent/'astrid-agent').resolve(); runtime=Path(runtime_protocol.__file__).resolve(); agent=Path(astrid.__file__).resolve(); print('Runtime origin verified:', runtime); print('Agent origin verified:', agent); raise SystemExit(0 if runtime.is_relative_to(r/'runtime_protocol') and agent.is_relative_to(a/'astrid') else 1)" | Tee-Object -FilePath "$env:RUNNER_TEMP/p38-windows-count/identity.txt" -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Record comparison environment and immutable source hashes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_RUN_ATTEMPT -ne '1') { throw 'Diagnostic is authorized for one attempt only' }
+          $dir = "$env:RUNNER_TEMP/p38-windows-count"
+          $same = $env:ImageOS -eq 'win25-vs2026' -and $env:ImageVersion -eq '20261129.326.1'
+          "Previous image: win25-vs2026 20261129.326.1; same image: $same" | Tee-Object -FilePath "$dir/identity.txt" -Append
+          python -c "import sys, importlib.metadata as m; print('Python executable:',sys.executable); print('Expected prior Python: 3.11.9; actual:',sys.version.split()[0]); print('Expected prior pytest: 9.2.0; actual:',m.version('pytest')); print('Expected prior pytest-timeout: 2.4.0; actual:',m.version('pytest-timeout'))" | Tee-Object -FilePath "$dir/identity.txt" -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip freeze --all | Tee-Object -FilePath "$dir/dependencies.txt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash -Algorithm SHA256 tests/test_windows_process_binding.py, runtime_protocol/windows_handoff.py, runtime_protocol/platform.py | Format-List | Out-String | Tee-Object -FilePath "$dir/source-hashes.txt"
+      - name: A - fresh Python RLock lifetime control
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "$env:RUNNER_TEMP/p38-windows-count"
+          $script = "$dir/rlock-control.py"
+          @'
+          import ctypes
+          from ctypes import wintypes
+          import json
+          import os
+          import sys
+          import threading
+          
+          kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+          kernel.GetCurrentProcess.argtypes = []
+          kernel.GetCurrentProcess.restype = wintypes.HANDLE
+          kernel.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+          kernel.GetProcessHandleCount.restype = wintypes.BOOL
+          
+          def count():
+              value = wintypes.DWORD()
+              if not kernel.GetProcessHandleCount(kernel.GetCurrentProcess(), ctypes.byref(value)):
+                  raise ctypes.WinError(ctypes.get_last_error())
+              return value.value
+          
+          # Warm the binding before sampling. No peer handle, GC forcing, or retries.
+          count()
+          before = count()
+          noop = count()
+          lock = threading.RLock()
+          live = count()
+          del lock
+          deleted = count()
+          print(json.dumps({
+              "pid": os.getpid(),
+              "python": sys.version,
+              "before": before,
+              "noop": noop,
+              "live": live,
+              "deleted": deleted,
+              "noop_delta": noop - before,
+              "live_delta": live - noop,
+              "deleted_delta": deleted - noop,
+          }, sort_keys=True), flush=True)
+          '@ | Set-Content -Encoding utf8NoBOM -Path $script
+          $hash = (Get-FileHash -Algorithm SHA256 $script).Hash.ToLowerInvariant()
+          "RLock harness SHA256: $hash" | Tee-Object -FilePath "$dir/rlock-hash.txt"
+          Write-Host "Command: python $script"
+          python $script | Tee-Object -FilePath "$dir/rlock-result.json"
+          $code = $LASTEXITCODE
+          Write-Host "RLock control exit: $code"
+          if ($code -ne 0) { exit $code }
+      - name: B - collect and run the original exact node in fresh interpreters
+        shell: pwsh
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+          PYTEST_ADDOPTS: ''
+          PYTEST_PLUGINS: ''
+          PYTHONNOUSERSITE: '1'
+          PYTHONPATH: ''
+          PYTHONHOME: ''
+          PYTHONUSERBASE: ''
+          PYTHONOPTIMIZE: ''
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "$env:RUNNER_TEMP/p38-windows-count"
+          $script = "$dir/node-launcher.py"
+          @'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+          
+          report = Path(sys.argv[1])
+          node = "tests/test_windows_process_binding.py::test_windows_native_repeated_retention_and_channel_close_release_handles"
+          common = [sys.executable, "-m", "pytest", "-p", "pytest_timeout",
+                    "-o", "addopts=", "-o", "timeout=600", "-o", "xfail_strict=true"]
+          receipt = {"launcher_pid": os.getpid(), "node": node}
+          
+          def save():
+              (report / "node-processes.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+          
+          def launch(label, args, capture=False):
+              print(f"{label} argv: {json.dumps(args)}", flush=True)
+              print(f"{label} command: {subprocess.list2cmdline(args)}", flush=True)
+              process = subprocess.Popen(args, stdout=subprocess.PIPE if capture else None,
+                                         stderr=subprocess.STDOUT if capture else None,
+                                         text=True, encoding="utf-8" if capture else None,
+                                         errors="replace" if capture else None)
+              receipt[label] = {"pid": process.pid, "argv": args}
+              print(f"{label} PID: {process.pid}", flush=True)
+              save()
+              output, _ = process.communicate()
+              receipt[label]["exit"] = process.returncode
+              save()
+              if capture:
+                  (report / "collection.txt").write_text(output, encoding="utf-8")
+                  print(output, end="", flush=True)
+              return process.returncode, output
+          
+          collect_args = common + ["--collect-only", "-q", "-m", "", node]
+          code, output = launch("collection", collect_args, capture=True)
+          ids = [line.strip() for line in output.splitlines()
+                 if line.startswith("tests/") and "::" in line]
+          receipt["collected_ids"] = ids
+          save()
+          if code != 0 or ids != [node]:
+              raise SystemExit("collection did not produce the one exact requested node")
+          
+          test_args = common + ["-vv", "-rA", "-m", "",
+                                f"--junitxml={report / 'results.xml'}", node]
+          code, _ = launch("test", test_args)
+          # Record the outcome even if pytest failed. Missing/invalid XML fails closed.
+          root = ET.parse(report / "results.xml").getroot()
+          cases = list(root.iter("testcase"))
+          actual = [c.get("classname", "").replace(".", "/") + ".py::" + c.get("name", "")
+                    for c in cases]
+          bad = [x.tag for c in cases for x in c if x.tag in ("failure", "error", "skipped")]
+          receipt["junit_ids"] = actual
+          receipt["junit_nonpassing"] = bad
+          save()
+          print(f"Collected: {len(ids)} JUnit cases: {len(cases)} non-passing: {len(bad)}", flush=True)
+          print(f"Missing IDs: {sorted(set(ids) - set(actual))}", flush=True)
+          print(f"Extra IDs: {sorted(set(actual) - set(ids))}", flush=True)
+          print(f"JUnit statuses: {bad or ['passed']}", flush=True)
+          if actual != [node] or bad or code != 0:
+              raise SystemExit(1)
+          '@ | Set-Content -Encoding utf8NoBOM -Path $script
+          $hash = (Get-FileHash -Algorithm SHA256 $script).Hash.ToLowerInvariant()
+          "Node launcher SHA256: $hash" | Tee-Object -FilePath "$dir/node-launcher-hash.txt"
+          python $script $dir
+          $code = $LASTEXITCODE
+          Write-Host "Isolated node diagnostic exit: $code"
+          if ($code -ne 0) { exit $code }
+      - name: Verify unchanged source trees after diagnostics
+        if: ${{ always() }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $actual = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:RUNTIME_SHA) { throw 'Runtime source changed' }
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          if ($LASTEXITCODE -ne 0 -or $tree -ne $env:RUNTIME_TREE) { throw 'Runtime tree changed' }
+          $dirty = git status --porcelain --untracked-files=all
+          if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Runtime checkout changed during diagnostic' }
+          $agent = (git -C "$env:GITHUB_WORKSPACE/../astrid-agent" rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $agent -ne 'ff40f2c684fc7ce22e42a5cacda5c63a0c8800a9') { throw 'Agent source changed' }
+          $agentDirty = git -C "$env:GITHUB_WORKSPACE/../astrid-agent" status --porcelain --untracked-files=all
+          if ($LASTEXITCODE -ne 0 -or $agentDirty) { throw 'Agent checkout changed during diagnostic' }
+      - name: Preserve diagnostic evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: p38-windows-count-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/p38-windows-count/
+          if-no-files-found: error
