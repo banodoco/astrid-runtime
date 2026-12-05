@@ -15,9 +15,10 @@ jobs:
       RUNTIME_TREE: afed2707c5786e96fda70d35c338cbc4229168c9
       AGENT_SHA: 0e1543e0da2215db9cb3320cfd1083174c3c62a9
       ASTRID_CHECKOUT: ${{ github.workspace }}/../astrid-agent
-      REPORT_DIR: ${{ runner.temp }}/p38-03l-root-proof
       PYTHONNOUSERSITE: "1"
     steps:
+      - name: Set runner-local report directory
+        run: echo "REPORT_DIR=$RUNNER_TEMP/p38-03l-root-proof" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ env.RUNTIME_SHA }}
