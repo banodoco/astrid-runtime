@@ -977,7 +977,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 body_declared = self._header_values("Content-Length") or self._header_values("Transfer-Encoding")
                 if urlsplit(self.path).query or (body_declared and self._raw_body()):
                     raise ProtocolError("selection clear accepts no query parameters or request body")
-                self.runtime.clear_project_selection(identity["actor"])
+                self.runtime.clear_project_selection(identity["actor"], idempotency_key=self._idempotency_key())
                 return self._send(204, body=b"")
             body = self._project_mutation_body()
             if not isinstance(body, dict) or not body.get("project"):

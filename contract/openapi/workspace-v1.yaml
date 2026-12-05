@@ -109,10 +109,11 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
     delete:
       operationId: clearProjectSelection
-      description: Clear the authenticated actor's workspace and user selections together. Requires projects:write. Accepts no query parameters or request body and needs no Idempotency-Key. Repeated clear succeeds; subsequent GET returns the existing no-selection 404. Other actors are unchanged.
+      description: Clear the authenticated actor's workspace and user selections together. Requires projects:write and Idempotency-Key. Accepts no query parameters or request body. Each logical clear uses one actor-scoped key, including an initially empty clear. Replaying that key within 24 hours returns the completed result without clearing a later selection; after expiry it returns 409 without executing again. A new key performs a new clear, after which GET returns the existing no-selection 404. Other actors are unchanged.
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
       responses:
-        '204': { description: Actor's selections cleared, including when none existed }
-        '400': { description: Query parameters or request body are not accepted, content: { application/json: { schema: { $ref: './schemas/common.json#/$defs/Error' } } } }
+        '204': { description: Clear completed or its in-window completion replayed, including when no selection existed }
+        '400': { description: Missing or invalid Idempotency-Key, or unsupported query parameters or request body, content: { application/json: { schema: { $ref: './schemas/common.json#/$defs/Error' } } } }
         '401': { description: Missing or invalid credential or projects:write scope, content: { application/json: { schema: { $ref: './schemas/common.json#/$defs/Error' } } } }
         '409': { $ref: '#/components/responses/Conflict' }
   /v1/preferences/{scope}:
