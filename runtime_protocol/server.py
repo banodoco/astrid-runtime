@@ -965,6 +965,14 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 raise ProtocolError("app-state accepts no query parameters")
             if method == "GET":
                 return self._send(200, self.runtime.get_app_state(path[3], identity=identity))
+            if path[3].startswith("ext."):
+                body = self._strict_json_body("extension app-state mutation")
+                if set(body) != {"content", "expected_version", "expected_authority"}:
+                    raise ProtocolError("extension app-state requires content, expected_version and expected_authority")
+                return self._send(200, self.runtime.update_app_state(
+                    path[3], body["content"], body["expected_version"], self._idempotency_key(),
+                    identity=identity, expected_authority=body["expected_authority"], _listener=self.server,
+                ))
             body = self._project_mutation_body()
             if set(body) != {"content", "expected_version"}:
                 raise ProtocolError("app-state requires only content and expected_version")

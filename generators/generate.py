@@ -263,6 +263,9 @@ def render_typescript_client() -> str:
         if anchor not in source:
             raise SystemExit("TypeScript client is missing the app-state type insertion point")
         source = source.replace(anchor, app_state_types + anchor, 1)
+    authority_type = 'export interface AppStateAuthority { readonly actor_id: string; readonly realm_id: string; readonly runtime_instance_id: string; readonly runtime_session_id: string }\n'
+    if "export interface AppStateAuthority " not in source:
+        source = source.replace("export interface AppStateResource ", authority_type + "export interface AppStateResource ", 1)
     app_state_methods = '''  private appStateResource(value: unknown, key: string): AppStateResource {
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid app-state resource");
     const v = value as Record<string, unknown>;
@@ -274,8 +277,9 @@ def render_typescript_client() -> str:
   async getUserAppState(key: string): Promise<AppStateResource> {
     return this.appStateResource(this.json((await this.request("GET", `/v1/app-state/user/${encodeURIComponent(key)}`)).body), key);
   }
-  async updateUserAppState(key: string, content: Record<string, unknown>, expectedVersion: number, idempotencyKey: string): Promise<AppStateResource> {
-    const value = this.json<Record<string, unknown>>((await this.request("PUT", `/v1/app-state/user/${encodeURIComponent(key)}`, new TextEncoder().encode(JSON.stringify({ content, expected_version: expectedVersion })), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey })).body);
+  async updateUserAppState(key: string, content: Record<string, unknown>, expectedVersion: number, idempotencyKey: string, expectedAuthority?: AppStateAuthority): Promise<AppStateResource> {
+    if (key.startsWith("ext.") !== (expectedAuthority !== undefined)) throw new Error("expected_authority is required for extension app-state and forbidden otherwise");
+    const value = this.json<Record<string, unknown>>((await this.request("PUT", `/v1/app-state/user/${encodeURIComponent(key)}`, new TextEncoder().encode(JSON.stringify({ content, expected_version: expectedVersion, ...(expectedAuthority === undefined ? {} : { expected_authority: expectedAuthority }) })), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey })).body);
     if (!value || typeof value !== "object" || !("data" in value) || value.receipt !== null) throw new Error("invalid app-state mutation: data and null receipt are required");
     return this.appStateResource(value.data, key);
   }
@@ -285,6 +289,14 @@ def render_typescript_client() -> str:
         if anchor not in source:
             raise SystemExit("TypeScript client is missing the handshake insertion point")
         source = source.replace(anchor, app_state_methods + anchor, 1)
+    else:
+        # Replace just the existing PUT method. Other operations (including
+        # grants projected immediately before app-state) retain their positions.
+        mutation = app_state_methods[app_state_methods.index("  async updateUserAppState("):]
+        source, count = re.subn(r"(?ms)^  async updateUserAppState\(.*?^  }\n",
+                                lambda _match: mutation, source)
+        if count != 1:
+            raise SystemExit("TypeScript app-state mutation projection is missing or ambiguous")
     snapshot_method = '  async publishRecoverableSnapshot(attemptId: string, body: RecoverableSnapshotRequest, idempotencyKey: string): Promise<MutationResult<ManagedOutput>> { return this.mutation<ManagedOutput>((await this.request("POST", `/v1/attempts/${encodeURIComponent(attemptId)}/recoverable-snapshots`, new TextEncoder().encode(JSON.stringify(body)), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey })).body) }'
     if "  async publishRecoverableSnapshot(" not in source:
         source = source.replace("  async issueChildAuthority(", snapshot_method + "\n  async issueChildAuthority(", 1)
