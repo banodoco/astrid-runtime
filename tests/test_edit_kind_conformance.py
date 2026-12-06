@@ -391,6 +391,7 @@ def seed_states(tmp_path_factory):
                 assert history["items"][-1]["receipt"]["result"]["canonical_document"] == before
                 states[seed["id"]] = {
                     "root": root, "project": project, "timeline": route.timeline,
+                    "realm_id": route.service.realm["id"], "actor_id": ACTOR,
                     "before": before, "history": history, "old_image": old_image,
                     "new_image": new_image, "seed": seed,
                 }
@@ -409,6 +410,7 @@ def open_seed(seed_states, tmp_path):
         shutil.copytree(state["root"], root)
         route = Route(root, state["project"], state["timeline"])
         opened.append((route, root))
+        assert route.service.realm["id"] == state["realm_id"]
         assert_json_equal(route.document(), state["before"])
         assert route.history() == state["history"]
         return state, route
@@ -645,6 +647,7 @@ def captured_app(seed_states, tmp_path_factory):
     seed_file, captured_file = scratch / "persisted-seeds.json", scratch / "captured-requests.json"
     seed_file.write_text(json.dumps({"schema_version": 1, "seeds": [
         {"id": seed["id"], "corpus_sha256": seed["sha256"], "before": seed_states[seed["id"]]["before"],
+         "realm_id": seed_states[seed["id"]]["realm_id"], "actor_id": seed_states[seed["id"]]["actor_id"],
          "head": seed_states[seed["id"]]["history"]["head"], "history": seed_states[seed["id"]]["history"]}
         for seed in SEEDS
     ]}), encoding="utf-8")
