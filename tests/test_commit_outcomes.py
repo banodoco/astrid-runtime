@@ -531,3 +531,94 @@ def test_conflict_naming_a_stale_current_head_is_not_moved(realm):
     status, wire = error_reply(caught.value)
     assert status == 409 and wire["details"]["current"] == between
     assert "outcome" not in wire["details"]
+
+
+@pytest.mark.parametrize("completion", ["returned", "raised"])
+@pytest.mark.parametrize("claim", ["valid", "fabricated_current", "foreign_base",
+                                   "missing_base", "same_head", "lookup_failed"])
+def test_pretyped_provider_movement_requires_verified_heads(realm, monkeypatch, completion, claim):
+    import copy
+
+    from runtime_protocol.errors import RuntimeErrorBase
+    from runtime_protocol.timeline_commit import CommitRejected
+    from test_timeline_commit_acceptance import context, counts
+
+    service, commits, project, head, _ = realm
+    provider = _TwoWriterProvider()
+    service.register_timeline_commit_provider(provider)
+    accepted = _commit(service, project, context(service, project, head, "typed-a")["request"], "typed-a")
+    assert accepted["receipt"] is not None
+    moved = commits.head(project, "main")
+    assert moved != head
+    stale = context(service, project, head, "typed-b")["request"]
+    before = counts(service)
+    original = provider.commit
+    raw, reads = [], []
+
+    def fail_lookup(*args, **kwargs):
+        reads.append((args, kwargs))
+        raise OSError("authoritative head lookup failed")
+
+    with monkeypatch.context() as patch:
+        def pretyped(request_context, port):
+            result = original(request_context, port)
+            details = result["details"]
+            details["outcome"] = "moved"
+            if claim == "fabricated_current":
+                details["current"] = {"revision_id": "forged-r", "publication_id": "forged-p"}
+            elif claim == "foreign_base":
+                details["base"] = {"revision_id": "foreign-r", "publication_id": "foreign-p"}
+            elif claim == "missing_base":
+                details.pop("base")
+            elif claim == "same_head":
+                details["current"] = copy.deepcopy(details["base"])
+            elif claim == "lookup_failed":
+                patch.setattr(commits, "head", fail_lookup)
+            raw.append(copy.deepcopy(details))
+            if completion == "raised":
+                raise CommitRejected(result)
+            return result
+
+        patch.setattr(provider, "commit", pretyped)
+        with pytest.raises(RuntimeErrorBase) as caught:
+            _commit(service, project, stale, "typed-b")
+        assert caught.value.status == 409
+        status, wire = error_reply(caught.value)
+        assert status == 409 and wire["code"] == "conflict"
+        assert set(wire) == {"code", "message", "details", "request_id"}
+        assert len(raw) == 1
+        if claim == "valid":
+            assert wire["details"] == raw[0]
+            assert wire["details"]["outcome"] == "moved"
+        else:
+            assert "outcome" not in wire["details"]
+            assert wire["details"]["provider_details"] == raw[0]
+        if claim == "lookup_failed":
+            assert reads
+
+    assert commits.head(project, "main") == moved
+    assert counts(service) == before
+    assert provider.calls == ["typed-a", "typed-b"]
+    # Reconciliation of the previously accepted winner is still authoritative.
+    assert _commit(service, project, context(service, project, head, "typed-a")["request"], "typed-a")["receipt"] == accepted["receipt"]
+    assert provider.calls == ["typed-a", "typed-b"]
+
+
+@pytest.mark.parametrize("outcome", ["moved", "refused"])
+def test_transport_failure_cannot_claim_terminal_outcome(outcome):
+    from runtime_protocol.errors import RuntimeErrorBase
+
+    base = {"revision_id": "r0", "publication_id": "p0"}
+    current = {"revision_id": "r1", "publication_id": "p1"}
+    details = {"outcome": outcome, "status": "conflict" if outcome == "moved" else "refused",
+               "base": base, "current": current}
+    error = RuntimeErrorBase("contradictory transport failure", details=details)
+    error.status, error.code = 503, "internal_error"
+    # Even a verified head cannot turn a transport failure into movement.
+    error.verified_move = True
+    status, wire = error_reply(error)
+    assert status == 503
+    assert set(wire) == {"code", "message", "details", "request_id"}
+    assert "outcome" not in wire["details"]
+    assert wire["details"]["provider_details"] == details
+    assert error.details == details

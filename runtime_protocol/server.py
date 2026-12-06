@@ -718,7 +718,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         if details.get("status") == "conflict":
             # Movement is reported only when the service matched the conflict's
             # heads to this request's base and the authoritative current head.
-            return "moved" if verified_move is True else None
+            return "moved" if status == 409 and verified_move is True else None
         if details.get("status") in ("invalid", "refused") or status in (400, 404, 410, 413, 422):
             return "refused"
         return None
@@ -727,9 +727,17 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         if not self._is_commit_or_import_error():
             return payload
         details = payload.get("details")
-        # Do not reinterpret a provider's existing typed outcome before RS1,
-        # including one that disagrees with other reply fields.
         if isinstance(details, dict) and "outcome" in details:
+            claimed = details["outcome"]
+            # A provider's typed movement is not authority. The service must
+            # have matched both heads to this request and the current store.
+            # Contradictory transport failures cannot settle request custody.
+            if ((claimed == "moved" and self._commit_import_outcome(
+                    status, details, verified_move=verified_move) != "moved")
+                    or (claimed == "refused" and (status >= 500 or status in (401, 408, 429)))):
+                payload["details"] = {key: value for key, value in details.items()
+                                      if key != "outcome"}
+                payload["details"]["provider_details"] = details
             return payload
         # A non-object legacy detail cannot safely gain a details.outcome.
         if details is not None and not isinstance(details, dict):
