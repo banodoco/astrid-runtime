@@ -44,7 +44,7 @@ def covers_frame(clip, track, config):
     Declared picture lanes explicitly opt custom renderers into this check.
     Aggregate child picture presence (picture_clip) remains independent.
     """
-    if track.get("kind") != "visual" or track.get("role") == "source":
+    if track.get("kind") != "visual" or track.get("status") == "reference":
         return False
     policy = (config.get("app") or {}).get("visualSeamContract") or {}
     declared = policy.get("pictureTracks")
@@ -79,7 +79,7 @@ def picture_clip(clip, track):
     element = clip.get("elementRef")
     if (kind in AUXILIARY or kind == "audio"
             or isinstance(element, dict) and element.get("kind") in ("effect", "animation", "transition")
-            or track.get("kind") == "audio" or track.get("role") == "source"):
+            or track.get("kind") == "audio" or track.get("status") == "reference"):
         return False
     return kind in PICTURE or track.get("kind") == "visual"
 
@@ -409,7 +409,7 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
             )
 
         extent = max((child_end(c) for c in clips
-                      if active(c) and child_tracks.get(c.get("track", o["track"]), {}).get("role") != "source"),
+                      if active(c) and child_tracks.get(c.get("track", o["track"]), {}).get("status") != "reference"),
                      default=fallback_duration)
         extent = math.ceil(extent * 1000 - 1e-6) / 1000
         end = min(offset + extent, next_start.get(o["occurrence_id"], offset + extent))

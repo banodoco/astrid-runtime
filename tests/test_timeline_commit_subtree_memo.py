@@ -202,7 +202,7 @@ def _four_targets():
     parent["config"]["clips"] = [_clip()]
     parent["config"]["tracks"] = [
         {"id": "picture", "kind": "visual", "label": "Picture",
-         "role": "output", "volume": 1}
+         "status": "output", "volume": 1}
     ]
     read = _read()
     # AgentRead reaches the edit-command AgentState and recursive JSON;

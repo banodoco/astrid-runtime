@@ -3639,6 +3639,10 @@
             "meta": {
               "$ref": "timeline-config.schema.json#/definitions/Meta"
             },
+            "role": false,
+            "status": {
+              "$ref": "timeline-config.schema.json#/definitions/TimelineStatus"
+            },
             "track": {
               "$ref": "timeline-config.schema.json#/definitions/TimelineClip/properties/track"
             }
@@ -3771,8 +3775,9 @@
             "meta": {
               "$ref": "timeline-config.schema.json#/definitions/Meta"
             },
-            "role": {
-              "$ref": "timeline-config.schema.json#/properties/tracks/items/properties/role"
+            "role": false,
+            "status": {
+              "$ref": "timeline-config.schema.json#/definitions/TimelineStatus"
             },
             "volume": {
               "anyOf": [
@@ -6256,6 +6261,9 @@
             "speed": {
               "type": "number"
             },
+            "status": {
+              "$ref": "#/definitions/TimelineStatus"
+            },
             "text": {
               "additionalProperties": false,
               "properties": {
@@ -6390,6 +6398,25 @@
             "file"
           ],
           "type": "object"
+        },
+        "TimelineStatus": {
+          "anyOf": [
+            {
+              "enum": [
+                "output",
+                "reference",
+                "previs",
+                "guide",
+                "draft"
+              ],
+              "type": "string"
+            },
+            {
+              "pattern": "^x-[a-z0-9][a-z0-9-]*$",
+              "type": "string"
+            }
+          ],
+          "description": "Open timeline status: a built-in status or an x- prefixed custom status. No default; an absent status inherits."
         }
       },
       "properties": {
@@ -6518,16 +6545,11 @@
               "opacity": {
                 "type": "number"
               },
-              "role": {
-                "default": "output",
-                "enum": [
-                  "output",
-                  "source"
-                ],
-                "type": "string"
-              },
               "scale": {
                 "type": "number"
+              },
+              "status": {
+                "$ref": "#/definitions/TimelineStatus"
               },
               "volume": {
                 "type": "number"

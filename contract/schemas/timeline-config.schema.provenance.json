@@ -5,14 +5,22 @@
   "source_commit": "242f9c4306bf3b501222cb041a9eb246ef47bc85",
   "source_tree": "75a5a697f630affee40632e500b3f5b704a9b834",
   "source_artifact": "python/banodoco_timeline_schema/timeline.schema.json",
-  "sha256": "599f6fc2ff76a3385f99427f5861a81f3eb1b5c4232a5017fc143f0a154741cf",
+  "sha256": "e2a9e2704f6966d050bd17f650b3e48059af6c410e0cd4d2ff65ba43bada5f2c",
   "base_sha256": "f52b82024ecd44a5e6c9c68d5cb326d50d70efe9aaad6f8ac6352ea1c87b97b1",
-  "role_extension": {
-    "property": "TimelineConfig.tracks[].role",
-    "values": [
-      "output",
-      "source"
+  "status_extension": {
+    "properties": [
+      "TimelineConfig.tracks[].status",
+      "TimelineConfig.clips[].status"
     ],
+    "builtin_values": [
+      "output",
+      "reference",
+      "previs",
+      "guide",
+      "draft"
+    ],
+    "custom_pattern": "^x-[a-z0-9][a-z0-9-]*$",
+    "replaces": "TimelineConfig.tracks[].role (removed without alias)",
     "source_commit": "3bd1d019715de79cd54aa208cf26de10427c29d5",
     "source_artifact": "vendor/timeline-schema/python/banodoco_timeline_schema/timeline.schema.json",
     "source_artifact_sha256": "f52b82024ecd44a5e6c9c68d5cb326d50d70efe9aaad6f8ac6352ea1c87b97b1"

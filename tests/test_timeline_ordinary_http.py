@@ -186,7 +186,7 @@ def test_ordinary_http_empty_bootstrap_must_be_reachable(
             assert history["items"][-1]["records"]["commands"][0]["command"] == command
             return document
 
-        track = {"id": "picture", "kind": "visual", "role": "output", "opaque": [None, False]}
+        track = {"id": "picture", "kind": "visual", "status": "output", "opaque": [None, False]}
         tracked = commit(capture_track_create(bundle, "parent", track), "track-create")
         assert tracked["parent_revision"]["payload"]["config"]["tracks"] == [track]
         row = {"id": "title", "clipType": "text", "track": "picture", "at": 0, "hold": 4,

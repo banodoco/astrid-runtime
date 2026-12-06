@@ -399,8 +399,8 @@ def test_saved_source_tracks_remain_authored_but_are_removed_from_render_project
     )["data"]
     publication = _publication(f)
     authored_tracks = copy.deepcopy(publication["parent_composition"]["config"]["tracks"])
-    authored_tracks[0]["role"] = "output"
-    authored_tracks.append({"id": "source", "kind": "visual", "label": "References", "role": "source"})
+    authored_tracks[0]["status"] = "output"
+    authored_tracks.append({"id": "source", "kind": "visual", "label": "References", "status": "reference"})
     publication["parent_composition"]["config"]["tracks"] = authored_tracks
     source_clip = {
         "id": "reference-image", "clipType": "media", "at": 0, "from": 0,
@@ -436,7 +436,7 @@ def test_saved_source_tracks_remain_authored_but_are_removed_from_render_project
     render_spec = admitted["task"]["spec"]
     snapshot = _snapshot(service, render_spec)
     assert render_spec["spec"]["timeline_snapshot_ref"]["digest"] in render_spec["input_object_ids"]
-    assert snapshot["config"]["tracks"] == [track for track in authored_tracks if track.get("role") != "source"]
+    assert snapshot["config"]["tracks"] == [track for track in authored_tracks if track.get("status") != "reference"]
     assert [clip["id"] for clip in snapshot["config"]["clips"]] == [
         "scene-a", "scene-b", "music", "legacy-untracked",
     ]
@@ -453,7 +453,7 @@ def test_nonempty_source_only_timeline_cannot_be_admitted_for_render(canonical_s
     body["parent_composition"]["occurrences"] = []
     body["dependency_manifest"] = {"media": []}
     body["parent_composition"]["config"] = {
-        "tracks": [{"id": "source", "kind": "visual", "label": "Source", "role": "source"}],
+        "tracks": [{"id": "source", "kind": "visual", "label": "Source", "status": "reference"}],
     }
     body["parent_composition"]["registry"] = {"assets": {}}
     body["parent_composition"]["clips"] = [{

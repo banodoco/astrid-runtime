@@ -852,7 +852,7 @@ def test_visual_picture_lane_never_counts_auxiliary_or_inactive_content(change):
 
 
 @pytest.mark.parametrize("track", [{"id": "plate", "kind": "audio"},
-                                   {"id": "plate", "kind": "visual", "role": "source"}])
+                                   {"id": "plate", "kind": "visual", "status": "reference"}])
 def test_declared_custom_picture_requires_a_visual_output_lane(track):
     parent, shots, internal = _custom_picture_closure()
     parent["config"]["app"] = {"visualSeamContract": {"continuityTracks": ["v"]}}
@@ -879,7 +879,7 @@ def test_source_only_child_tail_does_not_extend_rendered_picture_coverage():
     parent, shots, internal = _custom_picture_closure()
     parent["config"]["app"] = {"visualSeamContract": {"continuityTracks": ["v"]}}
     child = internal["ir-1"]["payload"]
-    child["tracks"].append({"id": "reference", "kind": "visual", "role": "source"})
+    child["tracks"].append({"id": "reference", "kind": "visual", "status": "reference"})
     child["clips"].append({"id": "unused-reference", "clipType": "media", "asset": "picture", "track": "reference", "at": 10, "hold": 5})
     report, metadata = admit_closure(parent, shots, internal, timeline_id="main")
     assert not report["blocked"]

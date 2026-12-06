@@ -28,6 +28,7 @@ from . import cancellation
 from .errors import CapabilityUnavailableError, ConflictError, IntegrityDeadlineExceeded, InvalidRequestError, LeaseError, NotFoundError, OwnerBusyError, RealmAdmissionError, ValidationError
 from .canonical_schema import CANONICAL_FORMAT_ID, CANONICAL_SCHEMA_SQL
 from .cas import ContentAddressedStore
+from .timeline_status import validate_row_status
 from .dirfd import remove_tree_at, open_directory_chain
 from .snapshot_refs import check_working_copy_base, parent_revision_row, prepare_snapshot, publish_snapshot, rewrite_spec_snapshots, source_kind_of, validate_capture_scope, working_copy_binding
 from .sqlite_uri import sqlite_file_uri
@@ -2315,13 +2316,8 @@ class RealmStore:
             for track in tracks:
                 if not isinstance(track, dict):
                     continue
-                role = track.get("role")
-                if "role" in track and role not in ("output", "source"):
-                    raise ValidationError(
-                        "timeline track role must be 'output' or 'source'",
-                        details={"track_id": track.get("id"), "role": role},
-                    )
-                if role == "source" and isinstance(track.get("id"), str):
+                validate_row_status(track, "track")
+                if track.get("status") == "reference" and isinstance(track.get("id"), str):
                     source_track_ids.add(track["id"])
 
         authored_clips = config.get("clips", []) if isinstance(config, dict) else []
@@ -2346,7 +2342,7 @@ class RealmStore:
         if isinstance(tracks, list):
             projected_config["tracks"] = [
                 track for track in tracks
-                if not (isinstance(track, dict) and track.get("role") == "source")
+                if not (isinstance(track, dict) and track.get("status") == "reference")
             ]
         if isinstance(authored_clips, list):
             projected_config["clips"] = output_clips
