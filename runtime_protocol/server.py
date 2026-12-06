@@ -520,7 +520,8 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 body, sort_keys=True, separators=(",", ":"), ensure_ascii=True
             ).encode("utf-8")))
         if body.get("project_id") != project_id or body.get("timeline_id") != timeline_id:
-            raise ConflictError("commit project/timeline identity does not match the route")
+            raise ConflictError("commit project/timeline identity does not match the route",
+                                details={"outcome": "refused"})
         key = self._commit_idempotency_key()
         commit = getattr(self.runtime, "commit_timeline", None)
         if not callable(commit):
@@ -684,6 +685,61 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 and len(path) == 6 and path[:2] == ["v1", "projects"]
                 and path[3] == "timelines" and path[5] in ("commits", "verified-head"))
 
+    def _is_commit_or_import_error(self):
+        return self._commit_or_import_path(getattr(self, "command", None), getattr(self, "path", ""))
+
+    @staticmethod
+    def _commit_or_import_path(command, raw_path):
+        path = [unquote(x) for x in urlsplit(raw_path).path.split("/") if x]
+        if command != "POST" or path[:2] != ["v1", "projects"]:
+            return False
+        return ((len(path) == 4 and path[3] == "media-imports")
+                or (len(path) == 6 and path[3] == "timelines" and path[5] == "commit")
+                or (len(path) == 8 and path[3] == "timelines"
+                    and path[5] == "composition-revisions" and path[7] == "restore"))
+
+    @staticmethod
+    def _commit_import_outcome(status, details, *, verified_move=False):
+        """Classify supported replies; None preserves an unresolved legacy shape."""
+        if status in (403, 408, 429):
+            return None
+        details = details if isinstance(details, dict) else {}
+        reason = details.get("reason")
+        if status >= 500 or status == 401 or reason in (
+                "head_busy", "runtime_unavailable", "dependency_unavailable"):
+            return "unavailable"
+        # R17 has no trusted authored-guard provenance. A provider cannot make
+        # same-head dependency_changed terminal by relabelling it as refused
+        # or invalid; only a genuine, attributable conflict can mean movement.
+        if reason == "dependency_changed" and details.get("status") != "conflict":
+            return None
+        if reason == "idempotency_mismatch":
+            return "refused"
+        if details.get("status") == "conflict":
+            # Movement is reported only when the service matched the conflict's
+            # heads to this request's base and the authoritative current head.
+            return "moved" if verified_move is True else None
+        if details.get("status") in ("invalid", "refused") or status in (400, 404, 410, 413, 422):
+            return "refused"
+        return None
+
+    def _add_commit_import_outcome(self, payload, status, *, verified_move=False):
+        if not self._is_commit_or_import_error():
+            return payload
+        details = payload.get("details")
+        # Do not reinterpret a provider's existing typed outcome before RS1,
+        # including one that disagrees with other reply fields.
+        if isinstance(details, dict) and "outcome" in details:
+            return payload
+        # A non-object legacy detail cannot safely gain a details.outcome.
+        if details is not None and not isinstance(details, dict):
+            return payload
+        outcome = self._commit_import_outcome(status, details, verified_move=verified_move)
+        if outcome is None:
+            return payload
+        payload["details"] = {**(details or {}), "outcome": outcome}
+        return payload
+
     def _error(self, exc):
         commits = getattr(self.runtime, "_timeline_commit_store", None)
         if commits is not None:
@@ -691,14 +747,16 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         if isinstance(exc, RuntimeErrorBase):
             payload = exc.as_dict()
             payload["request_id"] = self._request_id()
-            self._send(exc.status, error=payload)
+            self._send(exc.status, error=self._add_commit_import_outcome(
+                payload, exc.status, verified_move=getattr(exc, "verified_move", False)))
         else:
             request_id = self._request_id()
             # The client sees only the request id; the log keeps the cause.
             route = urlsplit(getattr(self, "path", "")).path
             print(f"Runtime internal error (request {request_id}, {getattr(self, 'command', '?')} {route}):\n"
                   + "".join(traceback.format_exception(exc)), file=sys.stderr, flush=True)
-            self._send(500, error={"code": "internal_error", "message": "internal runtime error", "request_id": request_id})
+            payload = {"code": "internal_error", "message": "internal runtime error", "request_id": request_id}
+            self._send(500, error=self._add_commit_import_outcome(payload, 500))
 
     def _is_health_probe(self):
         """Health is a liveness read on its own snapshot, never behind the writer."""
