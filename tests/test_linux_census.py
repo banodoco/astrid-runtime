@@ -768,3 +768,69 @@ def test_departed_topology_is_not_a_fallback_for_present_unknown_or_unrequested_
     assert result.status == "partial" and 21 in result.unknown
     assert result.live == {20: root[0]} and not result.exited
     assert 21 not in result.topology
+
+
+@requires_linux_procfs_census
+@pytest.mark.parametrize("reader", ["record", "topology"])
+@pytest.mark.parametrize("partial", [False, True])
+def test_departure_reader_distinguishes_unobserved_missing_from_interrupted_stat(
+        monkeypatch, tmp_path, reader, partial):
+    (tmp_path / "21").mkdir()
+    missing = FileNotFoundError("gone")
+    # The first stat may have been a contradictory incarnation or topology.
+    # A missing second read must not disguise that observation as no read.
+    changed = ("110", 20, 99, 99, "live")
+    samples = iter([changed, missing] if partial else [missing])
+
+    def stat_sample(directory, pid):
+        value = next(samples)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(linux, "_read_census_stat", stat_sample)
+    monkeypatch.setattr(linux, "_read_census_uid", lambda directory: 501)
+    if reader == "record":
+        if partial:
+            with pytest.raises(linux._CensusRecordInterrupted, match="interrupted after stat"):
+                linux._read_census_record(tmp_path, 21, None)
+        else:
+            assert linux._read_census_record(tmp_path, 21, None) is None
+    elif partial:
+        with pytest.raises(OSError, match="interrupted after stat") as raised:
+            linux._read_census_topology(tmp_path, 21)
+        assert not isinstance(raised.value, FileNotFoundError)
+    else:
+        with pytest.raises(FileNotFoundError):
+            linux._read_census_topology(tmp_path, 21)
+
+
+@pytest.mark.parametrize("reader", ["record", "topology"])
+def test_departed_row_refuses_an_interrupted_revalidation(monkeypatch, reader):
+    root = _record(20, 0, 100)
+    row = _record(21, 20, 90)
+    sample = ("90", 20, 20, 20, "live")
+    records = [row, row]
+    topology = [sample, FileNotFoundError("gone")]
+    if reader == "record":
+        records[1] = linux._CensusRecordInterrupted("interrupted after stat")
+    else:
+        topology[1] = OSError("interrupted after stat")
+    _census_fixture(monkeypatch, {20: [root, root], 21: records}, final_pids={20})
+    _topology_fixture(monkeypatch, {20: [("100", 0, 20, 20, "live")] * 2, 21: topology})
+    monkeypatch.setattr(linux, "_read_observation_clock", lambda root: _clock())
+    result = process_binding.census(include_topology=True)
+    assert result.status == "partial" and result.failure
+    assert result.unknown == {21: "process disappeared during census"}
+    assert result.live == {20: root[0]} and not result.exited
+    assert 21 not in result.topology
+
+
+def test_interrupted_record_preserves_non_census_missing_contract(monkeypatch):
+    def interrupted(*args):
+        raise linux._CensusRecordInterrupted("interrupted after stat")
+
+    monkeypatch.setattr(linux, "_read_census_record", interrupted)
+    monkeypatch.setattr(linux, "_census_boot", lambda root: BOOT)
+    assert linux.birth_ticks(21) is None
+    assert linux.zombie_birth(21) is None

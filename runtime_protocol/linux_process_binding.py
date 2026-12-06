@@ -551,6 +551,10 @@ def _read_census_uid(directory: int) -> int:
         raise _CensusIdentityUnavailable("Linux effective UID observation unavailable") from exc
 
 
+class _CensusRecordInterrupted(OSError):
+    """A missing read after stat evidence, not an unobserved disappearance."""
+
+
 def _read_census_record(root, pid: int, boot: str | None):
     """Bracket a single incarnation and topology using its proc directory fd."""
     import os
@@ -562,6 +566,7 @@ def _read_census_record(root, pid: int, boot: str | None):
     except (FileNotFoundError, ProcessLookupError):
         return None
     try:
+        first = None
         try:
             first = _read_census_stat(directory, pid)
             # Nondumpable processes may have root-owned proc directories even
@@ -584,7 +589,12 @@ def _read_census_record(root, pid: int, boot: str | None):
             # group/session/incarnation between the two topology samples.
             exc.stat_observations = (first,)
             raise
-        except (FileNotFoundError, ProcessLookupError):
+        except (FileNotFoundError, ProcessLookupError) as exc:
+            if first is not None:
+                # A partially read replacement or changed topology cannot
+                # be discarded as an ordinary missing row by the census.
+                raise _CensusRecordInterrupted(
+                    "Linux process record interrupted after stat observation") from exc
             return None
         if first != second or second_uid != uid:
             raise OSError("Linux process incarnation, effective UID or topology changed during observation")
@@ -709,7 +719,12 @@ def _read_census_topology(root, pid):
                         | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
         first = _read_census_stat(directory, pid)
-        second = _read_census_stat(directory, pid)
+        try:
+            second = _read_census_stat(directory, pid)
+        except (FileNotFoundError, ProcessLookupError) as exc:
+            # The first stat may itself have contradicted retained evidence.
+            # Do not let a missing second read conceal that observation.
+            raise OSError("Linux process topology interrupted after stat observation") from exc
         if first != second or second[4] == "dying":
             raise OSError("Linux process topology unavailable or changed")
         return second
@@ -729,8 +744,8 @@ def census(*, include_topology=False) -> LinuxCensus:
     Disappeared rows stay unknown. Corroborated topology observed before
     disappearance may be retained as negative-only evidence, never as a
     live identity or new exit witness. Opaque or contradictory observations
-    still block exclusion. For age comparisons, topology_clock must be nonmissing and
-    equal to clock provenance retained at each original bound birth read,
+    still block exclusion. For age comparisons, topology_clock must be
+    nonmissing and equal to clock provenance retained at each original bound birth read,
     with an explicitly verified zero boottime offset at both endpoints.
     Nonzero or missing offset leaves topology descriptive only. Boot/PID
     scope alone does not establish a common reader clock. Current ancestry
@@ -930,7 +945,10 @@ def zombie_birth(pid: int) -> str | None:
         boot = _census_boot(root)
     except (ValueError, UnicodeError) as exc:
         raise OSError("Linux boot identity unavailable") from exc
-    record = _read_census_record(root, pid, boot)
+    try:
+        record = _read_census_record(root, pid, boot)
+    except _CensusRecordInterrupted:
+        return None  # Preserve the non-census reader's missing-read contract.
     if record is not None and record[1] == "exited":
         return record[0]["birth_id"]
     return None
@@ -942,7 +960,10 @@ def birth_ticks(pid: int) -> str | None:
     No boot or namespace is inferred from these ticks; never use them to
     promote an old journal or numeric PID to native authority.
     """
-    record = _read_census_record(_proc_root(), pid, None)
+    try:
+        record = _read_census_record(_proc_root(), pid, None)
+    except _CensusRecordInterrupted:
+        return None  # Preserve the non-census reader's missing-read contract.
     return record[2] if record is not None and record[1] == "live" else None
 
 
