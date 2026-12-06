@@ -1,0 +1,539 @@
+{
+  "schema_version": 1,
+  "kind": "cc13-bound-request-recipes",
+  "description": "Literal request templates; runtime bindings come only from the actual admitted seed and App outbound request. This file is not a recorded acceptance or a captured wire artifact.",
+  "seeds": [
+    {
+      "id": "film-300",
+      "sha256": "0f3693f6f69ad6226d2bbad65625b24a7f287dac7fd73072eb5e7c45048ac720",
+      "parent_clips": 300,
+      "child_clips": 14,
+      "shots": 7,
+      "audio_sources": 207
+    },
+    {
+      "id": "large-shots-616",
+      "sha256": "25c2065848ae49130ae44f9d16d24da5bacd7ad49e509bce2e11febc0c660f94",
+      "parent_clips": 616,
+      "child_clips": 188,
+      "shots": 49,
+      "audio_sources": 428
+    }
+  ],
+  "app": [
+    {
+      "id": "parent-delete",
+      "target": "parent-001",
+      "request": {
+        "api_version": 1,
+        "project_id": {
+          "$bind": "project_id"
+        },
+        "timeline_id": {
+          "$bind": "timeline_id"
+        },
+        "base_revision_id": {
+          "$bind": "revision_id"
+        },
+        "base_publication_id": {
+          "$bind": "publication_id"
+        },
+        "commands": [
+          {
+            "schema_version": 1,
+            "op": "doc.patch",
+            "version": "1",
+            "select": null,
+            "args": {
+              "changes": [
+                {
+                  "op": "list.remove",
+                  "ref": "parent",
+                  "path": [
+                    "clips"
+                  ],
+                  "id": "parent-001",
+                  "before": {
+                    "state": "present",
+                    "value": {
+                      "$bind": "deleted_row"
+                    }
+                  },
+                  "order_before": {
+                    "$bind": "clip_order"
+                  }
+                }
+              ]
+            },
+            "created": []
+          }
+        ],
+        "source": {
+          "via": "app"
+        },
+        "label": "Edit timeline",
+        "dry_run": false,
+        "steps": [
+          {
+            "id": {
+              "$bind": "step_id"
+            },
+            "label": "Edit timeline",
+            "intent": "Save local editor changes",
+            "tags": [],
+            "command_ordinals": [
+              0
+            ],
+            "patch": [
+              {
+                "op": "list.remove",
+                "ref": "parent",
+                "path": [
+                  "clips"
+                ],
+                "id": "parent-001",
+                "before": {
+                  "state": "present",
+                  "value": {
+                    "$bind": "deleted_row"
+                  }
+                },
+                "order_before": {
+                  "$bind": "clip_order"
+                }
+              }
+            ]
+          }
+        ],
+        "merge": "atomic"
+      }
+    }
+  ],
+  "agent": [
+    {
+      "id": "parent-delete-native",
+      "command": {
+        "schema_version": 1,
+        "op": "clip.delete",
+        "version": "1",
+        "select": "parent/clip:parent-001",
+        "args": {}
+      },
+      "oracle": "parent-delete"
+    },
+    {
+      "id": "parent-move-native",
+      "command": {
+        "schema_version": 1,
+        "op": "clip.move",
+        "version": "1",
+        "select": "parent/clip:parent-001",
+        "args": {
+          "on": 2000
+        }
+      },
+      "oracle": "move"
+    },
+    {
+      "id": "parent-trim-native",
+      "command": {
+        "schema_version": 1,
+        "op": "clip.trim",
+        "version": "1",
+        "select": {
+          "$bind": "video_target"
+        },
+        "args": {
+          "in_s": 0.25,
+          "out_s": 0.75
+        }
+      },
+      "oracle": "trim"
+    },
+    {
+      "id": "parent-split-native",
+      "command": {
+        "schema_version": 1,
+        "op": "clip.split",
+        "version": "1",
+        "select": "parent/clip:parent-001",
+        "args": {
+          "on": 2.5,
+          "right_id": "cc13-split-right"
+        }
+      },
+      "oracle": "split"
+    },
+    {
+      "id": "parent-field-native",
+      "command": {
+        "schema_version": 1,
+        "op": "clip.set",
+        "version": "1",
+        "select": "parent/clip:parent-001",
+        "args": {
+          "values": {
+            "hold": 0.5
+          },
+          "clear": []
+        }
+      },
+      "oracle": "scalar"
+    },
+    {
+      "id": "parent-text-params-native",
+      "command": {
+        "schema_version": 1,
+        "op": "clip.set-params",
+        "version": "1",
+        "select": "parent/clip:parent-002",
+        "args": {
+          "values": {
+            "content": "CC13 after"
+          },
+          "clear": []
+        }
+      },
+      "oracle": "params"
+    },
+    {
+      "id": "parent-text-add-native",
+      "command": {
+        "schema_version": 1,
+        "op": "clip.add",
+        "version": "1",
+        "select": "parent",
+        "args": {
+          "row": {
+            "id": "cc13-new-text",
+            "clipType": "text-card",
+            "track": "overlay",
+            "at": 2000,
+            "hold": 1,
+            "params": {
+              "content": "CC13 new"
+            }
+          }
+        }
+      },
+      "oracle": "clip-add"
+    },
+    {
+      "id": "parent-track-create-native",
+      "command": {
+        "schema_version": 1,
+        "op": "track.create",
+        "version": "1",
+        "select": "parent",
+        "args": {
+          "row": {
+            "id": "cc13-new-track",
+            "kind": "visual",
+            "label": "CC13 track",
+            "app": {
+              "scaleAppliesToPositionedClips": true,
+              "clipPlacementVersion": 1
+            }
+          }
+        }
+      },
+      "oracle": "track-create"
+    },
+    {
+      "id": "parent-track-label-native",
+      "command": {
+        "schema_version": 1,
+        "op": "track.set",
+        "version": "1",
+        "select": "parent/track:overlay",
+        "args": {
+          "values": {
+            "label": "CC13 renamed"
+          },
+          "clear": []
+        }
+      },
+      "oracle": "scalar"
+    },
+    {
+      "id": "child-move-native",
+      "command": {
+        "schema_version": 1,
+        "op": "clip.move",
+        "version": "1",
+        "select": "occurrence:occ-000/clip:child-000-000",
+        "args": {
+          "on": 5
+        }
+      },
+      "oracle": "move"
+    },
+    {
+      "id": "child-track-label-native",
+      "command": {
+        "schema_version": 1,
+        "op": "track.set",
+        "version": "1",
+        "select": "occurrence:occ-000/track:picture",
+        "args": {
+          "values": {
+            "label": "CC13 child renamed"
+          },
+          "clear": []
+        }
+      },
+      "oracle": "scalar"
+    },
+    {
+      "id": "shot-name-native",
+      "command": {
+        "schema_version": 1,
+        "op": "shot.set",
+        "version": "1",
+        "select": "occurrence:occ-000/shot",
+        "args": {
+          "values": {
+            "name": "CC13 renamed shot"
+          },
+          "clear": []
+        }
+      },
+      "oracle": "shot-name"
+    },
+    {
+      "id": "parent-add-media-native",
+      "command": {
+        "schema_version": 1,
+        "op": "clip.add-media",
+        "version": "1",
+        "select": "parent",
+        "args": {
+          "row": {
+            "id": "cc13-new-image",
+            "clipType": "media",
+            "asset": {
+              "$bind": "new_image_alias"
+            },
+            "track": "overlay",
+            "at": 2000,
+            "hold": 1
+          },
+          "media": {
+            "$bind": "new_image"
+          }
+        }
+      },
+      "oracle": "add-media"
+    },
+    {
+      "id": "parent-swap-media-native",
+      "command": {
+        "schema_version": 1,
+        "op": "clip.swap-media",
+        "version": "1",
+        "select": "parent/clip:parent-001",
+        "args": {
+          "old_media": {
+            "$bind": "old_image"
+          },
+          "media": {
+            "$bind": "new_image"
+          }
+        }
+      },
+      "oracle": "swap-media"
+    },
+    {
+      "id": "child-swap-media-native",
+      "command": {
+        "schema_version": 1,
+        "op": "occurrence.swap-media",
+        "version": "1",
+        "select": "occurrence:occ-000/clip:child-000-000",
+        "args": {
+          "old_media": {
+            "$bind": "old_image"
+          },
+          "media": {
+            "$bind": "new_image"
+          }
+        }
+      },
+      "oracle": "swap-media"
+    },
+    {
+      "id": "parent-patch-set",
+      "command": {
+        "schema_version": 1,
+        "op": "doc.patch",
+        "version": "1",
+        "select": null,
+        "args": {
+          "changes": [
+            {
+              "op": "set",
+              "ref": "parent",
+              "path": [
+                "clips",
+                "id:parent-001",
+                "cc13_note"
+              ],
+              "before": {
+                "state": "absent"
+              },
+              "value": {
+                "note": "CC13",
+                "keep": [
+                  null,
+                  false
+                ]
+              }
+            }
+          ]
+        },
+        "created": []
+      },
+      "oracle": "patch"
+    },
+    {
+      "id": "parent-patch-remove",
+      "command": {
+        "schema_version": 1,
+        "op": "doc.patch",
+        "version": "1",
+        "select": null,
+        "args": {
+          "changes": [
+            {
+              "op": "remove",
+              "ref": "parent",
+              "path": [
+                "clips",
+                "id:parent-001",
+                "cc13_opaque"
+              ],
+              "before": {
+                "state": "present",
+                "value": {
+                  "keep": [
+                    null,
+                    false
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "created": []
+      },
+      "oracle": "patch"
+    },
+    {
+      "id": "parent-patch-insert",
+      "command": {
+        "schema_version": 1,
+        "op": "doc.patch",
+        "version": "1",
+        "select": null,
+        "args": {
+          "changes": [
+            {
+              "op": "list.insert",
+              "ref": "parent",
+              "path": [
+                "clips"
+              ],
+              "id": "cc13-patch-text",
+              "before": {
+                "state": "absent"
+              },
+              "value": {
+                "id": "cc13-patch-text",
+                "clipType": "text-card",
+                "track": "overlay",
+                "at": 2000,
+                "hold": 1,
+                "params": {
+                  "content": "CC13 patch"
+                }
+              },
+              "order_before": {
+                "$bind": "clip_order"
+              },
+              "after_id": "parent-001"
+            }
+          ]
+        },
+        "created": [
+          "parent/clip:cc13-patch-text"
+        ]
+      },
+      "oracle": "patch"
+    },
+    {
+      "id": "parent-patch-reorder",
+      "command": {
+        "schema_version": 1,
+        "op": "doc.patch",
+        "version": "1",
+        "select": null,
+        "args": {
+          "changes": [
+            {
+              "op": "list.move",
+              "ref": "parent",
+              "path": [
+                "clips"
+              ],
+              "id": "parent-001",
+              "before": {
+                "state": "present",
+                "value": {
+                  "$bind": "deleted_row"
+                }
+              },
+              "order_before": {
+                "$bind": "clip_order"
+              },
+              "after_id": null
+            }
+          ]
+        },
+        "created": []
+      },
+      "oracle": "patch"
+    },
+    {
+      "id": "parent-patch-delete",
+      "command": {
+        "schema_version": 1,
+        "op": "doc.patch",
+        "version": "1",
+        "select": null,
+        "args": {
+          "changes": [
+            {
+              "op": "list.remove",
+              "ref": "parent",
+              "path": [
+                "clips"
+              ],
+              "id": "parent-001",
+              "before": {
+                "state": "present",
+                "value": {
+                  "$bind": "deleted_row"
+                }
+              },
+              "order_before": {
+                "$bind": "clip_order"
+              }
+            }
+          ]
+        },
+        "created": []
+      },
+      "oracle": "patch"
+    }
+  ]
+}
