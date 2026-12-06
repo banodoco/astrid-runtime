@@ -573,7 +573,9 @@ def test_pretyped_provider_movement_requires_verified_heads(realm, monkeypatch, 
             elif claim == "same_head":
                 details["current"] = copy.deepcopy(details["base"])
             elif claim == "lookup_failed":
-                patch.setattr(commits, "head", fail_lookup)
+                # realm's inspection store is separate from the service's
+                # actual verifier/coordinator store. Inject after port.head().
+                patch.setattr(service._timeline_commits()[0], "head", fail_lookup)
             raw.append(copy.deepcopy(details))
             if completion == "raised":
                 raise CommitRejected(result)
@@ -587,14 +589,14 @@ def test_pretyped_provider_movement_requires_verified_heads(realm, monkeypatch, 
         assert status == 409 and wire["code"] == "conflict"
         assert set(wire) == {"code", "message", "details", "request_id"}
         assert len(raw) == 1
+        if claim == "lookup_failed":
+            assert reads, "authoritative lookup fault was not invoked"
         if claim == "valid":
             assert wire["details"] == raw[0]
             assert wire["details"]["outcome"] == "moved"
         else:
             assert "outcome" not in wire["details"]
             assert wire["details"]["provider_details"] == raw[0]
-        if claim == "lookup_failed":
-            assert reads
 
     assert commits.head(project, "main") == moved
     assert counts(service) == before
