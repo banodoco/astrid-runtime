@@ -252,3 +252,27 @@ def test_http_bearer_scope_and_actor_binding_survive_archived_replay(service):
     with pytest.raises(ForbiddenError):
         missing_scope._route()
     assert _snapshot(service) == before
+
+
+def test_archived_timeline_history_still_verifies_at_startup(service):
+    """Archiving a timeline must not turn its accepted commits into "corrupt"
+    records: startup admission verifies every timeline's history, archived or not."""
+    from runtime_protocol.timeline_commit_store import TimelineCommitStore
+
+    auth_tests.provider(service)
+    _commit(service, auth_tests.body(service), key="archive-history-1")
+    change = {"op": "set", "ref": "parent", "path": ["meta"],
+              "before": {"state": "present", "value": {"org.example.timeline": {"note": "opening"}}},
+              "value": {"org.example.timeline": {"note": "revised"}}}
+    second = auth_tests.request(
+        service, commands=[{"schema_version": 1, "op": "doc.patch", "version": "1", "select": None,
+                            "args": {"changes": [change]}}],
+        label="Revise note", merge="fields", reads=[],
+        steps=[{"id": "note", "label": "Revised note", "intent": "Annotate", "tags": [],
+                "command_ordinals": [0], "patch": [change]}])
+    _commit(service, second, key="archive-history-2")
+    assert TimelineCommitStore(service.store, validate_prepared=None).integrity_errors() == []
+
+    _archive(service)
+
+    assert TimelineCommitStore(service.store, validate_prepared=None).integrity_errors() == []
