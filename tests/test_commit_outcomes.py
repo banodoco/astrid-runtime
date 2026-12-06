@@ -622,3 +622,67 @@ def test_transport_failure_cannot_claim_terminal_outcome(outcome):
     assert "outcome" not in wire["details"]
     assert wire["details"]["provider_details"] == details
     assert error.details == details
+
+
+@pytest.mark.parametrize("claim", ["valid", "fabricated_current", "missing_base"])
+def test_pretyped_provider_movement_http_reaches_agent_classifier(tmp_path, claim):
+    """Real registered provider, authenticated HTTP, generated client, Agent classifier.
+
+    This selector requires the exact paired Agent candidate, not the stock
+    Runtime test pin (which predates the Agent outcome classifier).
+    """
+    import copy
+
+    from astrid.sdk.timeline.sync import _uncertain_wire_failure
+    from astrid_runtime_client import ApiError, WorkspaceClient
+    from test_timeline_commit_acceptance import context, counts
+    from tests.door_helpers import start_door_world
+
+    world = start_door_world(tmp_path)
+    try:
+        service = world.daemon.service
+        project = service.create_project({"slug": "typed-boundary", "name": "Typed boundary"},
+                                         idempotency_key="typed-project")["id"]
+        service.create_timeline(project, "main", name="Main", idempotency_key="typed-timeline")
+        provider = _TwoWriterProvider()
+        service.register_timeline_commit_provider(provider)
+        commits = service._timeline_commits()[0]
+        base = commits.bootstrap(project, "main", authorize=lambda: None)
+        first = _commit(service, project, context(service, project, base, "peer")["request"], "peer")
+        assert first["receipt"] is not None
+        current = commits.head(project, "main")
+        assert current != base
+        body = context(service, project, base, "boundary")["request"]
+        before = counts(service)
+        original = provider.commit
+        observed = []
+
+        def pretyped(request_context, port):
+            result = original(request_context, port)
+            details = result["details"]
+            details["outcome"] = "moved"
+            if claim == "fabricated_current":
+                details["current"] = {"revision_id": "forged", "publication_id": "pub-forged"}
+            elif claim == "missing_base":
+                details.pop("base")
+            observed.append(copy.deepcopy(details))
+            return result
+
+        provider.commit = pretyped
+        client = WorkspaceClient(world.daemon.endpoint, token=world.daemon.token)
+        for _ in range(2):
+            with pytest.raises(ApiError) as caught:
+                client.commit_timeline(project, "main", body, idempotency_key="boundary")
+            error = caught.value
+            assert error.status == 409 and error.code == "conflict" and error.request_id
+            if claim == "valid":
+                assert error.details == observed[-1]
+                assert _uncertain_wire_failure(error, body) is None
+            else:
+                assert "outcome" not in error.details
+                assert error.details["provider_details"] == observed[-1]
+                assert _uncertain_wire_failure(error, body) == "unknown"
+            assert counts(service) == before and commits.head(project, "main") == current
+        assert provider.calls == ["peer", "boundary", "boundary"]
+    finally:
+        world.stop()
