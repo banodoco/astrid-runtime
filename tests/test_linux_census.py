@@ -640,3 +640,131 @@ if __name__ == "__main__":
     if sys.argv[1:] != ["--strict-native-witness"]:
         raise SystemExit("usage: python -m tests.test_linux_census --strict-native-witness")
     _require_strict_native_unequal_owner_witness()
+
+
+@pytest.mark.parametrize("stage", [
+    "after-full-recheck", "after-topology-recheck", "before-full-recheck",
+    "after-denied-identity", "after-verified-zombie",
+])
+def test_departed_row_keeps_only_corroborated_negative_topology(monkeypatch, stage):
+    root = _record(20, 0, 100)
+    row = _record(21, 20, 90, "exited" if stage == "after-verified-zombie" else "live")
+    kind = row[1]
+    sample = ("90", 20, 20, 20, kind)
+    records = [row, row]
+    topology = [sample, sample]
+    if stage == "after-full-recheck":
+        topology[-1] = FileNotFoundError("gone")
+    elif stage == "before-full-recheck":
+        records[-1] = None
+        topology[-1] = ProcessLookupError("gone")
+    elif stage == "after-denied-identity":
+        records = [linux._CensusIdentityUnavailable("namespace denied", stat_observations=(sample,))]
+        topology[-1] = FileNotFoundError("gone")
+    _census_fixture(monkeypatch, {20: [root, root], 21: records}, final_pids={20})
+    _topology_fixture(monkeypatch, {20: [("100", 0, 20, 20, "live")] * 2, 21: topology})
+    monkeypatch.setattr(linux, "_read_observation_clock", lambda root: _clock())
+    result = process_binding.census(include_topology=True)
+    assert result.status == "partial" and result.failure
+    assert result.unknown == {21: "process disappeared during census"}
+    assert result.live == {20: root[0]}
+    assert result.exited == ({21: row[0]["birth_id"]} if kind == "exited" else {})
+    assert result.unverified_parents == ()
+    assert result.topology_clock == {"boot_id": BOOT, "pidns_inode": 7, **_clock()}
+    assert result.topology[21] == {
+        "pid": 21, "parent_pid": 20, "process_group": 20, "session_id": 20,
+        "start_ticks": "90", "kind": kind, "observation": "before-disappearance",
+    }
+    # The producer did not exclude this potentially owned row, mint a birth,
+    # establish new exit evidence, or remove its unresolved coverage obligation.
+    assert "uid" not in result.topology[21] and "birth_id" not in result.topology[21]
+
+
+@pytest.mark.parametrize("fault", [
+    "initial-opaque", "initial-record-missing", "initial-denied-no-stat",
+    "initial-contradiction", "intervening-contradiction",
+    "replacement", "parent-change", "group-change", "session-change",
+    "uid-change", "state-change", "record-denied", "record-error",
+    "topology-change", "topology-denied", "topology-error",
+    "reappears-after-missing", "clock-missing", "clock-changed", "scope-changed",
+])
+def test_departed_row_never_erases_missing_or_contradictory_evidence(monkeypatch, fault):
+    root = _record(20, 0, 100)
+    row = _record(21, 20, 90)
+    sample = ("90", 20, 20, 20, "live")
+    changed = ("90", 20, 99, 20, "live")
+    records = [row, row]
+    topology = [sample, FileNotFoundError("gone")]
+    scopes = None
+    clock = [_clock(), _clock()]
+    if fault == "initial-opaque":
+        topology = [FileNotFoundError("gone")]
+        records = [None]
+    elif fault == "initial-record-missing":
+        records = [None]
+    elif fault == "initial-denied-no-stat":
+        records = [linux._CensusIdentityUnavailable("namespace denied")]
+    elif fault == "initial-contradiction":
+        topology[0] = changed
+    elif fault == "intervening-contradiction":
+        records = [linux._CensusIdentityUnavailable("namespace denied", stat_observations=(changed,))]
+    elif fault == "replacement":
+        records[1] = _record(21, 20, 110)
+    elif fault == "parent-change":
+        records[1] = _record(21, 1, 90)
+    elif fault in {"group-change", "session-change", "uid-change"}:
+        key = {"group-change": "process_group", "session-change": "session_id", "uid-change": "uid"}[fault]
+        records[1] = ({**row[0], key: 99}, row[1], row[2])
+    elif fault == "state-change":
+        records[1] = _record(21, 20, 90, "exited")
+    elif fault == "record-denied":
+        records[1] = PermissionError("record denied")
+    elif fault == "record-error":
+        records[1] = OSError("contradictory record")
+    elif fault == "topology-change":
+        topology[1] = changed
+    elif fault == "topology-denied":
+        topology[1] = PermissionError("stat denied")
+    elif fault == "topology-error":
+        topology[1] = OSError("contradictory stat")
+    elif fault == "reappears-after-missing":
+        records[1] = None
+        topology[1] = sample
+    elif fault == "clock-missing":
+        clock[1] = OSError("clock unavailable")
+    elif fault == "clock-changed":
+        clock[1] = _clock(-200)
+    elif fault == "scope-changed":
+        scopes = [{"boot_id": BOOT, "pidns_inode": 7}, {"boot_id": BOOT, "pidns_inode": 8}]
+    _census_fixture(monkeypatch, {20: [root, root], 21: records}, final_pids={20})
+    _topology_fixture(monkeypatch, {20: [("100", 0, 20, 20, "live")] * 2, 21: topology}, scopes)
+    samples = iter(clock)
+
+    def read_clock(root):
+        value = next(samples)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(linux, "_read_observation_clock", read_clock)
+    result = process_binding.census(include_topology=True)
+    assert result.status == "partial" and result.failure
+    assert result.unknown == {21: "process disappeared during census"}
+    assert result.live == {20: root[0]} and not result.exited
+    assert 21 not in result.topology
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_departed_topology_is_not_a_fallback_for_present_unknown_or_unrequested_topology(monkeypatch, missing):
+    root = _record(20, 0, 100)
+    row = _record(21, 20, 90)
+    _census_fixture(monkeypatch, {20: [root, root], 21: [row, None]},
+                    final_pids={20} if missing else {20, 21})
+    if not missing:
+        _topology_fixture(monkeypatch, {20: [("100", 0, 20, 20, "live")] * 2,
+                                      21: [("90", 20, 20, 20, "live"), FileNotFoundError("gone")]})
+        monkeypatch.setattr(linux, "_read_observation_clock", lambda root: _clock())
+    result = process_binding.census(include_topology=not missing)
+    assert result.status == "partial" and 21 in result.unknown
+    assert result.live == {20: root[0]} and not result.exited
+    assert 21 not in result.topology

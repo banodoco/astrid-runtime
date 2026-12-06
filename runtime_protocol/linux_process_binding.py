@@ -726,8 +726,10 @@ def census(*, include_topology=False) -> LinuxCensus:
     is additional negative evidence for a caller's bounded scope, not a
     relaxation of global completeness. PID coordinates refer to the visible
     proc mount; start_ticks is not a canonical birth or a row namespace.
-    Missing topology, churn and unknown potentially owned rows still block
-    exclusion. For age comparisons, topology_clock must be nonmissing and
+    Disappeared rows stay unknown. Corroborated topology observed before
+    disappearance may be retained as negative-only evidence, never as a
+    live identity or new exit witness. Opaque or contradictory observations
+    still block exclusion. For age comparisons, topology_clock must be nonmissing and
     equal to clock provenance retained at each original bound birth read,
     with an explicitly verified zero boottime offset at both endpoints.
     Nonzero or missing offset leaves topology descriptive only. Boot/PID
@@ -779,12 +781,32 @@ def census(*, include_topology=False) -> LinuxCensus:
         except (OSError, ValueError, UnicodeError) as exc:
             result.unknown[pid] = str(exc)
 
+    # A stable topology read alone is insufficient: require corroboration
+    # by the intervening record (or its retained stat on an identity failure).
+    # Retain this only as a candidate for a departed row, and invalidate it
+    # on every later contradiction. No extra reads or retries.
+    departure_evidence = {}
+    missing_record = set()
+    for pid, sample in topology_first.items():
+        record = records.get(pid)
+        if record is not None:
+            row, kind, ticks = record
+            corroborates = sample == (
+                ticks, row["parent_pid"], row["process_group"], row["session_id"], kind)
+        else:
+            intervening = identity_unavailable.get(pid, ())
+            corroborates = bool(intervening) and all(stat == sample for stat in intervening)
+        if corroborates and sample[4] in {"live", "exited"}:
+            departure_evidence[pid] = sample
+
     # Never splice a new parent onto an old birth. Revalidate each whole row;
     # changed/recycled/reparented rows are unknown for this census.
     for pid, first in records.items():
         try:
             second = _read_census_record(root, pid, boot)
             if second != first:
+                if second is None:
+                    missing_record.add(pid)
                 raise OSError("Linux process incarnation or topology changed across census")
             row, kind, _ticks = first
             if kind == "exited":
@@ -792,6 +814,8 @@ def census(*, include_topology=False) -> LinuxCensus:
             else:
                 result.live[pid] = row
         except (OSError, ValueError, UnicodeError) as exc:
+            if pid not in missing_record:
+                departure_evidence.pop(pid, None)
             result.unknown[pid] = str(exc)
 
     # Recheck topology after the full-record second pass, including rows
@@ -802,11 +826,16 @@ def census(*, include_topology=False) -> LinuxCensus:
                 continue  # A contradictory, vanished or dying row stays opaque.
             try:
                 second = _read_census_topology(root, pid)
+                # Seeing a row again after a missing record is not continuity.
+                if pid in missing_record:
+                    departure_evidence.pop(pid, None)
                 if second != first:
+                    departure_evidence.pop(pid, None)
                     continue
                 if pid in identity_unavailable:
                     intervening = identity_unavailable[pid]
                     if not intervening or any(stat != second for stat in intervening):
+                        departure_evidence.pop(pid, None)
                         continue
                 ticks, parent, group, session, kind = second
                 if pid in records:
@@ -821,8 +850,10 @@ def census(*, include_topology=False) -> LinuxCensus:
                     "pid": pid, "parent_pid": parent, "process_group": group,
                     "session_id": session, "start_ticks": ticks, "kind": kind,
                 }
+            except (FileNotFoundError, ProcessLookupError):
+                pass  # Only an actual missing read can retain prior evidence.
             except (OSError, ValueError, UnicodeError):
-                pass
+                departure_evidence.pop(pid, None)
 
     try:
         final_pids = _census_pids(root)
@@ -857,6 +888,17 @@ def census(*, include_topology=False) -> LinuxCensus:
         # A scoped Z observation remains a positive witness for that birth,
         # not for a replacement. Absence itself is never an exit witness.
         result.unknown[pid] = "process disappeared during census"
+        # This is not a current row. A consumer still has to check every
+        # retained birth, age, parent, group and session against this sample.
+        # With unavailable/changed scope or clock, do not export history.
+        sample = departure_evidence.get(pid)
+        if sample is not None and result.topology_scope is not None and result.topology_clock is not None:
+            ticks, parent, group, session, kind = sample
+            result.topology[pid] = {
+                "pid": pid, "parent_pid": parent, "process_group": group,
+                "session_id": session, "start_ticks": ticks, "kind": kind,
+                "observation": "before-disappearance",
+            }
 
     unverified = []
     for pid, row in result.live.items():
