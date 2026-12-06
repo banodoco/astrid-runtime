@@ -699,7 +699,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                     and path[5] == "composition-revisions" and path[7] == "restore"))
 
     @staticmethod
-    def _commit_import_outcome(status, details):
+    def _commit_import_outcome(status, details, *, verified_move=False):
         """Classify supported replies; None preserves an unresolved legacy shape."""
         if status in (403, 408, 429):
             return None
@@ -716,19 +716,14 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         if reason == "idempotency_mismatch":
             return "refused"
         if details.get("status") == "conflict":
-            base, current = details.get("base"), details.get("current")
-            keys = ("revision_id", "publication_id")
-            if all(isinstance(pin, dict) and all(isinstance(pin.get(k), str) and pin[k]
-                                                    for k in keys)
-                   for pin in (base, current)):
-                if any(base[k] != current[k] for k in keys):
-                    return "moved"
-            return None
+            # Movement is reported only when the service matched the conflict's
+            # heads to this request's base and the authoritative current head.
+            return "moved" if verified_move is True else None
         if details.get("status") in ("invalid", "refused") or status in (400, 404, 410, 413, 422):
             return "refused"
         return None
 
-    def _add_commit_import_outcome(self, payload, status):
+    def _add_commit_import_outcome(self, payload, status, *, verified_move=False):
         if not self._is_commit_or_import_error():
             return payload
         details = payload.get("details")
@@ -739,7 +734,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         # A non-object legacy detail cannot safely gain a details.outcome.
         if details is not None and not isinstance(details, dict):
             return payload
-        outcome = self._commit_import_outcome(status, details)
+        outcome = self._commit_import_outcome(status, details, verified_move=verified_move)
         if outcome is None:
             return payload
         payload["details"] = {**(details or {}), "outcome": outcome}
@@ -752,7 +747,8 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         if isinstance(exc, RuntimeErrorBase):
             payload = exc.as_dict()
             payload["request_id"] = self._request_id()
-            self._send(exc.status, error=self._add_commit_import_outcome(payload, exc.status))
+            self._send(exc.status, error=self._add_commit_import_outcome(
+                payload, exc.status, verified_move=getattr(exc, "verified_move", False)))
         else:
             request_id = self._request_id()
             # The client sees only the request id; the log keeps the cause.

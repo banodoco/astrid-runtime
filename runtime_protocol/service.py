@@ -3368,6 +3368,7 @@ class RuntimeService:
             RequestCommitPort,
             detached,
             public_failure,
+            verified_head_move,
         )
         from .timeline_commit_reference_projection import ReferenceProjectionError
         if public_request_id is None:
@@ -3435,7 +3436,8 @@ class RuntimeService:
                                           public_request_id=public_request_id,
                                           idempotency_key=idempotency_key)
             if "http_status" in outcome:
-                failure = public_failure(outcome)
+                failure = public_failure(outcome, verified_move=verified_head_move(
+                    commits, request, outcome.get("details")))
                 if _is_history_failure(outcome):
                     failure.__dict__["_diagnostic_reason"] = "provider_history_guard"
                 raise failure
@@ -3453,8 +3455,10 @@ class RuntimeService:
                     request_id, reason=reason, public_request_id=public_request_id,
                     idempotency_key=idempotency_key,
                 )
-            raise public_failure(exc.failure) from exc
+            raise public_failure(exc.failure, verified_move=verified_head_move(
+                commits, request, exc.failure.get("details"))) from exc
         except (AuthorizationError, ForbiddenError, NotFoundError, ValidationError, ConflictError) as exc:
+            exc.verified_move = verified_head_move(commits, request, exc.details)
             if isinstance(exc, ConflictError) and isinstance(exc.details, dict):
                 from .timeline_commit_execution import (
                     _emit_redacted_diagnostic,
@@ -3482,6 +3486,7 @@ class RuntimeService:
                 )
             raise CommitUnavailable() from exc
         except RuntimeErrorBase as exc:
+            exc.verified_move = verified_head_move(commits, request, exc.details)
             reason = _history_diagnostic_reason(
                 {"details": exc.details}, source_reason=getattr(exc, "_diagnostic_reason", None)
             )

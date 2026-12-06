@@ -1267,8 +1267,10 @@ For determinable commit and media-import HTTP errors, Runtime adds
 existing detail fields. `unavailable` means retry the identical request and
 idempotency key without assuming whether it took effect; it includes `head_busy`,
 `runtime_unavailable`, and `dependency_unavailable`. `moved` requires a conflict
-with complete, different base and current head pairs; `refused` is terminal for
-the submitted request. A preview is not an acceptance; successful commit/import
+whose base is exactly the request's base and whose current is exactly the
+authoritative head Runtime reads after the provider finishes, with the two
+different; head pairs a provider reports are never enough on their own. `refused`
+is terminal for the submitted request. A preview is not an acceptance; successful commit/import
 envelopes retain their existing acceptance and receipt semantics.
 
 The outcome applies to attributable errors for admitted, matched commit/import
