@@ -1201,10 +1201,11 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                     value = self.runtime.update_project(selector, self._body(), idempotency_key=key)
                     return self._send(200, self.runtime._project_resource(value))
             if len(path) == 4 and path[3] == "documents":
-                self._identity("projects:read" if method == "GET" else "projects:write")
+                identity = self._identity("projects:read" if method == "GET" else "projects:write")
+                self.runtime._reject_document_authority_fields(parse_qs(urlsplit(self.path).query, keep_blank_values=True))
                 if method == "GET":
                     query = parse_qs(urlsplit(self.path).query)
-                    return self._send(200, self.runtime.list_documents(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], kind=query.get("kind", [None])[0]))
+                    return self._send(200, self.runtime.list_documents(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], kind=query.get("kind", [None])[0], identity=identity))
                 if method == "POST":
                     body = self._body()
                     if isinstance(body, dict) and (
@@ -1213,19 +1214,20 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                         or body.get("kind") == "timeline.composition"
                     ):
                         self.runtime._require_timeline_command()
-                    return self._send(201, self.runtime.create_document(selector, body, idempotency_key=self._idempotency_key()))
+                    return self._send(201, self.runtime.create_document(selector, body, idempotency_key=self._idempotency_key(), identity=identity))
             if len(path) == 5 and path[3] == "documents" and method in ("GET", "PATCH"):
-                self._identity("projects:read" if method == "GET" else "projects:write")
+                identity = self._identity("projects:read" if method == "GET" else "projects:write")
+                self.runtime._reject_document_authority_fields(parse_qs(urlsplit(self.path).query, keep_blank_values=True))
                 if path[4].startswith("timeline:"):
                     raise RetiredRouteError(
                         "timeline-document reads and CAS writes are retired; use inspectTimeline and canonical publication",
                         details={"replacement": "POST /v1/projects/{project_id}/timelines/{timeline_id}/inspect"},
                     )
-                if method == "GET": return self._send(200, self.runtime.get_document(selector, path[4]))
+                if method == "GET": return self._send(200, self.runtime.get_document(selector, path[4], identity=identity))
                 body = self._body()
                 if isinstance(body, dict) and "timeline_id" in body:
                     self.runtime._require_timeline_command()
-                return self._send(200, self.runtime.update_document(selector, path[4], body, idempotency_key=self._idempotency_key()))
+                return self._send(200, self.runtime.update_document(selector, path[4], body, idempotency_key=self._idempotency_key(), identity=identity))
             if len(path) == 4 and path[3] == "media-imports" and method == "POST":
                 identity = self._identity("projects:write")
                 key = self._idempotency_key()

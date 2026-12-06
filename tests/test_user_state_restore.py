@@ -49,7 +49,7 @@ def snapshot(service):
             )
         ],
         "documents": {
-            document_id: service.get_document(project_id, document_id)
+            document_id: service.get_document(project_id, document_id, identity=ALICE)
             for document_id in DOCUMENTS
         },
         "grants": service.list_grants(identity=ALICE),
@@ -91,8 +91,8 @@ def seed_state(value, daemon):
     assert value.current_project("alice")["scope"] == "user"
     value.select_project("alice", project["id"], scope="workspace")
     for document_id, (kind, content) in DOCUMENTS.items():
-        value.create_document(
-            project["id"], {"document_id": document_id, "kind": kind, "content": content},
+        client.create_document(
+            project["id"], document_id, kind, content,
             idempotency_key="doc-" + document_id,
         )
     value.approve_grant("pack", "approved-pack", DIGEST, "approve-first", identity=ALICE)

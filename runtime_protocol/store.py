@@ -517,6 +517,7 @@ REQUIRED_SCHEMA_COLUMNS = {
     "user_app_state": frozenset({"actor_id", "key", "content_json", "version", "created_at", "updated_at"}),
     "user_preferences": frozenset("actor_id id content version created_at updated_at".split()),
     "project_documents": frozenset("id project_id kind content_json version created_at updated_at".split()),
+    "project_document_owners": frozenset("document_id project_id realm_id actor_id".split()),
     "project_objects": frozenset("project_id digest relation created_at".split()),
     "project_references": frozenset("id project_id kind name description metadata_json version created_at updated_at archived_at".split()),
     "project_selections": frozenset("actor_id scope project_id updated_at".split()),
