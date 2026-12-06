@@ -342,7 +342,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         length = int(value, 10)
         maximum = self.MAX_BODY_BYTES if limit is None else limit
         if length > maximum:
-            raise BodyTooLargeError(f"request body exceeds {maximum} byte limit")
+            raise BodyTooLargeError(f"request body exceeds {maximum} byte limit", limit=maximum, size=length)
         return length
 
     def _binary_chunks(self):
@@ -375,7 +375,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                     return
                 total += size
                 if total > maximum:
-                    raise BodyTooLargeError(f"request body exceeds {maximum} byte limit")
+                    raise BodyTooLargeError(f"request body exceeds {maximum} byte limit", limit=maximum)
                 remaining = size
                 while remaining:
                     chunk = self.rfile.read(min(remaining, IO_CHUNK_BYTES))
