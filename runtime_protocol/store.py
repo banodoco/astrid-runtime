@@ -1249,6 +1249,7 @@ class RealmStore:
         try:
             connection.execute("PRAGMA query_only=ON")
             connection.execute("BEGIN")
+            connection.record_consulted_tables()
             yield connection
         finally:
             connection.close()
@@ -8119,11 +8120,26 @@ class _SnapshotObjectIdentities(dict):
 
 
 class _ReadSnapshotConnection(sqlite3.Connection):
-    """Observe continuity of a query-only transaction for exact prefix reads."""
+    """Observe continuity of a query-only transaction for exact prefix reads.
+
+    It also records every table a statement reads, so the timeline reader can
+    check that its scoped change fence covers what it consulted.
+    """
 
     _watching_history_prefix = False
     _history_prefix_unchanged = False
     _custom_authorizer = False
+    _consulted = None
+
+    def record_consulted_tables(self):
+        self._consulted = set()
+        super().set_authorizer(self._observe_snapshot_statement)
+
+    def consulted_tables(self):
+        """(database, table) pairs read so far; None if reads went unobserved."""
+        if self._consulted is None or self._custom_authorizer:
+            return None
+        return frozenset(self._consulted)
 
     def __setattr__(self, name, value):
         # A changed factory can affect a fetch and restore itself before the
@@ -8137,7 +8153,9 @@ class _ReadSnapshotConnection(sqlite3.Connection):
         if not self._watching_history_prefix and not self._custom_authorizer:
             self._watching_history_prefix = True
             self._history_prefix_unchanged = self.in_transaction and self._has_default_result_factories()
-            if self._history_prefix_unchanged:
+            if self._history_prefix_unchanged or self._consulted is not None:
+                # Installing the authorizer again expires every prepared
+                # statement, so reused ones are observed from here on too.
                 super().set_authorizer(self._observe_snapshot_statement)
         return self._history_prefix_is_fixed
 
@@ -8146,12 +8164,14 @@ class _ReadSnapshotConnection(sqlite3.Connection):
         self._history_prefix_unchanged = False
         return super().set_authorizer(callback)
 
-    def _observe_snapshot_statement(self, action, *_):
+    def _observe_snapshot_statement(self, action, table=None, _column=None, database=None, *_):
+        if action == sqlite3.SQLITE_READ and self._consulted is not None:
+            self._consulted.add((database, table))
         # A callback can end and restart BEGIN: in_transaction alone cannot
         # distinguish the two snapshots. Also fall back if any statement
         # could change query semantics (for example a PRAGMA or TEMP schema).
-        if action not in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
-                          sqlite3.SQLITE_RECURSIVE):
+        if self._watching_history_prefix and action not in (
+                sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE):
             self._history_prefix_unchanged = False
         return sqlite3.SQLITE_OK
 

@@ -511,9 +511,11 @@ def _clear_replay_on_refusal(function):
     def wrapped(self, *args, **kwargs):
         try:
             return function(self, *args, **kwargs)
-        except BaseException:
+        except BaseException as exc:
             if self._timeline_commit_store is not None:
-                self._timeline_commit_store.clear_replay_memo()
+                # Movement (head_busy) keeps digest-keyed replay proofs so the
+                # client's retry is incremental; any other refusal drops all.
+                self._timeline_commit_store.discard_after_refusal(exc)
             raise
     return wrapped
 
@@ -7204,12 +7206,38 @@ class RuntimeService:
         except OSError as exc:
             raise ConflictError(f"{label} is unavailable") from exc
         try:
-            seen = self._verify_file_at(prefix_fd, digest[2:], digest, size, label=label)
             if capture_custody:
+                # Timeline reads recheck every retained selection on each
+                # request. Hash each immutable object once per file identity
+                # (as open_object does), not the whole media closure per read.
+                seen = self._verify_known_file_at(prefix_fd, digest, size, label=label)
                 return self._selection_identity(root_fd, prefix_fd, seen)
+            seen = self._verify_file_at(prefix_fd, digest[2:], digest, size, label=label)
         finally:
             os.close(prefix_fd)
             os.close(root_fd)
+
+    def _verify_known_file_at(self, prefix_fd, digest, size, *, label):
+        """``_verify_file_at`` that skips the hash while the hashed file is unchanged."""
+        try:
+            file_fd = os.open(digest[2:], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=prefix_fd)
+        except OSError as exc:
+            raise ConflictError(f"{label} is unavailable") from exc
+        try:
+            try:
+                seen = os.fstat(file_fd)
+            except OSError as exc:
+                raise ConflictError(f"{label} is unavailable") from exc
+            # Same device, inode, size, mtime and ctime as the file whose bytes
+            # were hashed: an immutable, no-replace CAS object is unchanged.
+            if (stat.S_ISREG(seen.st_mode) and seen.st_size == size
+                    and self._verified_cas_objects.get(digest) == file_identity(seen)):
+                return seen
+            seen = self._verify_open_file(file_fd, digest, size, label=label)
+            self._verified_cas_objects[digest] = file_identity(seen)
+            return seen
+        finally:
+            os.close(file_fd)
 
     @staticmethod
     def _selection_identity(root_fd, prefix_fd, file_stat):

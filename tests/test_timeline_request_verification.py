@@ -195,13 +195,22 @@ def test_nested_public_history_api_has_fresh_scope(service, monkeypatch):
         assert list(calls.values()) == [1]
 
 
-def test_store_write_outside_accept_discards_successful_replay(service, monkeypatch):
+def test_store_write_outside_accept_discards_retained_rows_not_replay(service, monkeypatch):
     commits, publication, calls = accepted(service, monkeypatch)
     expected = read(service, commits, publication)
     assert commits._replay_memo
+    generation = commits._replay_generation
     service.create_timeline(service.test_project, "another", idempotency_key="another")
+    # The fenced write still invalidates every retained row and confirmation:
+    # the next read re-reads and re-digests all of them. The replay proof is
+    # keyed by those digests (the memo key), so an unchanged accepted commit
+    # is not replayed again; a changed input would miss the key.
+    with commits.verification_scope():
+        commits._sync_replay_memo()
+        assert commits._replay_generation > generation
+        assert not any(commits._history_state.values())
     assert read(service, commits, publication) == expected
-    assert list(calls.values()) == [2]
+    assert list(calls.values()) == [1]
 
 
 def test_public_authorization_refusal_discards_successful_replay(service, monkeypatch):

@@ -298,15 +298,22 @@ def test_external_write_during_isolated_read_forces_retry(service):
     assert len(calls) == 2
 
 
-def test_replay_credit_is_not_transferred_between_connections(service):
+def test_replay_credit_is_not_transferred_between_connections(service, monkeypatch):
+    from runtime_protocol.timeline_change_fence import ConnectionFence, connection_fence
+
     provider(service)
     commit(service, body(service))
     commits, _ = service._timeline_commits()
     original = service.store.conn
+    # The credit applies where the change fence falls back to total_changes
+    # (a connection whose per-table triggers cannot be installed).
+    monkeypatch.setattr(ConnectionFence, "_install", lambda self: False)
+    connection_fence(service.store, original).schema = None
     _record_idle_claim(service, "original-credit")
     with service.store._mutex:
         before = commits._store_version()
-        assert before[1] < original.total_changes
+        assert before[1][0] == "untracked"
+        assert before[1][2] < original.total_changes
         other = sqlite3.connect(":memory:", isolation_level=None)
         try:
             other.execute(
@@ -322,8 +329,8 @@ def test_replay_credit_is_not_transferred_between_connections(service):
             # the fence when the original connection returns.
             service.store.conn = original
             after = commits._store_version()
-            assert after[1] == original.total_changes
-            assert after[1] > before[1]
+            assert after[1][2] == original.total_changes
+            assert after[1][2] > before[1][2]
         finally:
             service.store.conn = original
             other.close()

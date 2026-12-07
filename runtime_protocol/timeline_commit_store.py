@@ -28,6 +28,7 @@ from ._timeline_reopen_diagnostics import (
 )
 from .errors import ConflictError, HeadBusyError, IntegrityDeadlineExceeded, NotFoundError, ProtocolError, ValidationError
 from .idempotency import command_result
+from .timeline_change_fence import OPERATIONAL_TABLES, connection_fence, operational, rows_only
 from .timeline_commit_validation import detached, digest
 from .timeline_materialization import has_materialization, item_identity, materialization_join, root_identity
 from .timeline_commit_types import CommitFailure
@@ -38,6 +39,8 @@ _PRIVATE_EXECUTION = "_sequential_execution"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _TEXT_BINDING_REF = re.compile(r"occurrence:([^/]+)/text-binding:(prompt|voiceover_script|transcript)(?::([a-z][a-z0-9-]{0,63}))?\Z")
 _LOGGER = logging.getLogger(__name__)
+# A moved isolated read is retried once, outside the mutex, after this pause.
+_ISOLATED_READ_RETRY_PAUSE = 0.05
 
 
 def reject(reason, message=None, *, status=409, diagnostic_reason=None, safe_details=None):
@@ -62,7 +65,10 @@ def _reject_canonical_head_mismatch():
            diagnostic_reason="store_head_canonical_mismatch")
 
 
-_VERSION_PARTS = ("connection", "total_changes", "data_version", "files", "package_owner")
+# "timeline_writes" counts this connection's writes to tables timeline
+# verification can observe (timeline_change_fence); "process_writes" counts all
+# of its main-database writes, which is what explains its own WAL/DB growth.
+_VERSION_PARTS = ("connection", "timeline_writes", "data_version", "files", "package_owner", "process_writes")
 
 
 def _moved_components(before, after):
@@ -76,11 +82,18 @@ def _moved_components(before, after):
 
 
 def _same_store_version(before, after, *, allow_checkpoint=False):
-    """Compare logical inputs while allowing SQLite checkpoint file movement."""
+    """Compare logical inputs while allowing SQLite checkpoint file movement.
+
+    DB/WAL sizes may also differ when this connection itself wrote meanwhile
+    (``process_writes`` moved): the scoped ``timeline_writes`` counter already
+    judges those writes, and ``data_version`` still covers other connections.
+    Growth that no write of ours explains is refused as before.
+    """
     if before is None or after is None:
         return before is after
     if before[:3] != after[:3] or before[4] != after[4]:
         return False
+    explained = before[5:] != after[5:]
     for index, (old, new) in enumerate(zip(before[3], after[3])):
         if old is None or new is None:
             if old is not new:
@@ -90,7 +103,7 @@ def _same_store_version(before, after, *, allow_checkpoint=False):
         # rewrite DB bytes while checkpointing, and WAL can be reset in place.
         if old[:2] != new[:2] or old[-2:] != new[-2:]:
             return False
-        if index < 2 and old[2] != new[2] and (
+        if index < 2 and old[2] != new[2] and not explained and (
                 not allow_checkpoint
                 or (index == 0 and new[2] < old[2])
                 or (index == 1 and new[2] > old[2])):
@@ -245,7 +258,8 @@ def _evaluation(method):
                         # Lead ruling, 21 Nov: one bounded re-read on post-read
                         # counter movement; a known cause, a WAL checkpoint or a
                         # concurrent commit. The first result is never returned,
-                        # and nothing it verified is reused by the re-read.
+                        # and no row or byte it read is reused by the re-read;
+                        # only replay proofs keyed by input digests remain.
                         self._discard_read_attempt()
                     try:
                         with self._read_transaction():
@@ -276,8 +290,8 @@ def _evaluation(method):
                         self.clear_replay_memo()
                 self._check_history_version()
                 return result
-        except BaseException:
-            self.clear_replay_memo()
+        except BaseException as exc:
+            self.discard_after_refusal(exc)
             raise
     return evaluate
 
@@ -384,9 +398,28 @@ class TimelineCommitStore:
     def clear_replay_memo(self):
         with self.store._mutex:
             self._replay_memo.clear()
+            self.discard_row_proofs()
+
+    def discard_row_proofs(self):
+        """Drop every retained SQL row and CAS confirmation; keep replay proofs.
+
+        A replay proof is keyed by the digest of every row, closure, event
+        prefix and history chain it validated (``_accepted_replay``), and is
+        only consulted after those inputs are read and digested afresh. Moved
+        rows therefore change the key instead of reusing a stale proof, so a
+        refusal for movement leaves the next attempt incremental.
+        """
+        with self.store._mutex:
             self._history_state = {key: {} for key in
                                    ("records", "entries", "closures", "heads", "chains", "chain_tails", "events", "objects")}
             self._replay_generation += 1
+
+    def discard_after_refusal(self, error):
+        """Movement keeps content-addressed replay proofs; anything else drops all."""
+        if type(error) in (HeadBusyError, _PostReadMovement):
+            self.discard_row_proofs()
+        else:
+            self.clear_replay_memo()
 
     def _physical_version(self):
         files = []
@@ -498,8 +531,12 @@ class TimelineCommitStore:
         if owner is not connection:
             credited = 0
             self.store._session_replay_changes = (connection, 0)
-        return (id(connection), connection.total_changes - credited,
-                connection.execute("PRAGMA data_version").fetchone()[0], tuple(files), package_owner)
+        # Scope the fence to writes timeline verification can observe. Lease,
+        # claim and settlement bookkeeping must not refuse a read or discard
+        # its proofs; other connections' writes still move data_version.
+        scoped, writes = connection_fence(self.store, connection).sample(credited)
+        return (id(connection), scoped,
+                connection.execute("PRAGMA data_version").fetchone()[0], tuple(files), package_owner, writes)
 
     def _memo_failure(self, version):
         if version[4] is None:
@@ -548,15 +585,15 @@ class TimelineCommitStore:
                         self.clear_replay_memo()
                 # data_version can stay at the snapshot's value until it ends.
                 self._check_history_version(after_read=owned)
-            except BaseException:
-                self.clear_replay_memo()
+            except BaseException as exc:
+                self.discard_after_refusal(exc)
                 raise
             finally:
                 self._read_version_pin = None
 
     def _discard_read_attempt(self):
-        """Drop every proof and confirmation a refused read attempt produced."""
-        self.clear_replay_memo()
+        """Drop every row and byte confirmation a refused read attempt produced."""
+        self.discard_row_proofs()
         current = self._verification.current
         current["verified"].clear()
         current["physical"].clear()
@@ -696,6 +733,10 @@ class TimelineCommitStore:
                 # The mutex and SQLite write transaction fence this phase;
                 # rollback or any exception discards every provisional value.
                 self._history_state["heads"].clear()
+            elif rows_only(previous, version):
+                # This connection wrote fenced rows: re-read every row, keep
+                # the replay proofs those rows are digested against.
+                self.discard_row_proofs()
             else:
                 self.clear_replay_memo()
             self._replay_store_version = version
@@ -752,8 +793,8 @@ class TimelineCommitStore:
         self._verification.current = current
         try:
             yield
-        except BaseException:
-            self.clear_replay_memo()
+        except BaseException as exc:
+            self.discard_after_refusal(exc)
             raise
         finally:
             current["verified"].clear()
@@ -784,8 +825,8 @@ class TimelineCommitStore:
             inputs.check()
             self._check_history_objects()
             self._check_history_version()
-        except BaseException:
-            self.clear_replay_memo()
+        except BaseException as exc:
+            self.discard_after_refusal(exc)
             raise
         finally:
             current["inputs"] = previous
@@ -1266,12 +1307,15 @@ class TimelineCommitStore:
         return dict(row) if row is not None else None
 
     def read_isolated(self, project_id, timeline_id, *, prepare, authorize, read, confirm=None):
-        # As with the live verifier, one movement can be reread. A failed
-        # attempt never shares its semantic or physical proofs.
+        # As with the live verifier, one movement can be reread, after a short
+        # pause outside the mutex. A failed attempt never shares its rows or
+        # bytes; the re-read keeps only replay proofs keyed by the digest of
+        # their inputs (and hashed CAS identities), so it is incremental.
         try:
             return self._read_isolated(project_id, timeline_id, prepare, authorize, read, confirm)
         except _PostReadMovement:
             count_reopen_work("isolated_read_retries")
+        time.sleep(_ISOLATED_READ_RETRY_PAUSE)
         try:
             return self._read_isolated(project_id, timeline_id, prepare, authorize, read, confirm)
         except _PostReadMovement as exc:
@@ -1283,97 +1327,160 @@ class TimelineCommitStore:
         receipt = current_verified_head_receipt.get()
         if receipt is not None:
             receipt.pop("live_total_changes_after", None)
-        with ExitStack() as snapshot:
-            with self.store._mutex:
-                prepare()
-                version = self._store_version()
-                if receipt is not None:
-                    receipt.setdefault("live_total_changes_before", self.store.conn.total_changes)
-                live_connection = self.store.conn
-                owner = self.store._lock_file
-                if owner is None:
-                    raise ProtocolError("accepted commit storage is closed; reopen required")
-                if live_connection.in_transaction:
-                    raise HeadBusyError("timeline read requires a committed view")
-                expected = self._public_head(live_connection, project_id, timeline_id)
-                # The owned live verifier already distinguishes protection
-                # suitable for a full replay from protection suitable for
-                # sharing memo. Keep that policy for the isolated read too.
-                connection = snapshot.enter_context(self.store._read_snapshot(owner_only=False))
-                # BEGIN is deferred. This SELECT pins the committed snapshot
-                # before either the live mutex or the initial SQL fence ends.
-                observed = self._public_head(connection, project_id, timeline_id)
-                pinned_at = self._store_version(allow_reopen=False)
-                if not _same_store_version(version, pinned_at, allow_checkpoint=True) or observed != expected:
-                    raise _head_busy("isolated-read pin", _moved_components(version, pinned_at), _PostReadMovement)
+        reader = None
+        retain = False
+        try:
+            with ExitStack() as snapshot:
+                with self.store._mutex:
+                    prepare()
+                    version = self._store_version()
+                    if receipt is not None:
+                        receipt.setdefault("live_total_changes_before", self.store.conn.total_changes)
+                    live_connection = self.store.conn
+                    owner = self.store._lock_file
+                    if owner is None:
+                        raise ProtocolError("accepted commit storage is closed; reopen required")
+                    if live_connection.in_transaction:
+                        raise HeadBusyError("timeline read requires a committed view")
+                    expected = self._public_head(live_connection, project_id, timeline_id)
+                    # The owned live verifier already distinguishes protection
+                    # suitable for a full replay from protection suitable for
+                    # sharing memo. Keep that policy for the isolated read too.
+                    connection = snapshot.enter_context(self.store._read_snapshot(owner_only=False))
+                    # BEGIN is deferred. This SELECT pins the committed snapshot
+                    # before either the live mutex or the initial SQL fence ends.
+                    observed = self._public_head(connection, project_id, timeline_id)
+                    pinned_at = self._store_version(allow_reopen=False)
+                    if not _same_store_version(version, pinned_at, allow_checkpoint=True) or observed != expected:
+                        raise _head_busy("isolated-read pin", _moved_components(version, pinned_at), _PostReadMovement)
+                    # Writes to scheduling tables do not move the scoped fence.
+                    # Keep their counts in case this read consults one anyway.
+                    operational_at = connection_fence(self.store, live_connection).operational_counts()
 
-                memo_allowed = self._memo_failure(version) is None
-                if not _same_store_version(self._replay_store_version, version):
-                    self.clear_replay_memo()
-                    self._replay_store_version = version
-                elif not memo_allowed and (self._replay_memo or any(self._history_state.values())):
-                    self.clear_replay_memo()
-                generation = self._replay_generation
-                reader = TimelineCommitStore(
-                    TimelineReadSnapshot(self.store, connection),
-                    validate_prepared=self.validate_prepared, validate_event=self.validate_event,
-                    snapshot_version=version,
-                )
-                reader._replay_store_version = version
-                reader._replay_memo = self._replay_memo.copy()
-                reader._history_state = {name: values.copy() for name, values in self._history_state.items()}
-                # Event prefix lists are the only retained values updated in
-                # place. All other cached values are read-only or replaced.
-                reader._history_state["events"] = {
-                    key: events.copy() for key, events in self._history_state["events"].items()
-                }
-
-            with reader.verification_scope():
-                with reader.history_read_scope():
-                    result = read(reader)
-                memo_fallback = reader._verification.current["memo_fallback"]
-            # Release the SQLite snapshot before reading the live counters.
-            snapshot.close()
-
-            with self.store._mutex:
-                if memo_allowed and memo_fallback:
-                    # Native permissions can recover before this final sample.
-                    # Invalidate the generation that crossed the custody loss
-                    # before a retry can inherit it, even if the head moved.
-                    if generation == self._replay_generation:
+                    memo_allowed = self._memo_failure(version) is None
+                    if not _same_store_version(self._replay_store_version, version):
+                        if rows_only(self._replay_store_version, version):
+                            self.discard_row_proofs()
+                        else:
+                            self.clear_replay_memo()
+                        self._replay_store_version = version
+                    elif not memo_allowed and (self._replay_memo or any(self._history_state.values())):
                         self.clear_replay_memo()
-                    raise _head_busy("isolated-read final", "memo custody", _PostReadMovement)
-                if self.store.conn is not live_connection or self.store._lock_file != owner:
-                    raise _head_busy("isolated-read final", "connection or realm owner", _PostReadMovement)
-                authorize()
-                current = self._public_head(live_connection, project_id, timeline_id)
-                # Never hash under the live mutex. The isolated verifier used
-                # the usual digest checks; now require those same files to be
-                # present at the confirmed identities.
-                for object_id in reader._history_state["objects"]:
-                    # Bypass the live index. Only this reader's observed
-                    # identity can confirm the object it actually validated.
-                    identity = dict.get(reader.store.verified_cas, object_id)
-                    if identity is None or reader._cas().current_identity(object_id) != identity:
-                        raise _head_busy("isolated-read final", "verified CAS object")
-                if confirm is not None:
-                    confirm()
-                actual = self._store_version(allow_reopen=False)
-                if receipt is not None:
-                    receipt["live_total_changes_after"] = self.store.conn.total_changes
-                if (not _same_store_version(version, actual, allow_checkpoint=True)
-                        or current != expected or generation != self._replay_generation):
-                    raise _head_busy("isolated-read final", _moved_components(version, actual), _PostReadMovement)
-                memo_still_allowed = self._memo_failure(actual) is None
-                if memo_allowed and not memo_still_allowed:
-                    self.clear_replay_memo()
-                    raise _head_busy("isolated-read final", "memo custody", _PostReadMovement)
-                if memo_allowed and memo_still_allowed:
-                    self._replay_memo = reader._replay_memo
-                    self._history_state = reader._history_state
-                    self._replay_store_version = actual
-                self.store.verified_cas.update(reader.store.verified_cas)
-                return result
+                    generation = self._replay_generation
+                    reader = TimelineCommitStore(
+                        TimelineReadSnapshot(self.store, connection),
+                        validate_prepared=self.validate_prepared, validate_event=self.validate_event,
+                        snapshot_version=version,
+                    )
+                    reader._replay_store_version = version
+                    reader._replay_memo = self._replay_memo.copy()
+                    reader._history_state = {name: values.copy() for name, values in self._history_state.items()}
+                    # Event prefix lists are the only retained values updated in
+                    # place. All other cached values are read-only or replaced.
+                    reader._history_state["events"] = {
+                        key: events.copy() for key, events in self._history_state["events"].items()
+                    }
+
+                with reader.verification_scope():
+                    with reader.history_read_scope():
+                        result = read(reader)
+                    memo_fallback = reader._verification.current["memo_fallback"]
+                # Release the SQLite snapshot before reading the live counters.
+                snapshot.close()
+                consulted = getattr(connection, "consulted_tables", lambda: None)()
+
+                with self.store._mutex:
+                    if memo_allowed and memo_fallback:
+                        # Native permissions can recover before this final sample.
+                        # Invalidate the generation that crossed the custody loss
+                        # before a retry can inherit it, even if the head moved.
+                        if generation == self._replay_generation:
+                            self.clear_replay_memo()
+                        raise _head_busy("isolated-read final", "memo custody", _PostReadMovement)
+                    # From here on, a refused attempt may still hand its replay
+                    # proofs to the retry: they are keyed by input digests.
+                    retain = memo_allowed and not memo_fallback
+                    if self.store.conn is not live_connection or self.store._lock_file != owner:
+                        raise _head_busy("isolated-read final", "connection or realm owner", _PostReadMovement)
+                    authorize()
+                    current = self._public_head(live_connection, project_id, timeline_id)
+                    # Never hash under the live mutex. The isolated verifier used
+                    # the usual digest checks; now require those same files to be
+                    # present at the confirmed identities.
+                    for object_id in reader._history_state["objects"]:
+                        # Bypass the live index. Only this reader's observed
+                        # identity can confirm the object it actually validated.
+                        identity = dict.get(reader.store.verified_cas, object_id)
+                        if identity is None or reader._cas().current_identity(object_id) != identity:
+                            raise _head_busy("isolated-read final", "verified CAS object")
+                    if confirm is not None:
+                        confirm()
+                    actual = self._store_version(allow_reopen=False)
+                    if receipt is not None:
+                        receipt["live_total_changes_after"] = self.store.conn.total_changes
+                    if (not _same_store_version(version, actual, allow_checkpoint=True)
+                            or current != expected or generation != self._replay_generation):
+                        raise _head_busy("isolated-read final", _moved_components(version, actual), _PostReadMovement)
+                    widened = self._consulted_operational(consulted, operational_at, live_connection)
+                    memo_still_allowed = self._memo_failure(actual) is None
+                    if memo_allowed and not memo_still_allowed:
+                        retain = False
+                        self.clear_replay_memo()
+                        raise _head_busy("isolated-read final", "memo custody", _PostReadMovement)
+                    if memo_allowed and memo_still_allowed:
+                        self._replay_memo = reader._replay_memo
+                        if widened:
+                            # Row proofs that read scheduling tables would not
+                            # be fenced by later writes to them. Keep none.
+                            self.discard_row_proofs()
+                        else:
+                            self._history_state = reader._history_state
+                            self._replay_store_version = actual
+                    return result
+        except _PostReadMovement:
+            if retain and reader is not None:
+                self._retain_replay_proofs(reader)
+            raise
+        finally:
+            if reader is not None:
+                # Each identity was recorded only after its bytes were hashed
+                # (objects are immutable), whatever happened to the read.
+                with self.store._mutex:
+                    self.store.verified_cas.update(reader.store.verified_cas)
+
+    def _retain_replay_proofs(self, reader):
+        """Hand a moved attempt's digest-keyed replay proofs to the retry."""
+        with self.store._mutex:
+            try:
+                version = self._store_version(allow_reopen=False)
+            except (ProtocolError, OSError, sqlite3.Error):
+                return
+            if self._memo_failure(version) is None:
+                self._replay_memo.update(reader._replay_memo)
+
+    def _consulted_operational(self, consulted, operational_at, connection):
+        """Refuse movement in scheduling tables this read consulted; report any."""
+        fence = connection_fence(self.store, connection)
+        if consulted is None:
+            # The snapshot could not record its reads: assume all of them.
+            names = set(OPERATIONAL_TABLES)
+        else:
+            names = set()
+            for database, table in consulted:
+                if operational((database, table)):
+                    # SQLite names no database for reads such as COUNT(*).
+                    names.update(name for name in (("main", table), ("temp", table)) if name in OPERATIONAL_TABLES
+                                 and database in (None, name[0]))
+        if not names:
+            return False
+        moved = sorted(f"{database}.{table}" for database, table in names
+                       if fence.counts.get((database, table), 0) != operational_at.get((database, table), 0))
+        if consulted is not None:
+            _LOGGER.warning("timeline verification consulted scheduling tables %s; fence widened for this read",
+                            ", ".join(sorted(f"{database}.{table}" for database, table in names)))
+        if moved:
+            raise _head_busy("isolated-read final", "consulted " + ", ".join(moved), _PostReadMovement)
+        return True
 
     def verified_head(self, project_id, timeline_id, *, verify_selections):
         inputs = self._history_inputs
