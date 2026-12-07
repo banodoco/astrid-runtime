@@ -393,6 +393,31 @@ def test_invalid_hosted_origin_and_door_port_are_argparse_errors(capsys):
         astrid_cli.parser().parse_args(["up", "--door-port", "70000"])
 
 
+def test_restart_without_the_flag_keeps_the_origin_the_runtime_was_started_with(tmp_path):
+    from astrid_runtime import RuntimePaths
+
+    paths = RuntimePaths.sandbox(tmp_path / "home")
+    paths.discovery_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Started with --hosted-origin off: discovery records no door.
+    paths.discovery_path.write_text(json.dumps({"pid": 1}), encoding="utf-8")
+    args = astrid_cli.parser().parse_args(["restart"])
+    assert args.hosted_origin is None
+    assert astrid_cli._hosted_origin_for_restart(args, paths) == "off"
+
+    # Started with the hosted origin: restart keeps it.
+    paths.discovery_path.write_text(json.dumps({"pid": 1, "door_origin": HOSTED, "door_endpoint": "http://127.0.0.1:2"}), encoding="utf-8")
+    assert astrid_cli._hosted_origin_for_restart(args, paths) == HOSTED
+
+    # An explicit flag still wins over the recorded setting.
+    explicit = astrid_cli.parser().parse_args(["restart", "--hosted-origin", "off"])
+    assert astrid_cli._hosted_origin_for_restart(explicit, paths) == "off"
+
+
+def test_up_still_defaults_to_the_hosted_origin_not_the_recorded_one():
+    assert astrid_cli.parser().parse_args(["up"]).hosted_origin == "https://astrid.haus"
+
+
 def _result(door_origin):
     return BootstrapResult(
         "started", "realm-1", "Door Test", "http://127.0.0.1:1", "astrid-door-product", "astrid",
