@@ -49,16 +49,16 @@ def _native_backend():
         try:
             from . import darwin_process_binding
         except ImportError as exc:
-            raise ProcessBindingUnavailable("Darwin process binding provider is unavailable") from exc
+            raise ProcessBindingUnavailable("Darwin process binding provider is unavailable: platform custody gate cannot load the native provider") from exc
         return darwin_process_binding
-    raise ProcessBindingUnavailable("process binding provider is unavailable on this OS")
+    raise ProcessBindingUnavailable("process binding provider is unavailable on this OS: platform custody gate has no supported native provider")
 
 
 def _native_call(name, *args, **kwargs):
     provider = _native_backend()
     function = getattr(provider, name, None)
     if function is None:
-        raise ProcessBindingUnavailable(f"native process binding {name} is unavailable on this OS")
+        raise ProcessBindingUnavailable(f"native process binding {name} is unavailable on this OS: platform custody gate cannot supply the requested operation")
     try:
         return function(*args, **kwargs)
     except getattr(provider, "WindowsBindingError", ()) as exc:

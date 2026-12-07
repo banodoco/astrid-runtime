@@ -1,4 +1,4 @@
-"""Real retained custody spawn of the Agent host with installed packs (B1, darwin lane).
+"""Real retained custody spawn of the Agent host with installed packs (E1, installed host-spawn matrix).
 
 The Runtime is started for real (``runtime_protocol start --worker-profile``), its
 local worker start spawns the real Agent generic host under retained custody, and
@@ -10,11 +10,8 @@ was edited after install. The evidence is the assertions:
 * the granted pack's executor registers and a task on it runs to ``succeeded``;
 * the ungranted pack is named in discovery.json with its reason and never registers.
 
-Lane: ``darwin_native`` (run by the ``darwin-native`` CI job, deselected and skipped
-elsewhere; tests/lanes.py). The host-only custody spawn is a Darwin path; on a darwin
-lane a broken spawn fails this test, it never skips. It needs the Astrid Agent
-installed as a distribution in the test interpreter (the release digest is taken
-from its RECORD) and ``git`` on PATH; a missing prerequisite is a failure.
+The automatic host-spawn matrix installs both distributions into the same interpreter.
+A missing installed RECORD or git prerequisite is a failure on every OS.
 """
 from __future__ import annotations
 
@@ -163,33 +160,26 @@ runpy.run_module("runtime_protocol", run_name="__main__", alter_sys=True)
 """
 
 
-class KnownSourceClosureMismatch(AssertionError):
-    """The one remaining product mismatch: Agent and Runtime measure different source closures for an installed pair."""
+def _isolated_environment(home):
+    environment = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    environment["HOME"] = str(home)
+    if os.name == "nt":
+        environment["USERPROFILE"] = str(home)
+    return environment
 
 
-@pytest.mark.darwin_native
-@pytest.mark.xfail(
-    strict=True, raises=KnownSourceClosureMismatch,
-    reason=(
-        "[declared-xfail:installed-pair-source-closure] "
-        "the Agent and Runtime measure different source-closure digests for an installed pair, so "
-        "the darwin custody spawn is refused as 'differs from original launch'; proven by CI run "
-        "42602337622 (darwin-native job 129109610936 at 49a062c raised KnownSourceClosureMismatch "
-        "under the strict xfail); fixed by astrid-dev Plan 38"
-    ),
-)
+@pytest.mark.host_spawn
 def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungranted(tmp_path, owned_process_groups):
     base = tmp_path.resolve()
     home, realm, support = base / "home", base / "realm", base / "support"
     home.mkdir(); support.mkdir(mode=0o700)
     python = Path(os.path.abspath(sys.executable))
-    environment = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
-    environment["HOME"] = str(home)
+    environment = _isolated_environment(home)
     source = _source_repository(base / "source")
     for pack in ("granted", "ungranted"):
         subprocess.run([str(python), "-c", "import sys; from astrid.core.pack.cli import main; sys.exit(main(sys.argv[1:]))",
             "add", "--pack-id", pack, "--subpath", "packs/" + pack, "--revision", "main", "--yes", str(source)],
-            check=True, env=environment, capture_output=True)
+            check=True, env=environment, capture_output=True, cwd=str(base))
     collection = home / "Astrid" / "packs"
     granted, ungranted = collection / "granted", collection / "ungranted"
     record_path = ungranted / ".build" / "definitions.json"
@@ -200,7 +190,7 @@ def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungrante
 
     realm_id = str(uuid.uuid4())
     subprocess.run([str(python), "-m", "runtime_protocol", "create", "--root", str(realm), "--realm-id", realm_id],
-        check=True, env=environment)
+        check=True, env=environment, cwd=str(base))
     argv_record = base / "host-argv.jsonl"
     log_path = base / "runtime.log"
     with log_path.open("w") as log:
@@ -250,15 +240,7 @@ def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungrante
 
     status, started = call("POST", "/v1/control/local-worker/start",
         {"profile_id": "astrid", "expected_workspace_uuid": realm_id})
-    # Only the known product mismatch is excused: the start is refused with the host's "response differs"
-    # (it rejected the profile's closure pin) while the Agent and the Runtime really do measure different
-    # closures for this installed pair. Every earlier fixture layer and any other failure stays a failure.
-    if status == 409 and "differs from original launch" in str(started):
-        from astrid.core.source_identity import source_checkout_closure as agent_closure
-        from runtime_protocol.verified_host_launch import source_checkout_closure as runtime_closure
-        site = Path(sysconfig.get_paths()["purelib"]).resolve()
-        if agent_closure(site)["digest"] != runtime_closure(site)["digest"]:
-            raise KnownSourceClosureMismatch(started)
+    assert status == 200, (started, log_tail())
 
     # (1) The verified host argv carries the granted installed root, never the refused one.
     launches = [json.loads(line) for line in argv_record.read_text().splitlines()]
@@ -277,7 +259,6 @@ def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungrante
 
     # (3) The real spawn succeeded; the granted executor registers (the ungranted one
     # never does) and runs.
-    assert status == 200, (started, log_tail())
     deadline = time.monotonic() + 60
     while True:
         capabilities = _capability_catalog(call, deadline=deadline, log_tail=log_tail)

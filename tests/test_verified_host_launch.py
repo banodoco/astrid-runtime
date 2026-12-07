@@ -331,7 +331,11 @@ def test_failed_authority_materialization_edges_never_issue(tmp_path,edge):
     if edge=='module':f.args['host_argv'][2]='shadow.host'
     if edge=='protection':f.lease.broken=True
     if edge=='launcher':f.launcher.write_text('changed')
-    with pytest.raises(gate.HostLaunchError):f.verifier.verify(**f.args)
+    with pytest.raises(gate.HostLaunchError) as refusal:f.verifier.verify(**f.args)
+    if edge=='component':
+        assert 'source closure gate' in str(refusal.value)
+        assert f.record['source_components'][0]['component'] in str(refusal.value)
+        assert 'repair the installed pair' in str(refusal.value)
     assert f.verifier._issued=={}
 
 

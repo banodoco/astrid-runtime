@@ -537,3 +537,23 @@ def test_an_entry_with_neither_a_job_nor_no_ci_is_rejected(monkeypatch) -> None:
         test_every_declared_job_exists_and_runs_a_test_of_the_entry()
     monkeypatch.setattr(_this, "SKIP_REGISTRY", {"bare": DeclaredSkip("bare", "os_name == 'nt'", "demo", (), no_ci="not supported")})
     test_every_declared_job_exists_and_runs_a_test_of_the_entry()
+
+
+def test_installed_host_spawn_is_automatic_and_blocking_on_all_three_os() -> None:
+    workflow = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())
+    job = _job_from_spec("ci.yml", "host-spawn", workflow["jobs"]["host-spawn"], {"push", "pull_request"})
+    assert job.oses == {"linux": True, "macos": True, "windows": True}
+    assert job.triggers & AUTOMATIC_TRIGGERS
+    assert len(job.commands) == 1
+    command = job.commands[0]
+    assert command.marker_expression == ""
+    assert command.keyword_expression is None
+    assert command.paths == ["tests/test_host_only_spawn.py", "tests/test_installed_pack_custody_spawn.py"]
+    assert command.blocking == job.oses
+    assert "installed-pair-source-closure" not in lanes.DECLARED_XFAILS
+    for path in command.paths:
+        tree = ast.parse((REPO / path).read_text())
+        tests = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")]
+        assert tests
+        for node in tests:
+            assert {ast.unparse(decorator) for decorator in node.decorator_list} == {"pytest.mark.host_spawn"}

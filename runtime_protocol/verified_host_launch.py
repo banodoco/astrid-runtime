@@ -193,7 +193,7 @@ def source_checkout_closure(checkout):
     for name, relative in components.items():
         path = root / relative
         _no_alias(path)
-        if not path.exists(): raise HostLaunchError("source closure component is missing")
+        if not path.exists(): raise HostLaunchError(f"source closure component is missing: {name}; repair the installed pair")
         if path.is_file():
             value = hashlib.sha256(path.read_bytes()).hexdigest()
         else:
@@ -429,7 +429,13 @@ class HostLaunchVerifier:
         self._read(_absolute(launcher["path"]), launcher["sha256"])
         closure = source_checkout_closure(config["source_checkout"])
         if closure["digest"] != protocol["source_closure_digest"] or canonical(closure["components"]) != canonical(record["source_components"]):
-            raise HostLaunchError("materialized source closure differs from reviewed components")
+            changed = [entry["component"] for entry in closure["components"]
+                       if entry not in record["source_components"]]
+            detail = "selected digest differs" if closure["digest"] != protocol["source_closure_digest"] else "reviewed component records differ"
+            if changed:
+                detail += "; measured components differing from review: " + ", ".join(changed)
+            raise HostLaunchError("materialized source closure differs from reviewed components: source closure gate: "
+                                  + detail + "; repair the installed pair and reselect the profile")
         mapping = self._import_mapping(binding["import_roots"], inventories, runtime)
         expected_host = str(Path(config["source_checkout"]) / "astrid/core/execution/generic_host.py")
         if mapping[HOST_MODULE]["path"] != expected_host:

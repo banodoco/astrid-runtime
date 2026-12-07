@@ -149,8 +149,9 @@ def test_unknown_backend_has_a_named_refusal(monkeypatch):
         lambda: binding.signal([0] * 8, platform.TERM),
         lambda: binding.resume_once(object()),
     ):
-        with pytest.raises(binding.ProcessBindingUnavailable):
+        with pytest.raises(binding.ProcessBindingUnavailable) as refusal:
             operation()
+        assert "platform custody gate" in str(refusal.value) or "one-shot resume" in str(refusal.value)
 
 
 @requires_linux_tree_custody

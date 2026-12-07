@@ -471,7 +471,14 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
                 "processes": {"host": {"pid": process.pid, "birth_id": handle.birth_id}},
                 "session_config_digest": profile.session_config_digest}
             if prepared != expected:
-                raise ConflictError("host-only preparation response differs from original launch")
+                fields = [key for key, value in expected.items() if prepared.get(key) != value or key not in prepared]
+                if "processes" in fields:
+                    fields[fields.index("processes")] = "host PID/birth identity"
+                if set(prepared) - set(expected):
+                    fields.append("unexpected response fields")
+                raise ConflictError("host-only preparation response differs from original launch: "
+                                    "acknowledgement gate; differing or missing fields: "
+                                    + ", ".join(fields) + "; inspect host startup logs and retry only after custody cleanup")
             handle.report_value = self._host_only_report(handle)
             return handle
         except BaseException as primary:
