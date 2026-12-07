@@ -259,3 +259,108 @@ def capture_source_identity(runtime_checkout: Path, agent_checkout: Path) -> dic
         "dirty": runtime_dirty or agent_dirty,
         "dirty_hash": digest.hexdigest(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Loaded-file manifest
+#
+# A source owner's whole-tree identity says "what a client would run", not
+# "what the owner runs". Python code the owner already imported cannot change
+# underneath it, so only edits to files the owner actually loaded can make a
+# client incompatible. The owner therefore publishes ``{key: sha256}`` for every
+# module it has loaded from the two checkouts; clients re-hash just those files.
+# Keys are ``runtime:<posix path>`` or ``agent:<posix path>`` relative to the
+# respective checkout root.
+
+MANIFEST_FIELD = "loaded_manifest"
+_ROOT_LABELS = ("runtime", "agent")
+_MAX_MANIFEST_ENTRIES = 50_000
+
+
+def hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class LoadedSourceManifest:
+    """Hashes of the source files an owner process has loaded from two checkouts.
+
+    ``refresh`` scans ``sys.modules`` and hashes each newly seen file once; a
+    recorded file is never re-hashed, so the manifest describes the bytes as of
+    first sight. It runs at owner start and on every owner identity probe.
+    """
+
+    def __init__(self, runtime_checkout: Path, agent_checkout: Path):
+        import threading
+        roots = []
+        for label, root in zip(_ROOT_LABELS, (runtime_checkout, agent_checkout)):
+            for candidate in {os.path.abspath(root), os.path.realpath(root)}:
+                roots.append((label, candidate))
+        # Longest root first so a nested checkout is attributed to the inner one.
+        self._roots = sorted(roots, key=lambda item: len(item[1]), reverse=True)
+        self._entries: dict[str, str] = {}
+        self._lock = threading.Lock()
+
+    def _key(self, filename: str) -> str | None:
+        for candidate in {os.path.abspath(filename), os.path.realpath(filename)}:
+            for label, root in self._roots:
+                try:
+                    relative = os.path.relpath(candidate, root)
+                except ValueError:
+                    continue
+                if relative == os.curdir or relative == os.pardir or relative.startswith(os.pardir + os.sep):
+                    continue
+                return f"{label}:{Path(relative).as_posix()}"
+        return None
+
+    def refresh(self) -> dict[str, str]:
+        import sys
+        with self._lock:
+            for module in list(sys.modules.values()):
+                filename = getattr(module, "__file__", None)
+                if not isinstance(filename, str) or not filename:
+                    continue
+                key = self._key(filename)
+                if key is None or key in self._entries:
+                    continue
+                try:
+                    self._entries[key] = hash_file(Path(filename))
+                except OSError:
+                    continue
+            return dict(self._entries)
+
+
+def validate_manifest(value) -> dict[str, str] | None:
+    """Return a well-formed non-empty manifest, or None (fail closed)."""
+    if not isinstance(value, dict) or not value or len(value) > _MAX_MANIFEST_ENTRIES:
+        return None
+    for key, digest in value.items():
+        if not isinstance(key, str) or not isinstance(digest, str):
+            return None
+        label, _, relative = key.partition(":")
+        parts = relative.split("/")
+        if (label not in _ROOT_LABELS or not relative or relative.startswith("/")
+                or any(part in ("", ".", "..") for part in parts)):
+            return None
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            return None
+    return dict(value)
+
+
+def changed_manifest_files(manifest: dict[str, str], runtime_checkout: Path,
+                           agent_checkout: Path) -> list[str]:
+    """Sorted manifest keys whose bytes on disk differ or are missing."""
+    roots = {"runtime": Path(runtime_checkout), "agent": Path(agent_checkout)}
+    changed = []
+    for key in sorted(manifest):
+        label, _, relative = key.partition(":")
+        try:
+            current = hash_file(roots[label] / relative)
+        except OSError:
+            current = None
+        if current != manifest[key]:
+            changed.append(key)
+    return changed

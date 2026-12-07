@@ -859,6 +859,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 )
                 health["identity"] = getattr(daemon, "startup_identity", None)
                 health["services"] = daemon.service_status()
+                if self._is_owner_identity_probe():
+                    loaded = getattr(daemon, "loaded_manifest", None)
+                    if loaded is not None:
+                        health["loaded_manifest"] = loaded
             return self._send(200, health)
         if path == ["v1", "credentials"] and method == "POST":
             self._identity("credentials:provision")
