@@ -3107,7 +3107,7 @@ class RuntimeService:
             result.setdefault(key, default)
         if not isinstance(result["config"], dict) or not isinstance(result["registry"], dict):
             raise ValidationError("parent composition config and registry must be objects")
-        RuntimeService._validate_timeline_track_roles(result["config"])
+        RuntimeService._validate_timeline_statuses(result["config"])
         if not isinstance(result["clips"], list) or not isinstance(result["occurrences"], list):
             raise ValidationError("parent composition clips and occurrences must be lists")
         for clip in result["clips"]:
