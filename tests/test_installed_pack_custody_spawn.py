@@ -94,8 +94,9 @@ def _selected_interpreter_identity(python):
     }
 
 
-def _worker_profile(base, support, python):
+def _worker_profile(base, support, python, *, include_granted_pack=False):
     from astrid.core.gateway.dispatch import compose_profile_handoff
+    from runtime_protocol import platform as runtime_platform
     from runtime_protocol.local_worker import _digest
     from runtime_protocol.local_worker_composition import _owner_machine_id
     from runtime_protocol.verified_host_launch import raw_digest, source_checkout_closure
@@ -105,10 +106,26 @@ def _worker_profile(base, support, python):
         for name in ("astrid", "astrid-runtime")}
     interpreter = _selected_interpreter_identity(python)
     print(json.dumps({"installed_profile_interpreter": interpreter}, sort_keys=True))
+    runtime_platform.private_directory(support)
+    assert runtime_platform.is_owner_only(support, directory=True), support
     boot = support / "astrid-host" / "boot-manifest.json"
     handoff = compose_profile_handoff(boot, support_root=support)  # its "sha256" is the stamped pin the host verifies
+    capability_matrix = None
+    if include_granted_pack:
+        packaged_matrix = site / "astrid" / "resources" / "astrid-beta-capabilities.json"
+        matrix = json.loads(packaged_matrix.read_text(encoding="utf-8"))
+        matrix["capabilities"].append({
+            "id": "granted.echo",
+            "disposition": "optional",
+            "evidence_reason": "Granted installed-pack custody fixture.",
+            "adapter_family": "cpu",
+            "resource_keys": ["cpu"],
+        })
+        matrix_path = support / "custody-capability-matrix.json"
+        matrix_path.write_text(json.dumps(matrix), encoding="utf-8")
+        capability_matrix = str(matrix_path)
     launch = {"source_checkout": str(site), "pack_root": str(site / "astrid" / "packs"), "boot_manifest_path": str(boot),
-        "boot_manifest_hash": "sha256:" + handoff["sha256"], "capability_matrix": None,
+        "boot_manifest_hash": "sha256:" + handoff["sha256"], "capability_matrix": capability_matrix,
         "environment": {}, "max_concurrency": 2}
     profile = {"execution_mode": "host_only_cpu", "profile_id": "astrid", "machine_id": _owner_machine_id(),
         **interpreter, "session_config_digest": _digest(launch), "profile_revision": "1",
@@ -142,6 +159,24 @@ def _capability_catalog(call, *, deadline, log_tail):
         assert isinstance(cursor, str) and cursor and cursor not in seen, (listing, log_tail())
         seen.add(cursor)
         assert time.monotonic() < deadline, (capabilities, log_tail())
+
+
+SETTLE_INSTALLED_PACKS = """
+import sys
+from pathlib import Path
+
+from astrid.core.execution.generic_host import GenericPackHost
+from astrid.core.pack.transaction import refresh_pending
+from astrid.personal_packs_root import resolve_personal_packs_root
+
+collection = Path(sys.argv[1]).resolve()
+assert resolve_personal_packs_root() == collection
+assert refresh_pending(packs_root=collection)
+host = GenericPackHost(pack_roots=[], personal_collection=True)
+assert host.acknowledge_pack_refresh(), host._pack_refresh_reason
+assert {"granted.echo", "ungranted.echo"} <= host.capabilities.keys()
+assert not refresh_pending(packs_root=collection)
+"""
 
 
 # Records the exact argv the Runtime's custody build hands the verified launcher (the
@@ -229,7 +264,7 @@ def test_core_hivemind_custody_requires_the_measured_installed_root(tmp_path):
 def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungranted(tmp_path, owned_process_groups):
     base = tmp_path.resolve()
     home, realm, support = base / "home", base / "realm", base / "support"
-    home.mkdir(); support.mkdir(mode=0o700)
+    home.mkdir()
     python = Path(os.path.abspath(sys.executable))
     environment = _isolated_environment(home)
     source = _source_repository(base / "source")
@@ -238,12 +273,15 @@ def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungrante
             "add", "--pack-id", pack, "--subpath", "packs/" + pack, "--revision", "main", "--yes", str(source)],
             check=True, env=environment, capture_output=True, cwd=str(base))
     collection = home / "Astrid" / "packs"
+    # Settle the intact install through normal refresh before the custody refusal.
+    subprocess.run([str(python), "-c", SETTLE_INSTALLED_PACKS, str(collection)],
+        check=True, env=environment, cwd=str(base), timeout=120)
     granted, ungranted = collection / "granted", collection / "ungranted"
     record_path = ungranted / ".build" / "definitions.json"
     record = json.loads(record_path.read_text())
     record["definitions"][0]["capability_id"] = "ungranted.forged"
     record_path.write_text(json.dumps(record))
-    profile = _worker_profile(base, support, python)
+    profile = _worker_profile(base, support, python, include_granted_pack=True)
 
     realm_id = str(uuid.uuid4())
     _create_spawn_realm(python, realm, realm_id, environment=environment, cwd=base)

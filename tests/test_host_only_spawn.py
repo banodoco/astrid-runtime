@@ -20,7 +20,7 @@ from tests.test_installed_pack_custody_spawn import _capability_catalog, _create
 def test_real_host_spawn_runs_builtin_task(tmp_path, owned_process_groups):
     base = tmp_path.resolve()
     home, realm, support = base / "home", base / "realm", base / "support"
-    home.mkdir(); support.mkdir(mode=0o700)
+    home.mkdir()
     python = Path(os.path.abspath(sys.executable))
     environment = _isolated_environment(home)
     profile = _worker_profile(base, support, python)
