@@ -250,5 +250,11 @@ def test_create_next_action_matches_install_route(tmp_path, monkeypatch):
 
     mac_paths = RuntimePaths.current(data_root=tmp_path / "support-mac")
     monkeypatch.setattr(workspace_module, "_is_macos", lambda: True)
-    result = configure_workspace(mac_paths, boundary, config, mode="create", realm_root=tmp_path / "ws-mac", realm_id=None)
+    installed = BootstrapConfig(source_profile=SourceProfile("astrid", str(tmp_path), str(tmp_path)))
+    result = configure_workspace(mac_paths, boundary, installed, mode="create", realm_root=tmp_path / "ws-mac", realm_id=None)
     assert result["next_action"] == "astrid-runtime up"
+
+    # A macOS source checkout still starts with the foreground run form.
+    src_paths = RuntimePaths.current(data_root=tmp_path / "support-mac-src")
+    result = configure_workspace(src_paths, boundary, config, mode="create", realm_root=tmp_path / "ws-mac-src", realm_id=None)
+    assert result["next_action"].startswith("python -m astrid_runtime run --profile astrid")

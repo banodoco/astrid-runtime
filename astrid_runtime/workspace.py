@@ -245,9 +245,10 @@ def _start_command(paths: RuntimePaths, config: BootstrapConfig) -> str:
     """The start command that applies to this install.
 
     ``astrid-runtime up`` is the macOS launcher route. Elsewhere (Linux, or a
-    source checkout) the foreground ``run`` form is the documented start.
+    source checkout named by a source manifest) the foreground ``run`` form
+    is the documented start.
     """
-    if _is_macos():
+    if _is_macos() and config.source_manifest is None:
         return "astrid-runtime up"
     parts = [
         "python -m astrid_runtime run",
