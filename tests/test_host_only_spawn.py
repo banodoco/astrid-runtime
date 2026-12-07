@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_installed_pack_custody_spawn import _capability_catalog, _isolated_environment, _worker_profile
+from tests.test_installed_pack_custody_spawn import _capability_catalog, _create_spawn_realm, _isolated_environment, _worker_profile
 
 
 @pytest.mark.host_spawn
@@ -26,8 +26,7 @@ def test_real_host_spawn_runs_builtin_task(tmp_path, owned_process_groups):
     profile = _worker_profile(base, support, python)
 
     realm_id = str(uuid.uuid4())
-    subprocess.run([str(python), "-m", "runtime_protocol", "create", "--root", str(realm), "--realm-id", realm_id],
-        check=True, env=environment, cwd=str(base))
+    _create_spawn_realm(python, realm, realm_id, environment=environment, cwd=base)
     log_path = base / "runtime.log"
     with log_path.open("w") as log:
         runtime = owned_process_groups.popen([str(python), "-m", "runtime_protocol", "start",

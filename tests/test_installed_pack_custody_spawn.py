@@ -28,6 +28,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -168,6 +169,62 @@ def _isolated_environment(home):
     return environment
 
 
+def _create_spawn_realm(python, realm, realm_id, *, environment, cwd):
+    subprocess.run([str(python), "-m", "runtime_protocol", "create", "--root", str(realm), "--realm-id", realm_id],
+        check=True, env=environment, cwd=str(cwd))
+    if sys.platform == "win32":
+        from runtime_protocol import platform as runtime_platform
+
+        database = realm / "realm.sqlite3"
+        assert database.is_file(), database
+        runtime_platform.owner_only(database)
+        assert runtime_platform.is_owner_only(database), database
+
+
+@pytest.mark.host_spawn
+def test_core_hivemind_custody_requires_the_measured_installed_root(tmp_path):
+    from astrid.core.execution.generic_host import HostError, _RuntimeSourceCustody
+    from runtime_protocol import platform as runtime_platform
+    from runtime_protocol.external_pack_sources import _state_path
+    from runtime_protocol.local_execution_handoff import write_protected
+    from runtime_protocol.verified_host_launch import _RuntimeExternalSources, canonical, raw_digest, source_checkout_closure
+
+    site = Path(sysconfig.get_paths()["purelib"]).resolve()
+    assert _installed_record("astrid", site) and _installed_record("astrid-runtime", site)
+    closure = source_checkout_closure(site)
+    support = tmp_path.resolve() / "support"
+    scope = {"operation_id": "operation", "channel_id": "channel", "owner_epoch": "owner", "custody_scope": "scope"}
+    profile = {"execution_mode": "host_only_cpu", "workspace_uuid": str(uuid.uuid4()), "support_root": str(support),
+        "host_launch": {"source_checkout": str(site), "pack_root": str(site / "astrid" / "packs")},
+        "host_protocol": {"source_closure_digest": closure["digest"]}}
+    state = _state_path(support)
+    runtime_platform.private_directory(state.parent)
+    write_protected(state, {"workspace_uuid": profile["workspace_uuid"], "grants": []})
+
+    def bind(selected_profile):
+        capture = canonical({"scope": scope, "selected_profile_digest": raw_digest(selected_profile), "sources": []})
+        custody = _RuntimeSourceCustody(_RuntimeExternalSources(capture))
+        custody.bind({**scope, "profile": selected_profile})
+        return custody
+
+    def record(root, capability_id="hivemind.search"):
+        return SimpleNamespace(id=capability_id, source_root=root, manifest_path=root / "pack.yaml")
+
+    core_hivemind = record(site / "astrid" / "core" / "hivemind")
+    installed = bind(profile)
+    assert installed.select(core_hivemind) is None
+    outside = tmp_path.resolve() / "other" / "astrid" / "core" / "hivemind"
+    outside.mkdir(parents=True)
+    (outside / "pack.yaml").write_bytes(core_hivemind.manifest_path.read_bytes())
+    with pytest.raises(HostError, match="^external source has no Runtime owner grant$"):
+        installed.select(record(outside))
+
+    editable = bind({**profile, "execution_mode": "worker_engine"})
+    assert editable.select(record(site / "astrid" / "packs" / "rendering", "rendering.timeline_prepare_import")) is None
+    with pytest.raises(HostError, match="^external source has no Runtime owner grant$"):
+        editable.select(core_hivemind)
+
+
 @pytest.mark.host_spawn
 def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungranted(tmp_path, owned_process_groups):
     base = tmp_path.resolve()
@@ -189,8 +246,7 @@ def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungrante
     profile = _worker_profile(base, support, python)
 
     realm_id = str(uuid.uuid4())
-    subprocess.run([str(python), "-m", "runtime_protocol", "create", "--root", str(realm), "--realm-id", realm_id],
-        check=True, env=environment, cwd=str(base))
+    _create_spawn_realm(python, realm, realm_id, environment=environment, cwd=base)
     argv_record = base / "host-argv.jsonl"
     log_path = base / "runtime.log"
     with log_path.open("w") as log:
@@ -262,7 +318,7 @@ def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungrante
     deadline = time.monotonic() + 60
     while True:
         capabilities = _capability_catalog(call, deadline=deadline, log_tail=log_tail)
-        if capabilities.get("granted.echo", {}).get("status") == "ready":
+        if capabilities.get("granted.echo", {}).get("status") == "ready" and "hivemind.search" in capabilities:
             break
         assert runtime.poll() is None, "Runtime exited before registration:\n" + log_tail()
         assert time.monotonic() < deadline, (capabilities, log_tail())

@@ -282,13 +282,38 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check --no-input --require-hashes -r "$GITHUB_WORKSPACE/../astrid-agent/requirements/runtime.lock"
           python -m pip install --disable-pip-version-check --no-input --no-deps "$GITHUB_WORKSPACE/../astrid-agent"
+      - name: Read the Agent's pinned VibeComfy revision
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        id: host-spawn-vibecomfy-pin
+        shell: bash
+        run: |
+          revision="$(python "$GITHUB_WORKSPACE/../astrid-agent/scripts/vibecomfy_pin.py")"
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - name: Check out VibeComfy at the pinned engine revision
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/VibeComfy
+          ref: ${{ steps.host-spawn-vibecomfy-pin.outputs.revision }}
+          path: vibecomfy-checkout
+          persist-credentials: false
+      - name: Install VibeComfy into the measured Python environment
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        shell: bash
+        env:
+          VIBECOMFY_REVISION: ${{ steps.host-spawn-vibecomfy-pin.outputs.revision }}
+        run: |
+          test "$(git -C vibecomfy-checkout rev-parse HEAD)" = "$VIBECOMFY_REVISION"
+          echo "VibeComfy: $VIBECOMFY_REVISION"
+          python -m pip install --disable-pip-version-check --no-input --no-deps ./vibecomfy-checkout
       - name: Record exact installed pair
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           echo "Runtime: $GITHUB_SHA"
           echo "Agent: $(git -C "$GITHUB_WORKSPACE/../astrid-agent" rev-parse HEAD)"
-      - name: Installed host spawn (both tests, no marker filtering)
+      - name: Installed host spawn and source custody controls
         shell: bash
         run: python -m pytest -q -rA -m "" tests/test_host_only_spawn.py tests/test_installed_pack_custody_spawn.py
 
