@@ -1421,3 +1421,182 @@ def test_member_scoped_clip_removal_still_refuses_unproven_list_effects(case):
     step_output, boundary, step, records, after = _member_removal_case(**case)
     with pytest.raises(CommitRejected):
         step_output(boundary, step, records, after)
+
+
+def _numeric_inverse_image(revision, at):
+    rows = [{"id": "clip-a", "at": at}]
+    payload = {"config": {"clips": copy.deepcopy(rows)}, "clips": rows, "occurrences": []}
+    return {"parent": {"revision_id": revision, "content_digest": digest(payload), "payload": payload}}
+
+
+def _numeric_inverse_observations(before, after):
+    first = before["parent"]["payload"]["clips"][0]["at"]
+    last = after["parent"]["payload"]["clips"][0]["at"]
+    observed = {"state": "present", "value": first}
+    return (
+        {"ref": "parent/clip:clip-a", "path": ["at"], "before": observed,
+         "after": {"state": "present", "value": last}},
+        {"op": "set", "ref": "parent", "path": ["config", "clips", "id:clip-a", "at"],
+         "before": copy.deepcopy(observed), "value": last},
+    )
+
+
+def _numeric_inverse_history(publication, records):
+    # This fixture enters at the authenticated history-projection seam. The
+    # integration tests separately exercise actual store/receipt authentication.
+    return {publication: {"publication_id": publication, "intent": "recorded",
+                          "receipt": {"receipt_id": publication}, "records": records}}
+
+
+def _numeric_inverse_projection(publication, boundary, stages):
+    """Describe reverse execution, with explicit stage and effect provenance."""
+    head = {"revision_id": boundary["parent"]["revision_id"], "publication_id": publication}
+    request_value = {"base_revision_id": head["revision_id"], "base_publication_id": publication}
+    record = {"ordinal": 0, "command": {"op": "timeline.inverse", "args": {"publications": [publication]}},
+              "writes": [], "derived_writes": [], "bindings": []}
+    step = {"id": "inverse", "command_ordinals": [0], "patch": []}
+    current = boundary
+    for source_step, source_ordinals, target in stages:
+        native_start, effect_start = len(record["writes"]), len(step["patch"])
+        if target is not None:
+            write, effect = _numeric_inverse_observations(current, target)
+            record["writes"].append(write)
+            step["patch"].append(effect)
+        record["bindings"].append({
+            "key": "inverse.stage", "ref": "parent", "policy": "fixed", "dependencies": [],
+            "boundary": {"publication_id": publication, "step_id": source_step,
+                         "command_ordinals": source_ordinals,
+                         "native_write_range": [native_start, len(record["writes"])],
+                         "effect_range": [effect_start, len(step["patch"])]},
+        })
+        if target is not None:
+            for side, image in (("before", current), ("after", target)):
+                record["bindings"].append({
+                    "key": "commit.effect", "ref": "parent", "physical_ref": "parent",
+                    "revision_id": image["parent"]["revision_id"],
+                    "content_digest": image["parent"]["content_digest"],
+                    "policy": "fixed", "dependencies": [], "path": effect["path"],
+                    "effect_ordinal": effect_start,
+                    "boundary": {**request_value, "evaluated_head": head, "step_id": step["id"],
+                                 "command_ordinal": 0, "phase": "effect", "side": side},
+                })
+            current = target
+    return request_value, head, {"commands": [record], "steps": [step], "undo_of": [publication]}
+
+
+def _numeric_inverse_case(values):
+    original, middle, landed = [_numeric_inverse_image(revision, at) for revision, at in
+                                zip(("original-parent", "middle-parent", "landed-parent"), values)]
+    commands, steps = [], []
+    for ordinal, (before, after) in enumerate(((original, middle), (middle, landed))):
+        write, effect = _numeric_inverse_observations(before, after)
+        # Older native source captures need not have newer physical bindings.
+        commands.append({"ordinal": ordinal, "command": {"op": "clip.move"},
+                         "writes": [write], "bindings": []})
+        steps.append({"id": "move-" + str(ordinal), "command_ordinals": [ordinal], "patch": [effect]})
+    commands.append({"ordinal": 2, "command": {"op": "media.admit"}, "writes": [], "bindings": []})
+    steps.append({"id": "admission", "command_ordinals": [2], "patch": []})
+    history = _numeric_inverse_history("forward-publication", {"commands": commands, "steps": steps})
+    request_value, head, records = _numeric_inverse_projection("forward-publication", landed, [
+        ("admission", [2], None), ("move-1", [1], middle), ("move-0", [0], original),
+    ])
+    return original, middle, landed, request_value, head, records, history
+
+
+def _authenticate_numeric_inverse(boundary, output, accepted, request_value, head, records, history):
+    from runtime_protocol.timeline_commit_auth import _inverse_stage_boundaries
+
+    step = records["steps"][0]
+    effect_boundaries = _inverse_stage_boundaries(boundary, output, step, records, accepted,
+                                                  boundary, history)
+    validate_bindings(request_value, records, head, boundary, output, step, 0, {}, boundary,
+                      boundary, effect_boundaries=effect_boundaries)
+    return effect_boundaries
+
+
+@pytest.mark.parametrize("values", [(0, 0.0, 0.75), (0.0, 0, 0.75), (0.25, 0.5, 0.75)],
+                         ids=["integer-zero", "float-zero", "nonzero"])
+def test_inverse_admission_only_stage_carries_exact_parent_and_nested_reverse_images(values):
+    from runtime_protocol.timeline_commit_auth import step_output
+    from runtime_protocol.util import canonical_json
+
+    original, middle, landed, request_value, head, records, history = _numeric_inverse_case(values)
+    assert original["parent"]["content_digest"] != middle["parent"]["content_digest"]
+    frozen = canonical_json((landed, original, records, history))
+    output = step_output(landed, records["steps"][0], records, original, original=landed)
+    assert canonical_json(output) == canonical_json(original)
+    boundaries = _authenticate_numeric_inverse(landed, output, original, request_value, head, records, history)
+    # Admission is first in reverse execution and has no effect binding. The
+    # first effect must see the exact authenticated input, not a later pin.
+    assert canonical_json(boundaries) == canonical_json({0: (landed, middle), 1: (middle, original)})
+    assert canonical_json((landed, original, records, history)) == frozen
+
+    inverse_history = _numeric_inverse_history("inverse-publication", records)
+    redo_request, redo_head, redo_records = _numeric_inverse_projection("inverse-publication", original, [
+        ("inverse", [0], middle), ("inverse", [0], landed), ("inverse", [0], None),
+    ])
+    redo_output = step_output(original, redo_records["steps"][0], redo_records, landed, original=original)
+    assert canonical_json(redo_output) == canonical_json(landed)
+    redo_boundaries = _authenticate_numeric_inverse(original, redo_output, landed, redo_request, redo_head,
+                                                     redo_records, inverse_history)
+    assert canonical_json(redo_boundaries) == canonical_json({0: (original, middle), 1: (middle, landed)})
+    assert canonical_json((landed, original, records, history)) == frozen
+
+
+@pytest.mark.parametrize("damage", ["empty-with-effect", "foreign-stage", "wrong-source-step", "missing-source",
+                                    "boolean-range", "missing-pin", "wrong-digest", "foreign-pin", "later-pin",
+                                    "wrong-output"])
+def test_inverse_admission_only_stage_refuses_tampered_partitions_and_parent_images(damage):
+    original, middle, landed, request_value, head, records, history = _numeric_inverse_case((0.25, 0.5, 0.75))
+    bindings = records["commands"][0]["bindings"]
+    stages = [binding["boundary"] for binding in bindings if binding["key"] == "inverse.stage"]
+    after = next(binding for binding in bindings if binding["key"] == "commit.effect"
+                 and binding["effect_ordinal"] == 0 and binding["boundary"]["side"] == "after")
+    output = copy.deepcopy(original)
+    if damage == "empty-with-effect":
+        stages[0]["effect_range"] = [0, 1]
+        stages[1]["effect_range"] = [1, 1]
+    elif damage == "foreign-stage":
+        stages[0]["publication_id"] = "foreign-publication"
+    elif damage == "wrong-source-step":
+        stages[0]["step_id"] = "move-1"
+    elif damage == "missing-source":
+        history["forward-publication"]["records"].pop("steps")
+    elif damage == "boolean-range":
+        stages[0]["native_write_range"] = [False, False]
+    elif damage == "missing-pin":
+        bindings.remove(after)
+    elif damage == "wrong-digest":
+        after["content_digest"] = original["parent"]["content_digest"]
+    elif damage == "foreign-pin":
+        after["revision_id"] = "foreign-parent"
+    elif damage == "later-pin":
+        after["effect_ordinal"] = 1
+    elif damage == "wrong-output":
+        output["parent"]["revision_id"] = "foreign-output"
+    else:
+        pytest.fail("unknown damage case")
+    with pytest.raises(CommitRejected):
+        _authenticate_numeric_inverse(landed, output, original, request_value, head, records, history)
+
+
+@pytest.mark.parametrize("damage", ["empty-with-effect", "foreign-source", "missing-stage"])
+def test_inherited_empty_inverse_partition_refuses_changed_source_provenance(damage):
+    original, middle, landed, _, _, inverse, _ = _numeric_inverse_case((0, 0.0, 0.75))
+    history = _numeric_inverse_history("inverse-publication", inverse)
+    request_value, head, records = _numeric_inverse_projection("inverse-publication", original, [
+        ("inverse", [0], middle), ("inverse", [0], landed), ("inverse", [0], None),
+    ])
+    bindings = inverse["commands"][0]["bindings"]
+    stages = [binding for binding in bindings if binding["key"] == "inverse.stage"]
+    if damage == "empty-with-effect":
+        stages[0]["boundary"]["effect_range"] = [0, 1]
+        stages[1]["boundary"]["effect_range"] = [1, 1]
+    elif damage == "foreign-source":
+        stages[0]["boundary"]["publication_id"] = "foreign-publication"
+    elif damage == "missing-stage":
+        bindings.remove(stages[0])
+    else:
+        pytest.fail("unknown damage case")
+    with pytest.raises(CommitRejected):
+        _authenticate_numeric_inverse(original, landed, landed, request_value, head, records, history)
