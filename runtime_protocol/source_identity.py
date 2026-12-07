@@ -324,18 +324,19 @@ class LoadedSourceManifest:
     def install(self) -> None:
         """Hash guarded source files at the moment they are imported.
 
-        A finder at the front of ``sys.meta_path`` asks the remaining finders
-        (``PathFinder`` and e.g. editable-install finders) for the spec and
-        returns it unchanged in every respect except that, for a
-        ``SourceFileLoader`` whose origin lies inside a guarded root, the
-        loader instance records the sha256 of the bytes it compiles. Other
-        loaders and paths are ignored; import semantics do not change.
+        One process-wide finder sits at the front of ``sys.meta_path`` and asks
+        the remaining finders (``PathFinder`` and e.g. editable-install
+        finders) for the spec, returning it unchanged except that, for a
+        ``SourceFileLoader`` whose origin lies inside an installed manifest's
+        root, the loader instance records the sha256 of the bytes it compiles.
+        Other loaders and paths are ignored; import semantics do not change.
         """
         import sys
-        if getattr(self, "_finder", None) is not None:
-            return
-        self._finder = _HashingFinder(self)
-        sys.meta_path.insert(0, self._finder)
+        with _ACTIVE_LOCK:
+            if self not in _ACTIVE:
+                _ACTIVE.append(self)
+            if _FINDER not in sys.meta_path:
+                sys.meta_path.insert(0, _FINDER)
         # The one approximation: modules imported before this finder existed
         # are hashed here, at first sight, moments after they were loaded at
         # startup. Everything imported later is hashed by the finder.
@@ -343,9 +344,11 @@ class LoadedSourceManifest:
 
     def uninstall(self) -> None:
         import sys
-        finder, self._finder = getattr(self, "_finder", None), None
-        if finder is not None and finder in sys.meta_path:
-            sys.meta_path.remove(finder)
+        with _ACTIVE_LOCK:
+            if self in _ACTIVE:
+                _ACTIVE.remove(self)
+            if not _ACTIVE and _FINDER in sys.meta_path:
+                sys.meta_path.remove(_FINDER)
 
     def refresh(self) -> dict[str, str]:
         import sys
@@ -364,11 +367,12 @@ class LoadedSourceManifest:
             return dict(self._entries)
 
 
+_ACTIVE: list[LoadedSourceManifest] = []
+_ACTIVE_LOCK = __import__("threading").Lock()
+
+
 class _HashingFinder:
     """``sys.meta_path`` finder that delegates and instruments guarded source loaders."""
-
-    def __init__(self, manifest: LoadedSourceManifest):
-        self._manifest = manifest
 
     def find_spec(self, name, path=None, target=None):
         import sys
@@ -386,23 +390,30 @@ class _HashingFinder:
         if spec is None:
             return None
         loader, origin = spec.loader, spec.origin
-        if (type(loader) is SourceFileLoader or isinstance(loader, SourceFileLoader)) \
-                and isinstance(origin, str) and spec.has_location:
-            key = self._manifest._key(origin)
-            if key is not None:
-                self._instrument(loader, origin, key)
+        if isinstance(loader, SourceFileLoader) and isinstance(origin, str) and spec.has_location:
+            targets = []
+            for manifest in list(_ACTIVE):
+                key = manifest._key(origin)
+                if key is not None:
+                    targets.append((manifest, key))
+            if targets:
+                self._instrument(loader, origin, targets)
         return spec
 
-    def _instrument(self, loader, origin: str, key: str) -> None:
-        manifest = self._manifest
+    @staticmethod
+    def _instrument(loader, origin: str, targets) -> None:
         get_data, get_code = loader.get_data, loader.get_code
         seen = []
+
+        def record(digest):
+            for manifest, key in targets:
+                manifest.record(key, digest, overwrite=True)
 
         def hashing_get_data(path):
             data = get_data(path)
             if os.fspath(path) == origin:
                 # The exact source bytes that are about to be compiled.
-                manifest.record(key, hashlib.sha256(data).hexdigest(), overwrite=True)
+                record(hashlib.sha256(data).hexdigest())
                 seen.append(True)
             return data
 
@@ -411,12 +422,15 @@ class _HashingFinder:
             code = get_code(fullname)
             if not seen:  # served from bytecode: hash the file at this moment
                 try:
-                    manifest.record(key, hash_file(Path(origin)), overwrite=True)
+                    record(hash_file(Path(origin)))
                 except OSError:
                     pass
             return code
 
         loader.get_data, loader.get_code = hashing_get_data, hashing_get_code
+
+
+_FINDER = _HashingFinder()
 
 
 def validate_manifest(value) -> dict[str, str] | None:

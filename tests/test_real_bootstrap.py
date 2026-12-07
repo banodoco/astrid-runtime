@@ -61,6 +61,19 @@ def _git_checkout(
     subprocess.run(["git", "-C", str(root), "commit", "-qm", "baseline"], check=True)
 
 
+def _owner_imports_from_checkout(monkeypatch, runtime_checkout: Path) -> None:
+    """A source owner imports from wherever its environment points; make that the
+    profile's checkout so its loaded-file manifest covers the files under test."""
+    runtime_root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")  # keep the checkout clean
+    monkeypatch.chdir(runtime_checkout)  # `python -m` puts the cwd first on sys.path
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([
+        str(runtime_checkout), str(runtime_checkout / "packages" / "python"),
+        *[entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+          if entry and Path(entry).resolve() != runtime_root],
+    ]))
+
+
 def _authority_files(paths):
     return (
         paths.catalog_path,
@@ -182,15 +195,7 @@ def test_linux_loopback_identity_refusal_and_idle_dirty_restart(tmp_path, monkey
         ("runtime_protocol", "astrid_runtime", "packages/python/astrid_runtime_client"),
     )
     _git_checkout(product_checkout)
-    # A source owner imports from wherever the environment points; make that the
-    # profile's checkout so its loaded-file manifest covers the files under test.
-    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")  # keep the checkout clean
-    monkeypatch.chdir(runtime_checkout)  # `python -m` puts the cwd first on sys.path
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([
-        str(runtime_checkout), str(runtime_checkout / "packages" / "python"),
-        *[entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep)
-          if entry and Path(entry).resolve() != runtime_root],
-    ]))
+    _owner_imports_from_checkout(monkeypatch, runtime_checkout)
     if clean_filter:
         def git(*args):
             return subprocess.run(["git", "-C", str(product_checkout), *args],
@@ -339,6 +344,7 @@ def test_linux_loopback_untracked_nested_checkout_refuses_up_and_connect(tmp_pat
         ("runtime_protocol", "astrid_runtime", "packages/python/astrid_runtime_client"),
     )
     _git_checkout(product_checkout)
+    _owner_imports_from_checkout(monkeypatch, runtime_checkout)
     profile = SourceProfile(
         profile="astrid", runtime_checkout=str(runtime_checkout),
         source_checkout=str(product_checkout), capability_digest="caps-v1",
@@ -398,6 +404,7 @@ def test_cli_indexed_file_replaced_by_checkout_refuses_live_owner(
     _git_checkout(runtime, Path(__file__).resolve().parents[1],
                   ("runtime_protocol", "astrid_runtime", "packages/python/astrid_runtime_client"))
     _git_checkout(agent)
+    _owner_imports_from_checkout(monkeypatch, runtime)
     paths = RuntimePaths.current(data_root=tmp_path / "support")
     config = BootstrapConfig(source_profile=SourceProfile(
         profile="astrid", runtime_checkout=str(runtime), source_checkout=str(agent), capability_digest="caps-v1",
