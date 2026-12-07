@@ -412,6 +412,16 @@ def test_emit_ready_names_the_page_to_open_only_in_text_mode(capsys):
     assert "Open " not in capsys.readouterr().out
 
 
+def test_emit_ready_does_not_advertise_the_hosted_page_when_hosted_origin_is_off(capsys):
+    astrid_cli._emit_ready(_result("https://astrid.haus"), json_mode=False, hosted_origin="off")
+    assert "Open " not in capsys.readouterr().out
+
+
+def test_emit_ready_keeps_the_hosted_page_line_when_hosted_origin_is_on(capsys):
+    astrid_cli._emit_ready(_result("https://astrid.haus"), json_mode=False, hosted_origin="https://astrid.haus")
+    assert capsys.readouterr().out.splitlines()[-1] == "Open https://astrid.haus"
+
+
 # Helpers for the tests above.
 
 def create_realm_in(root: Path) -> Path:
