@@ -32,6 +32,7 @@ from .dirfd import remove_tree_at, open_directory_chain
 from .snapshot_refs import check_working_copy_base, parent_revision_row, prepare_snapshot, publish_snapshot, rewrite_spec_snapshots, source_kind_of, validate_capture_scope, working_copy_binding
 from .sqlite_uri import sqlite_file_uri
 from .storage import free_disk_floor_bytes
+from .temp_copies import temporary_realm_copy
 from .util import canonical_json, new_id, now
 from .visual_seam import (
     admit_closure,
@@ -1454,7 +1455,7 @@ class RealmStore:
                     else (*identities[path], metadata.st_ctime_ns)
                 )
                 components.append(path)
-            with tempfile.TemporaryDirectory(prefix="astrid-runtime-realm-preflight-") as temporary:
+            with temporary_realm_copy("astrid-runtime-realm-preflight-") as temporary:
                 snapshot_root = Path(temporary)
                 for source in components:
                     try:
