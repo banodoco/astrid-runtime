@@ -1600,3 +1600,200 @@ def test_inherited_empty_inverse_partition_refuses_changed_source_provenance(dam
         pytest.fail("unknown damage case")
     with pytest.raises(CommitRejected):
         _authenticate_numeric_inverse(original, landed, landed, request_value, head, records, history)
+
+
+def _retained_internal_inverse_case(damage=None):
+    """Build sealed shot-turnover projection inputs at the validator seam."""
+    from runtime_protocol.timeline_commit_auth import images
+
+    def row(revision, payload, **identity):
+        return {"revision_id": revision, "content_digest": digest(payload),
+                "payload": copy.deepcopy(payload), **identity}
+
+    def document(parent_id, shot_revision, name):
+        internal_id = "retained-internal"
+        return {"parent_revision": row(parent_id, {"occurrences": [{
+                    "occurrence_id": "occ-1", "shot_id": "shot-1", "shot_revision_id": shot_revision,
+                }]}),
+                "shot_revisions": [row(shot_revision, {"name": name, "internal_timeline_revision_id": internal_id},
+                                       shot_id="shot-1", internal_timeline_revision_id=internal_id)],
+                "internal_timeline_revisions": [row(internal_id, {"clips": [], "offset": 0},
+                                                    timeline_id="internal-1")]}
+
+    restored = document("source-parent", "source-shot", "Before")
+    landed = document("landed-parent", "landed-shot", "After")
+    retained_ref = "internal-revision:retained-internal"
+    source_shot, landed_shot = restored["shot_revisions"][0], landed["shot_revisions"][0]
+    source_internal, landed_internal = restored["internal_timeline_revisions"][0], landed["internal_timeline_revisions"][0]
+    actual_turnover = damage in ("turnover-with-sibling", "turnover-without-sibling", "foreign-internal")
+    if actual_turnover:
+        source_internal["revision_id"] = "source-internal"
+        source_shot["internal_timeline_revision_id"] = "source-internal"
+        source_shot["payload"]["internal_timeline_revision_id"] = "source-internal"
+        source_shot["content_digest"] = digest(source_shot["payload"])
+    elif damage == "changed-internal":
+        source_internal["payload"]["offset"] = 1
+        source_internal["content_digest"] = digest(source_internal["payload"])
+    elif damage == "numeric-representation":
+        source_internal["payload"]["offset"] = 0.0
+        source_internal["content_digest"] = digest(source_internal["payload"])
+    elif damage == "foreign-row":
+        source_internal["timeline_id"] = "foreign-timeline"
+    elif damage == "missing-internal":
+        restored["internal_timeline_revisions"].clear()
+        landed["internal_timeline_revisions"].clear()
+    elif damage == "only-input":
+        restored["internal_timeline_revisions"].clear()
+    elif damage == "only-output":
+        landed["internal_timeline_revisions"].clear()
+    elif damage == "digest-mismatch":
+        source_internal["content_digest"] = landed_internal["content_digest"] = "sha256:" + "0" * 64
+    elif damage == "pin-mismatch-input":
+        landed_shot["payload"]["internal_timeline_revision_id"] = "foreign-internal"
+        landed_shot["content_digest"] = digest(landed_shot["payload"])
+    elif damage == "pin-mismatch-output":
+        source_shot["payload"]["internal_timeline_revision_id"] = "foreign-internal"
+        source_shot["content_digest"] = digest(source_shot["payload"])
+    elif damage == "other-owner":
+        for doc in (restored, landed):
+            doc["parent_revision"]["payload"]["occurrences"].append({
+                "occurrence_id": "occ-2", "shot_id": "shot-2", "shot_revision_id": "other-shot",
+            })
+            doc["parent_revision"]["content_digest"] = digest(doc["parent_revision"]["payload"])
+            doc["shot_revisions"].append(row("other-shot", {
+                "name": "Other", "internal_timeline_revision_id": "retained-internal",
+            }, shot_id="shot-2", internal_timeline_revision_id="retained-internal"))
+
+    before, after = images(landed), images(restored)
+    if damage == "revision-mismatch":
+        # Keep the physical ref and digest unchanged while the row's revision
+        # claim is false. Do not let images() rekey the claim.
+        before[retained_ref]["revision_id"] = after[retained_ref]["revision_id"] = "foreign-revision"
+
+    def present(value):
+        return {"state": "present", "value": copy.deepcopy(value)}
+
+    def effects(first, last):
+        patch = []
+        for prefix in ("internal-revision:", "shot-revision:"):
+            for ref in sorted(last.keys() - first.keys()):
+                if ref.startswith(prefix):
+                    patch.append({"op": "set", "ref": ref, "path": [],
+                                  "before": {"state": "absent"}, "value": last[ref]["payload"]})
+        for ref in sorted((first.keys() & last.keys()) - {"parent"}):
+            if first[ref]["content_digest"] != last[ref]["content_digest"]:
+                patch.append({"op": "set", "ref": ref, "path": [], "before": present(first[ref]["payload"]),
+                              "value": last[ref]["payload"]})
+        path = ["occurrences", "occurrence_id:occ-1", "shot_revision_id"]
+        patch.append({"op": "set", "ref": "parent", "path": path,
+                      "before": present(first["parent"]["payload"]["occurrences"][0]["shot_revision_id"]),
+                      "value": last["parent"]["payload"]["occurrences"][0]["shot_revision_id"]})
+        for prefix in ("shot-revision:", "internal-revision:"):
+            for ref in sorted(first.keys() - last.keys()):
+                if ref.startswith(prefix):
+                    patch.append({"op": "remove", "ref": ref, "path": [],
+                                  "before": present(first[ref]["payload"])})
+        return copy.deepcopy(patch)
+
+    publication, source_head = "forward-rename", {"revision_id": "source-parent", "publication_id": "prior"}
+    request_value = {"base_revision_id": "landed-parent", "base_publication_id": publication}
+    head = {"revision_id": "landed-parent", "publication_id": publication}
+    owner = "occurrence:occ-1/shot"
+    source_step = {"id": "rename", "command_ordinals": [0], "patch": effects(after, before)}
+    step = {"id": "inverse", "command_ordinals": [0], "patch": effects(before, after)}
+    write = {"ref": owner, "path": ["payload", "name"], "before": present("Before"), "after": present("After")}
+
+    def effect_bindings(patch_step, first, last, base):
+        result = []
+        for ordinal, effect in enumerate(patch_step["patch"]):
+            ref = effect["ref"]
+            for side, boundary in (("before", first), ("after", last)):
+                if ref not in boundary:
+                    continue
+                image = boundary[ref]
+                result.append({"key": "commit.effect", "ref": ref, "physical_ref": ref,
+                               "policy": "fixed", "dependencies": [], "path": effect["path"],
+                               "effect_ordinal": ordinal, "step_id": patch_step["id"],
+                               "revision_id": image["revision_id"], "content_digest": image["content_digest"],
+                               "boundary": {"base_revision_id": base["revision_id"],
+                                            "base_publication_id": base["publication_id"],
+                                            "evaluated_head": base, "command_ordinal": 0, "phase": "effect",
+                                            "step_id": patch_step["id"], "side": side}})
+        return result
+
+    def materialization(ref, successor, edge_before, edge_after):
+        image = after[ref]
+        return {"key": "commit.materialization", "ref": ref, "physical_ref": ref,
+                "policy": "fixed", "dependencies": [], "owner": owner, "owners": [owner],
+                "successor": successor, "edge_before": edge_before, "edge_after": edge_after,
+                "step_id": "rename", "revision_id": image["revision_id"], "content_digest": image["content_digest"],
+                "boundary": {"base_revision_id": "source-parent", "base_publication_id": "prior",
+                             "evaluated_head": source_head, "command_ordinal": 0, "phase": "input",
+                             "step_id": "rename"}}
+
+    edge_before = "internal-revision:source-internal" if actual_turnover and damage != "foreign-internal" else retained_ref
+    source_bindings = [materialization("shot-revision:source-shot", "shot-revision:landed-shot",
+                                       edge_before, retained_ref)]
+    if damage == "turnover-with-sibling":
+        source_bindings.append(materialization(edge_before, retained_ref,
+                                               "shot-revision:source-shot", "shot-revision:landed-shot"))
+    elif damage == "conflicting-sibling":
+        source_bindings.append(materialization(retained_ref, retained_ref,
+                                               "shot-revision:source-shot", "shot-revision:landed-shot"))
+    source_bindings.extend(effect_bindings(source_step, after, before, source_head))
+    source_record = {"ordinal": 0, "command": {"op": "shot.set"}, "writes": [write],
+                     "derived_writes": [], "bindings": source_bindings}
+    history = {publication: {"publication_id": publication, "intent": "recorded", "previous": source_head,
+                             "receipt": {"receipt_id": publication, "result": {
+                                 "base_revision_id": "source-parent", "base_publication_id": "prior",
+                                 "canonical_document": landed}},
+                             "records": {"commands": [source_record], "steps": [source_step]}}}
+    reverse = {**write, "before": write["after"], "after": write["before"]}
+    record = {"ordinal": 0, "command": {"op": "timeline.inverse", "args": {"publications": [publication]}},
+              "writes": [reverse], "derived_writes": [], "bindings": [
+                  {"key": "inverse.stage", "ref": "parent", "policy": "fixed", "dependencies": [],
+                   "boundary": {"publication_id": publication, "step_id": "rename", "command_ordinals": [0],
+                                "native_write_range": [0, 1], "effect_range": [0, len(step["patch"])]}},
+                  *effect_bindings(step, before, after, head)]}
+    records = {"commands": [record], "steps": [step], "undo_of": [publication]}
+    return before, after, request_value, head, records, history
+
+
+@pytest.mark.parametrize("kind", [None, "turnover-with-sibling"], ids=["retained", "paired-turnover"])
+def test_inverse_shot_turnover_authenticates_retained_internal_or_exact_sibling(kind):
+    from runtime_protocol.util import canonical_json
+
+    before, after, request_value, head, records, history = _retained_internal_inverse_case(kind)
+    frozen = canonical_json((before, after, records, history))
+    boundaries = _authenticate_numeric_inverse(before, after, after, request_value, head, records, history)
+    assert canonical_json(boundaries) == canonical_json({
+        ordinal: (before, after) for ordinal in range(len(records["steps"][0]["patch"]))})
+    assert canonical_json((before, after, records, history)) == frozen
+
+
+@pytest.mark.parametrize("damage,reason", [
+    ("changed-internal", "retained internal image differs"),
+    ("numeric-representation", "retained internal image differs"),
+    ("foreign-internal", "differs from its successor image"),
+    ("foreign-row", "retained internal image differs"),
+    ("missing-internal", "retained internal image differs"),
+    ("only-input", "retained internal image differs"),
+    ("only-output", "retained internal image differs"),
+    ("digest-mismatch", "retained internal image differs"),
+    ("revision-mismatch", "retained internal image differs"),
+    ("pin-mismatch-input", "retained internal pin or owner differs"),
+    ("pin-mismatch-output", "retained internal pin or owner differs"),
+    ("other-owner", "retained internal pin or owner differs"),
+    ("conflicting-sibling", "retained internal has a conflicting materialization sibling"),
+    ("turnover-without-sibling", "has no authenticated sibling edge"),
+], ids=["changed-internal", "numeric-representation", "foreign-internal", "foreign-row",
+        "missing-internal", "only-input", "only-output", "digest-mismatch", "revision-mismatch",
+        "pin-mismatch-input", "pin-mismatch-output", "other-owner", "conflicting-sibling", "turnover-without-sibling"])
+def test_inverse_shot_turnover_refuses_retained_internal_tampering(damage, reason):
+    from runtime_protocol.util import canonical_json
+
+    before, after, request_value, head, records, history = _retained_internal_inverse_case(damage)
+    frozen = canonical_json((before, after, records, history))
+    with pytest.raises(CommitRejected, match=reason):
+        _authenticate_numeric_inverse(before, after, after, request_value, head, records, history)
+    assert canonical_json((before, after, records, history)) == frozen

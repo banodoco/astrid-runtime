@@ -2089,14 +2089,52 @@ def _inverse_stage_boundaries(boundary, output, step, records, accepted, origina
                                           and pin.get("content_digest") == binding["content_digest"]
                                           for pin in source_images),
                     "inverse stage materialization differs from its recorded source image")
-            sibling = [item for item in source_bindings
-                       if item.get("physical_ref") == binding.get("edge_before")
-                       and item.get("successor") == binding.get("edge_after")]
-            require(len(sibling) == 1 and sibling[0].get("owner") == owner
-                    and sibling[0].get("owners") == [owner]
-                    and sibling[0].get("edge_before") == source_new
-                    and sibling[0].get("edge_after") == source_old,
-                    "inverse stage source materialization has no authenticated sibling edge")
+            if old == before_shot and new == after_shot and before_internal == after_internal:
+                # A shot-only turnover has no internal materialization sibling.
+                # Prove retention of the exact physical internal image, rather
+                # than inferring an unchanged image from a missing sibling.
+                retained_id = before_internal.removeprefix("internal-revision:")
+                retained = stage_before.get(before_internal)
+                landed = stage_after.get(after_internal)
+                require(binding.get("edge_before") == binding.get("edge_after") == before_internal
+                        and isinstance(retained, dict) and isinstance(landed, dict)
+                        and retained_id and retained.get("revision_id") == landed.get("revision_id") == retained_id
+                        and isinstance(retained.get("payload"), dict) and isinstance(landed.get("payload"), dict)
+                        and retained.get("content_digest") == digest(retained["payload"])
+                        and landed.get("content_digest") == digest(landed["payload"])
+                        and canonical_json(retained) == canonical_json(landed)
+                        == canonical_json(native_image.get(before_internal)),
+                        "inverse stage retained internal image differs from its authenticated endpoints")
+                for endpoint, shot_ref in ((stage_before, before_shot), (stage_after, after_shot)):
+                    shot = endpoint[shot_ref]
+                    linked = [ref for ref, image in endpoint.items()
+                              if ref.startswith("shot-revision:")
+                              and (image.get("internal_timeline_revision_id") == retained_id
+                                   or image.get("payload", {}).get("internal_timeline_revision_id") == retained_id)]
+                    owners = [(row.get("occurrence_id"), row.get("shot_id"))
+                              for row in endpoint["parent"]["payload"]["occurrences"]
+                              if row.get("shot_revision_id") == shot_ref.partition(":")[2]]
+                    require(shot.get("revision_id") == shot_ref.partition(":")[2]
+                            and shot.get("shot_id") == before_row["shot_id"]
+                            and shot.get("internal_timeline_revision_id") == retained_id
+                            and shot.get("payload", {}).get("internal_timeline_revision_id") == retained_id
+                            and linked == [shot_ref]
+                            and owners == [(occurrence, before_row["shot_id"])]
+                            and _physical_owner(endpoint, before_internal) == owners[0],
+                            "inverse stage retained internal pin or owner differs from its authenticated endpoints")
+                require(not any(item is not binding and before_internal in (
+                    item.get("physical_ref"), item.get("successor"),
+                    item.get("edge_before"), item.get("edge_after")) for item in source_bindings),
+                    "inverse stage retained internal has a conflicting materialization sibling")
+            else:
+                sibling = [item for item in source_bindings
+                           if item.get("physical_ref") == binding.get("edge_before")
+                           and item.get("successor") == binding.get("edge_after")]
+                require(len(sibling) == 1 and sibling[0].get("owner") == owner
+                        and sibling[0].get("owners") == [owner]
+                        and sibling[0].get("edge_before") == source_new
+                        and sibling[0].get("edge_after") == source_old,
+                        "inverse stage source materialization has no authenticated sibling edge")
             require((old, new) not in [(item[0], item[1]) for item in transitions],
                     "inverse stage materialization has an ambiguous successor")
             transitions.append((old, new, before_internal, after_internal,
