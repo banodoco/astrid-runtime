@@ -1026,6 +1026,15 @@ def migrate_canonical_to_current(
             "changed": False,
         }
     started = time.monotonic()
+    return _migrate_canonical_chain(
+        root, timeout_seconds=timeout_seconds, identity=identity, realm_id=realm_id,
+        source_version=source_version, pending=pending, started=started, lifecycle=lifecycle,
+    )
+
+
+def _migrate_canonical_chain(
+    root, *, timeout_seconds, identity, realm_id, source_version, pending, started, lifecycle,
+):
     with _owner_fence(root), lifecycle.sqlite_observation(root) as original_sqlite:
         connection = sqlite3.connect(root / "realm.sqlite3", timeout=float(timeout_seconds))
         connection.row_factory = sqlite3.Row
@@ -1343,6 +1352,15 @@ def upgrade_realm(
     if confirmation != f"UPGRADE {identity['realm_id']}":
         raise ValidationError(f"upgrade requires confirmation exactly 'UPGRADE {identity['realm_id']}'")
     from . import v33_lifecycle as lifecycle
+    return _upgrade_legacy_realm(
+        root, archive_parent=archive_parent, retain_backup=retain_backup,
+        timeout_seconds=timeout_seconds, confirmation=confirmation, identity=identity, lifecycle=lifecycle,
+    )
+
+
+def _upgrade_legacy_realm(
+    root, *, archive_parent, retain_backup, timeout_seconds, confirmation, identity, lifecycle,
+):
     with _owner_fence(root), lifecycle.sqlite_observation(root) as original_sqlite:
         source_db = root / "realm.sqlite3"
         source = None
