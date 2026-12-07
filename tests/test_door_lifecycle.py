@@ -414,6 +414,16 @@ def test_restart_without_the_flag_keeps_the_origin_the_runtime_was_started_with(
     assert astrid_cli._hosted_origin_for_restart(explicit, paths) == "off"
 
 
+def test_restart_of_a_stopped_runtime_uses_the_default_origin(tmp_path):
+    # Shutdown removes discovery.json, so there is no record to keep: restart is a plain start.
+    from astrid_runtime import RuntimePaths
+
+    paths = RuntimePaths.sandbox(tmp_path / "home")
+    assert not paths.discovery_path.exists()
+    args = astrid_cli.parser().parse_args(["restart"])
+    assert astrid_cli._hosted_origin_for_restart(args, paths) == "https://astrid.haus"
+
+
 def test_up_still_defaults_to_the_hosted_origin_not_the_recorded_one():
     assert astrid_cli.parser().parse_args(["up"]).hosted_origin == "https://astrid.haus"
 
