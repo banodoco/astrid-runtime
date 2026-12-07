@@ -540,8 +540,8 @@ def test_an_entry_with_neither_a_job_nor_no_ci_is_rejected(monkeypatch) -> None:
 
 
 def test_installed_host_spawn_is_automatic_and_blocking_on_all_three_os() -> None:
-    workflow = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())
-    job = _job_from_spec("ci.yml", "host-spawn", workflow["jobs"]["host-spawn"], {"push", "pull_request"})
+    job = _jobs()["host-spawn"]
+    assert job.workflow == "ci.yml"
     assert job.oses == {"linux": True, "macos": True, "windows": True}
     assert job.triggers & AUTOMATIC_TRIGGERS
     assert len(job.commands) == 1

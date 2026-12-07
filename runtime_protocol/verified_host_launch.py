@@ -429,8 +429,9 @@ class HostLaunchVerifier:
         self._read(_absolute(launcher["path"]), launcher["sha256"])
         closure = source_checkout_closure(config["source_checkout"])
         if closure["digest"] != protocol["source_closure_digest"] or canonical(closure["components"]) != canonical(record["source_components"]):
+            reviewed = record["source_components"]
             changed = [entry["component"] for entry in closure["components"]
-                       if entry not in record["source_components"]]
+                       if isinstance(reviewed, list) and entry not in reviewed]
             detail = "selected digest differs" if closure["digest"] != protocol["source_closure_digest"] else "reviewed component records differ"
             if changed:
                 detail += "; measured components differing from review: " + ", ".join(changed)

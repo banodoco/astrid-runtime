@@ -32,7 +32,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Checkout published Agent alongside Runtime
+      - name: Checkout pinned Agent alongside Runtime
         shell: bash
         run: |
           AGENT_SHA="$(cat tests/astrid-agent.pin | tr -d '\r\n')"
@@ -223,7 +223,7 @@ jobs:
       # Non-editable: the host-only spawn test needs the installed pair (runtime_protocol and astrid in the
       # same site-packages), the layout the verified launcher's import mapping covers.
       - run: python -m pip install '.[test]'
-      - name: Checkout published Agent alongside Runtime (darwin spawn test needs the Agent)
+      - name: Checkout pinned Agent alongside Runtime
         shell: bash
         run: |
           AGENT_SHA="$(cat tests/astrid-agent.pin | tr -d '\r\n')"
