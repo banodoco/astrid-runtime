@@ -316,6 +316,37 @@ class LoadedSourceManifest:
                 return f"{label}:{Path(relative).as_posix()}"
         return None
 
+    def record(self, key: str, digest: str, *, overwrite: bool) -> None:
+        with self._lock:
+            if overwrite or key not in self._entries:
+                self._entries[key] = digest
+
+    def install(self) -> None:
+        """Hash guarded source files at the moment they are imported.
+
+        A finder at the front of ``sys.meta_path`` asks the remaining finders
+        (``PathFinder`` and e.g. editable-install finders) for the spec and
+        returns it unchanged in every respect except that, for a
+        ``SourceFileLoader`` whose origin lies inside a guarded root, the
+        loader instance records the sha256 of the bytes it compiles. Other
+        loaders and paths are ignored; import semantics do not change.
+        """
+        import sys
+        if getattr(self, "_finder", None) is not None:
+            return
+        self._finder = _HashingFinder(self)
+        sys.meta_path.insert(0, self._finder)
+        # The one approximation: modules imported before this finder existed
+        # are hashed here, at first sight, moments after they were loaded at
+        # startup. Everything imported later is hashed by the finder.
+        self.refresh()
+
+    def uninstall(self) -> None:
+        import sys
+        finder, self._finder = getattr(self, "_finder", None), None
+        if finder is not None and finder in sys.meta_path:
+            sys.meta_path.remove(finder)
+
     def refresh(self) -> dict[str, str]:
         import sys
         with self._lock:
@@ -331,6 +362,61 @@ class LoadedSourceManifest:
                 except OSError:
                     continue
             return dict(self._entries)
+
+
+class _HashingFinder:
+    """``sys.meta_path`` finder that delegates and instruments guarded source loaders."""
+
+    def __init__(self, manifest: LoadedSourceManifest):
+        self._manifest = manifest
+
+    def find_spec(self, name, path=None, target=None):
+        import sys
+        from importlib.machinery import SourceFileLoader
+        spec = None
+        for finder in list(sys.meta_path):
+            if finder is self:
+                continue
+            find = getattr(finder, "find_spec", None)
+            if find is None:
+                continue
+            spec = find(name, path, target)
+            if spec is not None:
+                break
+        if spec is None:
+            return None
+        loader, origin = spec.loader, spec.origin
+        if (type(loader) is SourceFileLoader or isinstance(loader, SourceFileLoader)) \
+                and isinstance(origin, str) and spec.has_location:
+            key = self._manifest._key(origin)
+            if key is not None:
+                self._instrument(loader, origin, key)
+        return spec
+
+    def _instrument(self, loader, origin: str, key: str) -> None:
+        manifest = self._manifest
+        get_data, get_code = loader.get_data, loader.get_code
+        seen = []
+
+        def hashing_get_data(path):
+            data = get_data(path)
+            if os.fspath(path) == origin:
+                # The exact source bytes that are about to be compiled.
+                manifest.record(key, hashlib.sha256(data).hexdigest(), overwrite=True)
+                seen.append(True)
+            return data
+
+        def hashing_get_code(fullname):
+            seen.clear()
+            code = get_code(fullname)
+            if not seen:  # served from bytecode: hash the file at this moment
+                try:
+                    manifest.record(key, hash_file(Path(origin)), overwrite=True)
+                except OSError:
+                    pass
+            return code
+
+        loader.get_data, loader.get_code = hashing_get_data, hashing_get_code
 
 
 def validate_manifest(value) -> dict[str, str] | None:

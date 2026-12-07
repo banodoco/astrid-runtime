@@ -178,6 +178,7 @@ class RuntimeDaemon:
             from .source_identity import LoadedSourceManifest
             self._loaded_manifest = LoadedSourceManifest(
                 self._identity_runtime_checkout, self._identity_agent_checkout)
+            self._loaded_manifest.install()
         manifest = getattr(self, "_loaded_manifest", None)
         if manifest is not None:
             manifest.refresh()

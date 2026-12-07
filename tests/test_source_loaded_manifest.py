@@ -102,6 +102,12 @@ class World:
         (root / relative).write_text(text)
 
     def close(self):
+        if self.daemon._loaded_manifest is not None:
+            self.daemon._loaded_manifest.uninstall()
+        for key in [k for k in sys.modules if k.startswith("fxlazy_")]:
+            sys.modules.pop(key)
+        for entry in [e for e in sys.path if e == str(self.agent)]:
+            sys.path.remove(entry)
         for name in self._names:
             sys.modules.pop(name, None)
 
@@ -202,3 +208,29 @@ def test_owner_publishes_manifest_only_for_source_identity(tmp_path, monkeypatch
     daemon._loaded_manifest = None
     daemon._bind_startup_identity()
     assert daemon.loaded_manifest is None
+
+
+def test_module_imported_after_start_is_hashed_at_import_not_at_probe(world):
+    import hashlib
+    import importlib
+    (world.agent / "fxlazy_render.py").write_text("VALUE = 1\n")
+    sys.path.insert(0, str(world.agent))
+    importlib.invalidate_caches()
+    importlib.import_module("fxlazy_render")  # lazily imported after the owner started
+    (world.agent / "fxlazy_render.py").write_text("VALUE = 2  # edited after import\n")
+    # The probe happens only now, after the edit: the manifest must hold the loaded bytes.
+    assert world.daemon.loaded_manifest["agent:fxlazy_render.py"] == hashlib.sha256(b"VALUE = 1\n").hexdigest()
+    with pytest.raises(BootstrapError) as caught:
+        world.check()
+    assert "agent:fxlazy_render.py" in str(caught.value)
+
+
+def test_unguarded_modules_never_enter_the_manifest(world):
+    import importlib
+    sys.modules.pop("colorsys", None)
+    importlib.import_module("colorsys")  # stdlib, imported after start
+    assert "colorsys" in sys.modules
+    manifest = world.daemon.loaded_manifest
+    assert manifest and all(key.startswith(("runtime:", "agent:")) for key in manifest)
+    assert not any("colorsys" in key for key in manifest)
+    assert not any(key.startswith("agent:") and "site-packages" in key for key in manifest)
