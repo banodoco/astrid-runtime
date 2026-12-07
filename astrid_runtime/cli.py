@@ -80,6 +80,8 @@ def parser() -> argparse.ArgumentParser:
     _read_args(status)
     restart_cmd = sub.add_parser("restart", help="restart the selected runtime owner")
     _profile_args(restart_cmd)
+    # None means "not given": restart keeps the hosted origin the Runtime was started with.
+    restart_cmd.set_defaults(hosted_origin=None)
     down_cmd = sub.add_parser("down", help="stop the selected runtime owner after lifecycle reconciliation")
     _profile_args(down_cmd)
     doc = sub.add_parser("doctor", help="read-only support-state diagnostics")
@@ -250,6 +252,17 @@ def _emit(value: Any, *, json_mode: bool) -> None:
 def _paths(args: argparse.Namespace) -> RuntimePaths:
     home = args.home if getattr(args, "home", None) else os.environ.get("ASTRID_RUNTIME_HOME")
     return RuntimePaths.current(home, data_root=getattr(args, "data_root", None))
+
+
+def _hosted_origin_for_restart(args: argparse.Namespace, paths: RuntimePaths) -> str:
+    """The hosted origin restart uses: an explicit flag, else the one the Runtime recorded.
+
+    A Runtime started with ``--hosted-origin off`` records no door, so it stays off.
+    """
+    if args.hosted_origin is not None:
+        return args.hosted_origin
+    discovery = _read_support_json(paths.discovery_path) or {}
+    return str(discovery.get("door_origin") or "off")
 
 
 def _config(args: argparse.Namespace, paths: RuntimePaths) -> BootstrapConfig:
@@ -670,6 +683,8 @@ def main(argv: list[str] | None = None, *, managed_launch: dict | None = None) -
             _emit(result, json_mode=args.json)
             return 0
         if args.command in {"restart", "down"}:
+            if args.command == "restart":
+                args.hosted_origin = _hosted_origin_for_restart(args, paths)
             config = _config(args, paths)
             boundary = LocalRuntimeBoundary()
             if args.command == "down":
