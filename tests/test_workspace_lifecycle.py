@@ -231,3 +231,24 @@ def test_missing_boundary_cannot_promote_pid_only_doctor_to_live_inspection(tmp_
     monkeypatch.setattr(bootstrap_module, "_doctor_observation", forbidden)
     with pytest.raises(BootstrapError, match="cannot inspect a canonical realm"):
         inspect_workspace(paths, None)
+
+
+def test_create_next_action_matches_install_route(tmp_path, monkeypatch):
+    import astrid_runtime.workspace as workspace_module
+
+    paths = RuntimePaths.current(data_root=tmp_path / "support")
+    boundary = _Boundary()
+    manifest = tmp_path / "source-manifest.json"
+    config = BootstrapConfig(source_profile=SourceProfile("astrid", str(tmp_path), str(tmp_path)), source_manifest=manifest)
+
+    monkeypatch.setattr(workspace_module, "_is_macos", lambda: False)
+    result = configure_workspace(paths, boundary, config, mode="create", realm_root=tmp_path / "ws-linux", realm_id=None)
+    assert result["next_action"] == (
+        f"python -m astrid_runtime run --profile astrid --data-root {paths.app_support} --source-manifest {manifest}"
+    )
+    assert "astrid-runtime up" not in result["next_action"]
+
+    mac_paths = RuntimePaths.current(data_root=tmp_path / "support-mac")
+    monkeypatch.setattr(workspace_module, "_is_macos", lambda: True)
+    result = configure_workspace(mac_paths, boundary, config, mode="create", realm_root=tmp_path / "ws-mac", realm_id=None)
+    assert result["next_action"] == "astrid-runtime up"

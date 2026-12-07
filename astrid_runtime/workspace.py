@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shlex
 import shutil
+import sys
 from typing import Any, Mapping
 
 from .bootstrap import (
@@ -231,8 +233,30 @@ def configure_workspace(
         "realm_id": requested,
         "realm_root": str(root),
         "process_control": selected_process_control,
-        "next_action": "astrid-runtime up",
+        "next_action": _start_command(paths, config),
     }
+
+
+def _is_macos() -> bool:
+    return sys.platform == "darwin"
+
+
+def _start_command(paths: RuntimePaths, config: BootstrapConfig) -> str:
+    """The start command that applies to this install.
+
+    ``astrid-runtime up`` is the macOS launcher route. Elsewhere (Linux, or a
+    source checkout) the foreground ``run`` form is the documented start.
+    """
+    if _is_macos():
+        return "astrid-runtime up"
+    parts = [
+        "python -m astrid_runtime run",
+        f"--profile {shlex.quote(config.profile)}",
+        f"--data-root {shlex.quote(str(paths.app_support))}",
+    ]
+    if config.source_manifest is not None:
+        parts.append(f"--source-manifest {shlex.quote(str(config.source_manifest))}")
+    return " ".join(parts)
 
 
 __all__ = ["configure_workspace", "inspect_workspace"]
