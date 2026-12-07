@@ -182,6 +182,15 @@ def test_linux_loopback_identity_refusal_and_idle_dirty_restart(tmp_path, monkey
         ("runtime_protocol", "astrid_runtime", "packages/python/astrid_runtime_client"),
     )
     _git_checkout(product_checkout)
+    # A source owner imports from wherever the environment points; make that the
+    # profile's checkout so its loaded-file manifest covers the files under test.
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")  # keep the checkout clean
+    monkeypatch.chdir(runtime_checkout)  # `python -m` puts the cwd first on sys.path
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([
+        str(runtime_checkout), str(runtime_checkout / "packages" / "python"),
+        *[entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+          if entry and Path(entry).resolve() != runtime_root],
+    ]))
     if clean_filter:
         def git(*args):
             return subprocess.run(["git", "-C", str(product_checkout), *args],
@@ -212,11 +221,22 @@ def test_linux_loopback_identity_refusal_and_idle_dirty_restart(tmp_path, monkey
         assert original_discovery["runtime_instance_id"] == first.runtime_instance_id
         assert original_identity["dirty"] is False
 
+        # A client-only edit (nothing the owner loaded) must not refuse either entrypoint.
         (product_checkout / "tracked.txt").write_text(
             "a\n" if clean_filter else "edited product checkout", encoding="utf-8",
         )
+        (product_checkout / "scratch-untracked.txt").write_text("scratch", encoding="utf-8")
+        (runtime_checkout / "README-untracked.md").write_text("docs", encoding="utf-8")
         if clean_filter:
-            assert git("status", "--porcelain") == ""
+            assert git("status", "--porcelain").strip() == "?? scratch-untracked.txt"
+        for entrypoint in (bootstrap, connect):
+            assert entrypoint(paths, LocalRuntimeBoundary(), config).runtime_instance_id == first.runtime_instance_id
+        assert first_boundary._process is not None and first_boundary._process.poll() is None
+
+        # An edit to a file the owner loaded refuses both entrypoints and names the file.
+        loaded_file = "runtime_protocol/startup_identity.py"
+        with (runtime_checkout / loaded_file).open("a", encoding="utf-8") as handle:
+            handle.write("\n# edited after the owner loaded it\n")
         authority_before = {path: path.read_bytes() for path in _authority_files(paths)}
         def unexpected_operation(*_args, **_kwargs):
             pytest.fail("identity refusal attempted an owner operation or actor connection")
@@ -228,8 +248,9 @@ def test_linux_loopback_identity_refusal_and_idle_dirty_restart(tmp_path, monkey
                 with pytest.raises(BootstrapError) as caught:
                     entrypoint(paths, LocalRuntimeBoundary(), config)
                 assert str(caught.value) == (
-                    identity_refusal_message(paths.app_support)
+                    identity_refusal_message(paths.app_support, changed_files=[f"runtime:{loaded_file}"])
                 )
+                assert f"runtime:{loaded_file}" in str(caught.value)
                 assert authority_before == {path: path.read_bytes() for path in _authority_files(paths)}
                 assert first_boundary._process is not None and first_boundary._process.poll() is None
                 live = first_boundary.owner_startup_identity(
