@@ -257,11 +257,15 @@ def _paths(args: argparse.Namespace) -> RuntimePaths:
 def _hosted_origin_for_restart(args: argparse.Namespace, paths: RuntimePaths) -> str:
     """The hosted origin restart uses: an explicit flag, else the one the Runtime recorded.
 
-    A Runtime started with ``--hosted-origin off`` records no door, so it stays off.
+    A Runtime started with ``--hosted-origin off`` records no door, so it stays off. With no
+    discovery record at all (the Runtime is stopped: shutdown removes the file), restart is a
+    plain start and uses the default, as before.
     """
     if args.hosted_origin is not None:
         return args.hosted_origin
-    discovery = _read_support_json(paths.discovery_path) or {}
+    discovery = _read_support_json(paths.discovery_path)
+    if discovery is None:
+        return DEFAULT_HOSTED_ORIGIN
     return str(discovery.get("door_origin") or "off")
 
 
