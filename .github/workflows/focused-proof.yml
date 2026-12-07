@@ -98,6 +98,7 @@ jobs:
       - name: Run focused proof
         env:
           PROOF_SELECTORS: ${{ inputs.selectors }}
+          PYTEST_ADDOPTS: "-m ''"
           REPORT_DIR: ${{ runner.temp }}/focused-proof
         run: python3 .github/focused-proof.py
       - name: Upload per-test reports
