@@ -789,7 +789,58 @@ class AuthenticatedCleanupActor:
         # include provider exceptions: they may contain token/credential values.
         try:
             token = dict(self._token_reader())
-        except (CustodyError, OSError):
+        except (CustodyError, OSError) as error:
+            if sys.platform == "darwin":
+                try:
+                    # Only fixed class and stage labels; do not emit provider text.
+                    provider = error.__cause__ if error.__cause__ is not None else error
+                    allowed_classes = {"CustodyError", "OSError", "PermissionError",
+                                       "ProcessLookupError", "DarwinBindingError",
+                                       "NativeTokenCaptureError", "TaskNameUnavailable",
+                                       "ProcessBindingError", "ConflictError"}
+                    kind = type(provider).__name__
+                    kind = kind if kind in allowed_classes else "other"
+                    stage = "verify.token"
+                    native_sites = {
+                        ("read_process_info", 161): "process_info_abi",
+                        ("read_process_info", 173): "process_info_unavailable",
+                        ("read_process_info", 175): "process_info_malformed",
+                        ("_live", 211): "process_absent_or_exited",
+                        ("_check_expected", 226): "expected_incarnation",
+                        ("__init__", 272): "task_name_for_pid",
+                        ("_read_token", 283): "task_info",
+                        ("read", 291): "mach_authority_closed",
+                        ("read", 296): "pid_for_task",
+                        ("read", 302): "token_consistency",
+                        ("read", 308): "token_pid_mismatch",
+                        ("_verify_locked", 400): "retained_authority_closed",
+                        ("_verify_locked", 405): "incarnation_changed",
+                        ("_verify_locked", 407): "credentials_changed",
+                        ("_verify_locked", 409): "token_rotated",
+                        ("_check_child_locked", 493): "wait_ownership",
+                        ("_check_child_locked", 496): "child_incarnation",
+                    }
+                    trace = provider.__traceback__
+                    for _ in range(32):
+                        if trace is None:
+                            break
+                        frame = trace.tb_frame
+                        if frame.f_globals.get("__name__") == "runtime_protocol.darwin_process_binding":
+                            substage = native_sites.get((frame.f_code.co_name, trace.tb_lineno))
+                            if substage is not None:
+                                stage = "verify.token." + substage
+                        trace = trace.tb_next
+                    if kind in {"NativeTokenCaptureError", "TaskNameUnavailable"}:
+                        capture = getattr(provider, "capture_failure", None)
+                        substage = capture.get("substage") if type(capture) is dict else None
+                        if substage in {"task_name_for_pid", "task_info_first", "task_info_second",
+                                        "pid_for_task", "token_consistency", "mach_port_deallocate"}:
+                            stage = "verify.token." + substage
+                    print(json.dumps({"event": "host_spawn_diagnostic_custody",
+                                      "exception_class": kind, "stage": stage},
+                                     sort_keys=True), file=sys.stderr, flush=True)
+                except Exception:
+                    pass  # Keep the original refusal and cleanup path.
             raise CustodyError("cleanup actor token observation is unavailable "
                                "[stage=verify.token; identity=unobserved; mismatched_fields=none]") from None
         try:

@@ -4,7 +4,7 @@ name: CI
 on:
   # Pushes start CI only on main, release mains and int/ integration branches. Pull requests run for every base branch.
   push:
-    branches: [main, "release/*/main", "int/**", "release/14/plan-39", "proof/38/38-10-host-spawn", "proof/38/38-10-host-spawn-diag"]
+    branches: [main, "release/*/main", "int/**", "release/14/plan-39", "proof/38/38-10-host-spawn", "proof/38/38-10-host-spawn-diag", "proof/38/38-10-host-spawn-diag2"]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   windows-realm-publication:
-    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag'
+    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag2'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -97,7 +97,7 @@ jobs:
           key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('**/requirements.txt', 'pyproject.toml') }}
 
   unit:
-    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag'
+    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag2'
     runs-on: ${{ matrix.os }}
     env:
       ASTRID_CHECKOUT: ${{ github.workspace }}/../astrid-agent
@@ -207,7 +207,7 @@ jobs:
           key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('**/requirements.txt', 'pyproject.toml') }}
 
   darwin-native:
-    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag'
+    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag2'
     # The darwin_native lane is deselected by default and skipped off macOS; this
     # is the job where it runs (tests/lanes.py SKIP_REGISTRY).
     runs-on: macos-latest
@@ -274,6 +274,11 @@ jobs:
         run: |
           AGENT_SHA="$(cat tests/astrid-agent.pin | tr -d '\r\n')"
           [[ "$AGENT_SHA" =~ ^[0-9a-f]{40}$ ]]
+          # Diagnostic-only exact peer; the product fixture pin stays unchanged.
+          if [[ "$GITHUB_REF" == "refs/heads/proof/38/38-10-host-spawn-diag2" ]]; then
+            test "$AGENT_SHA" = "ff1caa70050a2ab0572e43ee4f5ce6ea0b86bf3f"
+            AGENT_SHA="34d0e05c56b8824150dd2278c720b0319ca6e995"
+          fi
           agent_dir="$GITHUB_WORKSPACE/../astrid-agent"
           git init --quiet "$agent_dir"
           git -C "$agent_dir" remote add origin https://github.com/banodoco/astrid-agent
@@ -338,7 +343,7 @@ jobs:
           if-no-files-found: warn
 
   typescript-client:
-    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag'
+    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag2'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -351,7 +356,7 @@ jobs:
         working-directory: packages/typescript
 
   boundary:
-    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag'
+    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag2'
     runs-on: ubuntu-latest
     env:
       ASTRID_CHECKOUT: ${{ github.workspace }}/../astrid-agent
@@ -411,7 +416,7 @@ jobs:
           key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('**/requirements.txt', 'pyproject.toml') }}
 
   sandbox-process-control:
-    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag'
+    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag2'
     # Sandbox mode under a seccomp profile that denies what NVIDIA OpenShell's
     # does: pidfd_open (ENOSYS), pidfd_send_signal and process-group kill (EPERM).
     runs-on: ubuntu-latest
@@ -487,7 +492,7 @@ jobs:
           if-no-files-found: warn
 
   portability-lifecycle:
-    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag'
+    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag2'
     env:
       ASTRID_CHECKOUT: ${{ github.workspace }}/astrid-agent
     defaults:
