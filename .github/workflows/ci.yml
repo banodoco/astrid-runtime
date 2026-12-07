@@ -4,7 +4,7 @@ name: CI
 on:
   # Pushes start CI only on main, release mains and int/ integration branches. Pull requests run for every base branch.
   push:
-    branches: [main, "release/*/main", "int/**", "release/14/plan-39", "proof/38/38-10-host-spawn"]
+    branches: [main, "release/*/main", "int/**", "release/14/plan-39", "proof/38/38-10-host-spawn", "proof/38/38-10-host-spawn-diag"]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   windows-realm-publication:
-    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn'
+    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -97,7 +97,7 @@ jobs:
           key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('**/requirements.txt', 'pyproject.toml') }}
 
   unit:
-    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn'
+    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag'
     runs-on: ${{ matrix.os }}
     env:
       ASTRID_CHECKOUT: ${{ github.workspace }}/../astrid-agent
@@ -207,7 +207,7 @@ jobs:
           key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('**/requirements.txt', 'pyproject.toml') }}
 
   darwin-native:
-    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn'
+    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag'
     # The darwin_native lane is deselected by default and skipped off macOS; this
     # is the job where it runs (tests/lanes.py SKIP_REGISTRY).
     runs-on: macos-latest
@@ -294,9 +294,51 @@ jobs:
       - name: Installed host spawn (both tests, no marker filtering)
         shell: bash
         run: python -m pytest -q -rA -m "" tests/test_host_only_spawn.py tests/test_installed_pack_custody_spawn.py
+      - name: Retain host and custody diagnostics
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          import shutil
+          import tempfile
+          from pathlib import Path
+
+          roots = Path(tempfile.gettempdir()).glob("pytest-of-*/*/test_*")
+          target = Path(os.environ["RUNNER_TEMP"]) / "host-spawn-diagnostics"
+          target.mkdir(parents=True, exist_ok=True)
+          copied = []
+          for test_dir in sorted(roots):
+              for path in sorted(test_dir.rglob("*.log")):
+                  parts = {part.lower() for part in path.parts}
+                  name = path.name.lower()
+                  if parts & {"credentials", "secrets"} or "token" in name:
+                      continue
+                  if name != "runtime.log" and not any(word in name for word in ("worker", "custody", "host")):
+                      continue
+                  relative = path.relative_to(test_dir.parent.parent)
+                  destination = target / relative
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(path, destination)
+                  copied.append(destination)
+          if not copied:
+              print("No host-spawn runtime/worker/custody logs were found")
+          for path in copied:
+              print(f"--- {path.relative_to(target)} (last 200 lines) ---")
+              lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+              print("\n".join(lines[-200:]))
+          PY
+      - name: Upload host and custody diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-spawn-diagnostics-${{ matrix.os }}
+          path: ${{ runner.temp }}/host-spawn-diagnostics/
+          retention-days: 7
+          if-no-files-found: warn
 
   typescript-client:
-    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn'
+    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -309,7 +351,7 @@ jobs:
         working-directory: packages/typescript
 
   boundary:
-    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn'
+    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag'
     runs-on: ubuntu-latest
     env:
       ASTRID_CHECKOUT: ${{ github.workspace }}/../astrid-agent
@@ -369,7 +411,7 @@ jobs:
           key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('**/requirements.txt', 'pyproject.toml') }}
 
   sandbox-process-control:
-    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn'
+    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag'
     # Sandbox mode under a seccomp profile that denies what NVIDIA OpenShell's
     # does: pidfd_open (ENOSYS), pidfd_send_signal and process-group kill (EPERM).
     runs-on: ubuntu-latest
@@ -445,7 +487,7 @@ jobs:
           if-no-files-found: warn
 
   portability-lifecycle:
-    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn'
+    if: github.ref != 'refs/heads/proof/38/38-10-host-spawn' && github.ref != 'refs/heads/proof/38/38-10-host-spawn-diag'
     env:
       ASTRID_CHECKOUT: ${{ github.workspace }}/astrid-agent
     defaults:
