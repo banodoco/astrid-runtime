@@ -168,6 +168,52 @@ def _probe_binding(root):
                              "host_argv": ["--native-probe"]})
 
 
+def test_windows_installed_host_release_maps_native_stdlib_from_selected_root(tmp_path, monkeypatch):
+    import _socket
+    import _ssl
+    import sysconfig
+    from types import SimpleNamespace
+    from runtime_protocol import local_worker_composition as composition
+
+    assert sysconfig.get_config_var("DESTSHARED") is None
+    _probe_binding(tmp_path)
+    profile = SimpleNamespace(profile_digest="sha256:" + "1" * 64,
+                              release_digest="sha256:" + "2" * 64, host_protocol={})
+    config = {"source_checkout": str(tmp_path)}
+    checked = []
+
+    # This fixture supplies only the owner record. Inventory measurement,
+    # native module locations and the resulting import map remain real.
+    def verify_records(selected, selected_config):
+        assert selected is profile and selected_config is config
+        checked.append(True)
+
+    monkeypatch.setattr(composition, "_verify_installed_host_records", verify_records)
+    monkeypatch.setattr(composition, "_selected_profile_payload", lambda selected: {
+        "profile_digest": selected.profile_digest,
+    })
+    monkeypatch.setattr(launch, "source_checkout_closure", lambda source: {"components": {}})
+    release = composition._installed_host_release(profile, config)
+    assert checked == [True]
+
+    binding = release["import_binding"]
+    native_root = Path(_socket.__file__).parent
+    assert native_root == Path(_ssl.__file__).parent
+    assert native_root == Path(sys.base_exec_prefix) / sys.platlibdir
+    assert str(native_root) in [entry["path"] for entry in binding["import_roots"]]
+    inventories = release["inventories"]
+    runtime = inventories[binding["python_runtime_inventory_digest"]]
+    mapping = launch._mapping(binding["import_roots"], inventories, runtime, trusted_local=True)
+    native = next(inventories[entry["inventory_digest"]] for entry in binding["import_roots"]
+                  if entry["path"] == str(native_root))
+    for module in (_socket, _ssl):
+        path = Path(module.__file__)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        assert native["files"][path.name] == digest
+        assert mapping[module.__name__] == {"path": str(path), "sha256": digest,
+                                            "package": False, "kind": "extension"}
+
+
 def test_windows_verified_launcher_keeps_pid_interpreter_and_only_declared_writer(tmp_path):
     parent, child = socket.socketpair(socket.AF_INET)
     reader, writer = observer.open_host_observer()

@@ -1729,7 +1729,9 @@ def _installed_host_release(profile, config):
     from .verified_host_launch import installed_inventory, raw_digest, source_checkout_closure
     _verify_installed_host_records(profile, config)
     source = Path(config["source_checkout"])
-    roots = [source, Path(sys.base_prefix), Path(sysconfig.get_path("stdlib")), Path(sysconfig.get_config_var("DESTSHARED"))]
+    native_root = (Path(sys.base_exec_prefix) / sys.platlibdir
+        if sys.platform == "win32" else Path(sysconfig.get_config_var("DESTSHARED")))
+    roots = [source, Path(sys.base_prefix), Path(sysconfig.get_path("stdlib")), native_root]
     inventories = {}; entries = []
     for root in dict.fromkeys(roots):
         inventory = installed_inventory(root)
