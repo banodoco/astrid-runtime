@@ -10,7 +10,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "conformance/fixtures/shot-layering-v1.json"
-FIXTURE_SHA256 = "08f95052e97937b6472edd6d42c90fa5e7cb83abe51c2aeae8332edde56cfe9a"
+FIXTURE_SHA256 = "b290801845c85b0d3553f2881d1d2f247115ce604aae785b0bf973f2cd2c88f3"
 REQUIRED_CASES = {
     "child-audio-parent-visual",
     "child-visual-parent-audio",
@@ -180,7 +180,9 @@ def test_shared_fixture_groups_source_role_visual_track() -> None:
     film = next(case for case in fixture["cases"] if case["id"] == "film-picture-over-type")
     timeline = film["input"]["shot_revisions"][0]["internal_timeline_revision"]["timeline"]
 
-    assert {"id": "source-plate", "kind": "visual", "status": "reference"} in timeline["tracks"]
+    assert {"id": "source-plate", "kind": "visual", "status": "guide"} in timeline["tracks"]
+    assert {"id": "plate", "kind": "visual", "status": "output"} in timeline["tracks"]
+    assert film["input"]["occurrences"][0]["status"] == "output"
     source_clip = next(clip for clip in timeline["clips"] if clip["id"] == "vision-source-plate")
     assert source_clip["track"] == "source-plate"
     assert source_clip["duration_ms"] > 0
@@ -190,10 +192,14 @@ def test_shared_fixture_groups_source_role_visual_track() -> None:
     assert "occ-vision~source-plate" in expected["track_order"]
     assert {
         "id": "occ-vision~source-plate",
-        "status": "output",
+        "status": "guide",
         "app": {"group": {"id": "occ-vision", "sourceTrack": "source-plate"}},
     } in expected["group_tracks"]
     assert expected["clip_tracks"][source_clip["id"]] == "occ-vision~source-plate"
+    assert {"id": "occ-vision~plate", "status": "output",
+            "app": {"group": {"id": "occ-vision", "sourceTrack": "plate"}}} in expected["group_tracks"]
+    assert {"id": "occ-vision~type", "status": "output",
+            "app": {"group": {"id": "occ-vision", "sourceTrack": "type"}}} in expected["group_tracks"]
 
 
 def test_shared_fixture_rejects_unknown_values_at_any_depth() -> None:
