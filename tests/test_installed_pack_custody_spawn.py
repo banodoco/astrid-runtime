@@ -261,6 +261,130 @@ def test_core_hivemind_custody_requires_the_measured_installed_root(tmp_path):
 
 
 
+def _report_granted_child_failure(current, log_tail, endpoint, token):
+    """Report only the exact attempt's numeric exit and fixed child/lease classes."""
+    import re
+    import signal
+
+    task = current.get("data") or current
+    result = task.get("result") or {}
+    error = result.get("error") or {}
+    message = error.get("message") if isinstance(error, dict) else None
+    message = message if isinstance(message, str) else ""
+    # Match the pinned host's _run_command_definition nonzero-exit branch.
+    match = re.search(r"capability 'granted\.echo' exited (-?\d{1,3}):", message)
+    rc = int(match.group(1)) if match else None
+    if rc is not None and not -64 <= rc <= 255:
+        rc = None
+    terminating_signal = -rc if rc is not None and rc < 0 else None
+    # POSIX reports signals as negative returncodes, not 128+N.
+    if terminating_signal is not None and terminating_signal not in signal.valid_signals():
+        terminating_signal = None
+    stderr = message[match.end():] if match else ""
+    # Prefer the exact attempt's durable stderr when already published.
+    try:
+        from astrid_runtime_client import WorkspaceClient
+
+        owner = WorkspaceClient(endpoint, token)
+        rows, _cursor = owner.list_managed_outputs(task["task_id"])
+        candidates = [
+            row for row in rows
+            if row.attempt_id == task.get("attempt_id")
+            and row.role == "log" and row.variant_key == "job.stderr"
+            and type(row.size) is int and 0 < row.size <= 65536
+        ]
+        if len(candidates) == 1:
+            raw = owner.get_object(candidates[0].object_id).data
+            if isinstance(raw, bytes) and len(raw) == candidates[0].size:
+                stderr = raw.decode("utf-8", errors="replace")
+    except Exception:
+        # Optional observation must not change the retained test verdict.
+        pass
+    stderr = stderr[-65536:]
+    exception_names = {
+        "AssertionError", "AttributeError", "BrokenPipeError", "ChildProcessError",
+        "ConnectionAbortedError", "ConnectionError", "ConnectionRefusedError",
+        "ConnectionResetError", "EOFError", "FileExistsError", "FileNotFoundError",
+        "ImportError", "IndexError", "InterruptedError", "IsADirectoryError",
+        "KeyError", "LookupError", "MemoryError", "ModuleNotFoundError", "NameError",
+        "NotADirectoryError", "NotImplementedError", "OSError", "PermissionError",
+        "RecursionError", "RuntimeError", "StopIteration", "SyntaxError", "SystemError",
+        "SystemExit", "TimeoutError", "TypeError", "UnicodeDecodeError",
+        "UnicodeEncodeError", "ValueError", "ZeroDivisionError", "JSONDecodeError",
+        "HostError", "PackCaptureError", "BindingError", "ConflictError",
+        "ValidationError", "AstridError", "AstridValueError", "CalledProcessError",
+        "RemoteDisconnected", "IncompleteRead", "Error", "UnpicklingError",
+    }
+    # CPython traceback final lines carry an exception class before the colon.
+    # Never publish an arbitrary matched identifier, message or frame path.
+    exception_type = "unobserved"
+    traceback_seen = "Traceback (most recent call last):" in stderr
+    if traceback_seen:
+        for line in stderr.splitlines():
+            candidate = re.fullmatch(r"(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_]*)(?::.*)?", line)
+            if candidate and candidate.group(1) in exception_names:
+                exception_type = candidate.group(1)
+    # The retained test has already checked activated host registration and
+    # waited for terminal settlement. The leaf has no independent parked-host
+    # activation protocol: classify its worker entry from observed frames.
+    host_activation = "registered" if match else "unobserved"
+    worker_frames = re.findall(
+        r'(?m)^  File "[^"\r\n]*generic_host_worker\.py", line \d+, in ([A-Za-z_][A-Za-z0-9_]*)',
+        stderr,
+    )
+    child_activation = "unobserved"
+    if traceback_seen:
+        if "_run_pack_command" in worker_frames:
+            pack_frame = re.search(r'(?m)^  File "[^"\r\n]*generic_host_worker\.py", line \d+, in _run_pack_command', stderr)
+            after_pack_frame = stderr[pack_frame.end():] if pack_frame else ""
+            child_activation = (
+                "command_body" if re.search(r'(?m)^  File "<string>", line \d+, in <module>', after_pack_frame)
+                else "pack_command"
+            )
+        elif "_read_captured_source" in worker_frames:
+            child_activation = "source_descriptor"
+        elif "_run_child_command" in worker_frames:
+            child_activation = "child_command"
+        elif "generic_host_worker.py" in stderr:
+            child_activation = "worker_module"
+        elif match:
+            child_activation = "bootstrap_or_unobserved"
+    lease_eof = False
+    lease_refusal = False
+    lease_observed = False
+    lease_transport_fault = False
+    eof_types = {"EOFError", "RemoteDisconnected", "IncompleteRead"}
+    transport_types = {"BrokenPipeError", "ConnectionResetError", "ConnectionAbortedError", "ConnectionRefusedError"}
+    for line in log_tail()[-4000:].splitlines()[-32:]:
+        lease_match = re.search(r"generic host: lease(?:-pump)? (\{.*\})$", line)
+        if not lease_match:
+            continue
+        try:
+            event = json.loads(lease_match.group(1))
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(event, dict) or event.get("task_id") != task.get("task_id"):
+            continue
+        lease_observed = True
+        reason = event.get("reason")
+        code = event.get("runtime_code")
+        verdict = event.get("verdict")
+        lease_eof |= isinstance(reason, str) and reason in eof_types
+        lease_transport_fault |= isinstance(reason, str) and reason in transport_types
+        lease_refusal |= (isinstance(code, str) and code in {"lease_fenced", "unauthorized", "forbidden", "not_found"})
+        lease_refusal |= verdict == "publication_rejected" or event.get("category") == "publication_refused"
+    # Unknown or absent evidence is not a negative claim.
+    print("38-10U_CHILD "
+          f"exit={rc if rc is not None else 'unobserved'} "
+          f"signal={terminating_signal if terminating_signal is not None else ('none' if rc is not None and rc >= 0 else 'unobserved')} "
+          f"exception={exception_type} host_activation={host_activation} "
+          f"child_activation={child_activation} "
+          f"lease_eof={'observed' if lease_eof else ('not_observed' if lease_observed else 'unobserved')} "
+          f"lease_refusal={'observed' if lease_refusal else ('not_observed' if lease_observed else 'unobserved')} "
+          f"lease_transport_fault={'observed' if lease_transport_fault else ('not_observed' if lease_observed else 'unobserved')}",
+          flush=True)
+
+
 def _report_custody_spawn_failure(current, state, log_tail):
     """Emit only fixed classifications; never print payloads, IDs or raw log text."""
     task = current.get("data") or current
@@ -464,4 +588,5 @@ def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungrante
         time.sleep(0.25)
     if state != "succeeded":
         _report_custody_spawn_failure(current, state, log_tail)
+        _report_granted_child_failure(current, log_tail, endpoint, token)
     assert state == "succeeded", (current, log_tail())
