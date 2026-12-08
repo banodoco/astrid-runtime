@@ -328,14 +328,58 @@ class _HistoryReadCursor:
         return iter(self.fetchall())
 
 
+def _connection_continuity(connection):
+    """A sample that compares equal later only if no consumed SQL result can differ.
+
+    Recorded rows were read inside one SQLite transaction. Other connections'
+    commits stay invisible while that snapshot lasts, so a re-executed query
+    can only return something else if this connection wrote (``total_changes``),
+    changed a schema (``schema_version``), ended its snapshot and began another
+    after someone else committed (``data_version``), or changed how rows are
+    decoded (the result factories). A query-only snapshot connection that
+    watches its own statements (store._ReadSnapshotConnection) reports any
+    non-SELECT statement, transaction boundary or factory change itself; its
+    sample avoids issuing PRAGMAs that would trip that watch. Anything else,
+    or no open transaction, returns None: nothing may be skipped.
+    """
+    try:
+        if not connection.in_transaction:
+            return None
+        watch = getattr(connection, "_watch_history_prefix", None)
+        if watch is not None:
+            # The watch is sticky: once anything but a SELECT runs, it stays
+            # unfixed for this connection's lifetime.
+            return ("watched", connection.total_changes) if watch()() else None
+        return ("sampled", connection.total_changes, connection.row_factory, connection.text_factory,
+                connection.execute("PRAGMA main.schema_version").fetchone()[0],
+                connection.execute("PRAGMA temp.schema_version").fetchone()[0],
+                connection.execute("PRAGMA data_version").fetchone()[0])
+    except (AttributeError, TypeError, sqlite3.Error):
+        return None
+
+
 class _HistoryReadInputs:
-    """Exact consumed SQL results and CAS bytes for one authoritative read."""
-    def __init__(self, connection, read_object, confirm_object=None):
+    """Exact consumed SQL results and CAS bytes for one authoritative read.
+
+    ``final_check`` marks inputs owned by a history read scope, which always
+    re-executes every recorded query (``check(final=True)``) before any result
+    or proof leaves it. Only such inputs may skip intermediate row rechecks,
+    and only while the connection's continuity sample has not moved since the
+    rows were recorded or last confirmed. Without this, each history entry
+    re-ran every query recorded so far in the request: a page of N entries
+    cost O(N x rows).
+    """
+    def __init__(self, connection, read_object, confirm_object=None, *, final_check=False):
         self.connection, self.read_object = connection, read_object
         self.confirm_object = confirm_object
         self.rows, self.objects = {}, {}
         self.snapshot_prefix_watch = None
         self.snapshot_prefix_rows = {}
+        self.final_check = final_check
+        # Sampled before any row is recorded: rows recorded later were read
+        # with the connection in the state this sample describes, or a later
+        # one that a moved sample reveals.
+        self.confirmed_at = _connection_continuity(connection) if final_check else None
 
     def execute(self, query, parameters=(), *, prefix=None):
         return _HistoryReadCursor(self, query, tuple(parameters), prefix=prefix)
@@ -350,6 +394,7 @@ class _HistoryReadInputs:
             self.snapshot_prefix_watch = previous
 
     def check(self, *, final=True):
+        # CAS objects live outside the SQLite snapshot; check them every time.
         for object_id, expected in self.objects.items():
             if self.confirm_object is not None:
                 self.confirm_object(object_id, expected, final=final)
@@ -357,17 +402,29 @@ class _HistoryReadInputs:
             data = self.read_object(object_id)
             if (len(data), hashlib.sha256(data).digest()) != expected:
                 raise ProtocolError("accepted commit object changed during verification")
+        continuity = _connection_continuity(self.connection) if self.final_check else None
+        if not final and continuity is not None and continuity == self.confirmed_at:
+            # Same unbroken snapshot, no write, DDL or decoder change on this
+            # connection since every recorded row was read or last confirmed:
+            # re-executing would return the same rows. The scope's final check
+            # still re-executes all of them.
+            return
         for key, expected in self.rows.items():
             query, parameters, method = key
             prefix, fixed = self.snapshot_prefix_rows.get(key, (None, None))
             if fixed is not None and fixed():
                 continue
-            value = getattr(self.connection.execute(query, parameters), method)()
+            value = self._rerun(query, parameters, method)
             rows = [value] if method == "fetchone" else value
             if prefix is not None:
                 count_prefix_materialization(prefix, rows)
             if tuple(None if row is None else tuple(row) for row in rows) != expected:
                 raise _head_busy("row-recheck", f"rows of {query[:80]!r}")
+        # Every recorded row matched in the state sampled before the loop.
+        self.confirmed_at = continuity
+
+    def _rerun(self, query, parameters, method):
+        return getattr(self.connection.execute(query, parameters), method)()
 
 
 class TimelineCommitStore:
@@ -815,8 +872,9 @@ class TimelineCommitStore:
                 yield
             return
         previous = current["inputs"]
+        # This scope re-executes every recorded query below before it exits.
         inputs = previous if previous is not None else _HistoryReadInputs(
-            self.store.conn, self._read_object, self._confirm_object)
+            self.store.conn, self._read_object, self._confirm_object, final_check=True)
         current["inputs"] = inputs
         try:
             self._sync_replay_memo()
@@ -996,6 +1054,9 @@ class TimelineCommitStore:
             # Callbacks during collection may have changed an already checked
             # dependency. Recheck consumed results, including empty SQL
             # results and physical object bytes, before using queued proofs.
+            # A history read scope's inputs skip re-running SQL only while
+            # nothing on the connection could have changed it
+            # (_connection_continuity); the scope's final check re-runs it all.
             traversal["inputs"].check(final=False)
             proofs = set()
             generation = self._replay_generation
