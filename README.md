@@ -40,6 +40,16 @@ lifecycle blockers. `--json` reports an outcome for each supplied id, including
 repeated and unknown ids. It exits zero only when all named tasks are settled
 or confirmed already settled, and never starts a Runtime to clear tasks.
 
+A Runtime owner that died (a crash or container restart) can leave claimed
+work behind. That work no longer blocks `up`, `restart` or `down`: the dead
+owner's publications are reclaimed and the next boot reconciles the orphaned
+attempts and reservations. To fail such a task instead of letting the next
+boot recover it, run `tasks clear --confirm-stopped <task-id>` while no owner
+is alive, asserting that its executors, local or remote, have stopped. It
+settles the task offline as failed (`runtime_owner_lost`, disposition
+`interrupted`), releases its reservations and bindings, and records the
+confirmation in the task's events.
+
 Local host-only Worker tasks require the owner's retained process handle and
 positive child ACK plus completed wait. Relinquishing a Worker requires naming
 all its outstanding tasks; a refusal reports additional required ids. Interrupted

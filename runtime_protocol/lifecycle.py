@@ -266,6 +266,7 @@ def interruption_fence(
     *,
     timeout_seconds: float = 5.0,
     support_root=None,
+    orphaned_by: dict[str, object] | None = None,
 ) -> Iterator[dict[str, object]]:
     """Hold SQLite's write fence while a live owner is identity-stopped.
 
@@ -274,11 +275,17 @@ def interruption_fence(
     no claim can land between the final idle decision and the process signal.
     The transaction is always rolled back because this authority writes no
     lifecycle rows itself.
+
+    ``orphaned_by`` names a published owner the caller has proven dead. Its
+    claimed work cannot be interrupted any more, so the fence still
+    serializes but reports that work (see ``orphaned_work_report``) instead
+    of refusing it.
     """
-    if support_root is None:
-        assert_interruption_safe(root)
-    else:
-        assert_interruption_safe(root, support_root=support_root)
+    if orphaned_by is None:
+        if support_root is None:
+            assert_interruption_safe(root)
+        else:
+            assert_interruption_safe(root, support_root=support_root)
     _, database = _regular_database(root)
     connection = sqlite3.connect(database, timeout=float(timeout_seconds))
     connection.row_factory = sqlite3.Row
@@ -286,6 +293,8 @@ def interruption_fence(
         connection.execute("BEGIN IMMEDIATE")
         report = (_interruption_report(connection) if support_root is None else
                   _interruption_report(connection, support_root=support_root))
+        if not report["safe"] and orphaned_by is not None:
+            report = orphaned_work_report(report, orphaned_by)
         if not report["safe"]:
             raise ConflictError(
                 str(report["message"]),
@@ -297,8 +306,37 @@ def interruption_fence(
         connection.close()
 
 
+def orphaned_work_report(report: dict[str, object], owner: dict[str, object]) -> dict[str, object]:
+    """Describe durable work left behind by a Runtime owner proven dead.
+
+    Nothing live is interrupted by reclaiming a dead owner's publications:
+    its leases, attempts and reservations are already fenced by its ended
+    runtime epoch, and the next boot reconciles them. The blockers stay in
+    the report so callers can name the work that boot will recover.
+    """
+    blockers = list(report.get("blockers") or [])
+    task_ids = sorted({str(row["task_id"]) for row in blockers})
+    headline = None
+    message = None
+    if task_ids:
+        headline = (
+            f"The previous Astrid Runtime (pid {owner.get('pid')}) is gone; "
+            f"{len(task_ids)} task(s) it left unsettled are recovered when Runtime starts."
+        )
+        message = "\n".join([headline, *task_ids])
+    return {
+        **report,
+        "safe": True,
+        "orphaned_by_dead_owner": dict(owner),
+        "orphaned_task_ids": task_ids,
+        "headline": headline,
+        "message": message,
+    }
+
+
 __all__ = [
     "assert_interruption_safe",
     "inspect_interruption_state",
     "interruption_fence",
+    "orphaned_work_report",
 ]

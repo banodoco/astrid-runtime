@@ -7002,6 +7002,82 @@ class RealmStore:
                     record(value, event_ids=[event_id], primary_stream_id=task["run_id"], resulting_stream_seq=None)
                 return value
 
+    def settle_orphaned_task(self, task_id, *, dead_owner, confirmation):
+        """Fail one task orphaned by a dead Runtime owner, on stop confirmation.
+
+        Only an offline caller may use this: it must hold this realm's owner
+        lock (proving no Runtime owner is alive) and an explicit operator
+        assertion that every executor of the task, local or remote, stopped.
+        Every unsettled attempt is settled, every reservation and execution
+        binding released, and the task fails as ``interrupted`` with the dead
+        owner named, so no later boot requeues or re-dispatches it.
+        """
+        if not isinstance(dead_owner, dict) or not isinstance(confirmation, dict) or not confirmation:
+            raise ValidationError("orphaned settlement requires the dead owner and an explicit confirmation")
+        with self._mutex:
+            task = self.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not task:
+                raise NotFoundError("task not found")
+            outstanding = [row["id"] for row in self.conn.execute(
+                "SELECT id FROM attempts WHERE task_id=? AND settled=0 ORDER BY rowid", (task_id,))]
+            reservations = self.conn.execute(
+                "SELECT 1 FROM reservations WHERE task_id=? AND released_at IS NULL LIMIT 1", (task_id,)).fetchone()
+            binding = self.execution_binding(task_id)
+            open_binding = bool(binding and binding.get("status") in {"claimed", "stale"})
+            terminal = task["status"] in ("completed", "failed", "cancelled")
+            if terminal and not outstanding and not reservations and not open_binding:
+                return self.get_task(task_id)
+            pending, seen, active = [task_id], {task_id}, set()
+            while pending:
+                for child in self.delegated_children(pending.pop()):
+                    if child["id"] in seen:
+                        continue
+                    seen.add(child["id"])
+                    pending.append(child["id"])
+                    if (child["status"] not in {"completed", "failed", "cancelled"}
+                            or self.conn.execute("SELECT 1 FROM attempts WHERE task_id=? AND settled=0", (child["id"],)).fetchone()
+                            or self.conn.execute("SELECT 1 FROM reservations WHERE task_id=? AND released_at IS NULL", (child["id"],)).fetchone()):
+                        active.add(child["id"])
+            if active:
+                raise ConflictError("delegated child work must be cleared first",
+                                    details={"required_task_ids": sorted(active)})
+            with self._transaction():
+                timestamp = now()
+                owner = {key: dead_owner.get(key) for key in ("pid", "process_birth_id", "runtime_instance_id")}
+                message = (f"The Astrid Runtime running this task stopped (pid {owner['pid']}) and the operator "
+                           "confirmed its executors stopped; the task was cleared without a running Runtime.")
+                event_id = self._append_event(task["run_id"], task_id, "task.orphan_stop_confirmed", {
+                    "dead_owner": owner, "confirmation": dict(confirmation),
+                    "status": task["status"], "attempt_id": task["attempt_id"],
+                    "lease_id": task["lease_token"], "fence": task["lease_fence"],
+                    "runtime_epoch": task["runtime_epoch"], "settled_attempt_ids": outstanding,
+                    "execution_binding": binding,
+                }, created_at=timestamp)
+                self.contain_delegated_children(task_id, reason="parent_runtime_owner_lost")
+                for attempt_id in outstanding:
+                    self.conn.execute("UPDATE attempts SET settled=1 WHERE id=? AND settled=0", (attempt_id,))
+                self._release_reservations(task_id, released_at=timestamp)
+                self.conn.execute(
+                    "UPDATE execution_bindings SET status='released', updated_at=? WHERE task_id=? AND status IN ('claimed', 'stale')",
+                    (timestamp, task_id))
+                if not terminal:
+                    result = {"status": "failed", "outputs": [], "disposition": "interrupted",
+                              "attempt_id": task["attempt_id"], "attempted": task["attempt_id"] is not None,
+                              "error": {"code": "runtime_owner_lost", "message": message, "retryable": False},
+                              "dead_owner": owner, "stop_confirmed_by": "operator"}
+                    self.conn.execute(
+                        "UPDATE tasks SET status='failed', result_json=?, lease_token=NULL, executor_id=NULL, attempt_id=NULL, "
+                        "lease_expires_at=NULL, waiting_reason=NULL, lease_fence=COALESCE(lease_fence, 0)+1, updated_at=? WHERE id=?",
+                        (canonical_json(result), timestamp, task_id))
+                    self.conn.execute(
+                        "UPDATE runs SET status='failed', updated_at=? WHERE id=? AND status NOT IN ('completed', 'failed', 'cancelled')",
+                        (timestamp, task["run_id"]))
+                    self._append_event(task["run_id"], task_id, "task.failed",
+                                       {"error": result["error"], "result": result,
+                                        "confirmation_event_id": event_id}, created_at=timestamp)
+                    self._refresh_continuations_for_predecessor(task_id)
+            return self.get_task(task_id)
+
     def cancel_run(self, run_id, *, idempotency_key=None):
         """Cancel every non-terminal child of a queued/running run atomically."""
         with self._mutex:
