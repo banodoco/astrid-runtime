@@ -309,3 +309,36 @@ finally:
                                capture_output=True, text=True, timeout=30)
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == "refused"
+
+
+@pytest.mark.parametrize("reader", [launch.read_source, launch._stream_member_digest])
+def test_windows_retained_readers_preserve_binary_bytes(tmp_path, reader):
+    path = tmp_path / "binary-member"
+    original = b"before\r\nmiddle\x1aafter\r\n\x00\xff"
+    path.write_bytes(original)
+    expected = hashlib.sha256(original).hexdigest()
+    assert reader(path, expected) == (original if reader is launch.read_source else None)
+
+    # CRT text mode both collapses CRLF and treats Ctrl-Z as EOF.
+    translated = hashlib.sha256(b"before\nmiddle").hexdigest()
+    for wrong in ("0" * 64, translated):
+        with pytest.raises(launch.HostLaunchError, match="differs from its reviewed pin"):
+            reader(path, wrong)
+
+    # Same-size replacement after the retained digest was measured.
+    path.write_bytes(original[:-1] + b"\xfe")
+    with pytest.raises(launch.HostLaunchError, match="differs from its reviewed pin"):
+        reader(path, expected)
+
+
+def test_windows_retained_interpreter_image_uses_binary_digest():
+    image = Path(sys.executable).resolve(strict=True)
+    original = image.read_bytes()
+    expected = hashlib.sha256(original).hexdigest()
+    assert original.startswith(b"MZ")
+    assert launch._local_read(image, expected) == original
+    assert launch._local_member_digest(image, expected) is None
+    with pytest.raises(launch.HostLaunchError, match="differs from its reviewed pin"):
+        launch._local_read(image, "0" * 64)
+    with pytest.raises(launch.HostLaunchError, match="differs from its reviewed pin"):
+        launch._local_member_digest(image, "0" * 64)

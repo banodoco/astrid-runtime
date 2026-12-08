@@ -150,7 +150,7 @@ def read_source(path, expected):
     path = _absolute(str(path)); _no_alias(path)
     if not _raw(expected):
         raise HostLaunchError("import source pin is invalid")
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
     try:
         before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode) or before.st_size > LIMIT:
@@ -538,7 +538,7 @@ def _stream_member_digest(path, expected):
     path = _absolute(str(path)); _no_alias(path)
     if not _raw(expected):
         raise HostLaunchError("installed inventory pin is invalid")
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
     try:
         before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode) or before.st_size > INVENTORY_MEMBER_LIMIT:
