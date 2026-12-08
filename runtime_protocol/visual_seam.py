@@ -255,7 +255,7 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
         for a, b in pairwise(ordered):
             next_start[a["occurrence_id"]] = seconds(b, "at", finite(b.get("placement", {}).get("start_ms"), 0) / 1000)
 
-    def add(raw, registry, path, *, offset=0, bound=None, inherited_speed=1, inherited_track=None, source_offset=0, inherited_gain=1, muted=False, render=True, track_definitions=None):
+    def add(raw, registry, path, *, offset=0, bound=None, inherited_speed=1, inherited_track=None, source_offset=0, inherited_gain=1, muted=False, render=True, track_definitions=None, occurrence=None, child_status_tracks=None):
         if not isinstance(raw, dict):
             raise ValidationError("canonical clips must be objects")
         if not active(raw):
@@ -334,6 +334,14 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
             rendered["track"] = track
             rendered["volume"] = 0 if muted else finite(clip.get("volume", clip.get("gain", inherited_gain)), 1)
         if rendered is not None and bound:
+            # Lane IDs are shared in this flattened format. Resolve status from
+            # the authored child lane, not the parent-first geometry merge or
+            # another occurrence that happened to materialize that lane first.
+            status_track = child_status_tracks.get(track, {})
+            rendered["status"] = next(
+                (row["status"] for row in (raw, status_track, occurrence) if "status" in row),
+                "output",
+            )
             rendered.setdefault("app", {})["canonical"] = {"parentDocumentId": timeline_id, "occurrenceId": path[3], "sourceClipId": path[-1]}
             rendered["app"]["canonicalTiming"] = {
                 "occurrenceStartMs": bound[0] * 1000,
@@ -354,6 +362,10 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
                 rendered["asset"] = qualified
                 render_registry["assets"][qualified] = copy.deepcopy(asset)
         if rendered is not None:
+            # A parent clip with no lane definition defaults to output, even
+            # if a later child introduces a non-output lane with that ID.
+            if not bound and track not in tracks and parent.get("occurrences"):
+                rendered.setdefault("status", "output")
             render_config["clips"].append(rendered)
         for i, effect in enumerate(raw.get("effects", [])):
             # Nested supported effects participate, but unsupported time semantics
@@ -392,8 +404,10 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
             (body.get("registry", {}).get("assets") or {}), shot_assets,
             (parent.get("registry", {}).get("assets") or {}),
         )}
-        # Flattening keeps the parent's definition when lane IDs collide.
-        child_tracks = {**{t["id"]: t for t in body.get("tracks", []) if isinstance(t, dict) and "id" in t}, **tracks}
+        # Keep parent-first geometry, but retain the authored child definitions
+        # separately for clip > child track > occurrence status inheritance.
+        child_status_tracks = {t["id"]: t for t in body.get("tracks", []) if isinstance(t, dict) and "id" in t}
+        child_tracks = {**child_status_tracks, **tracks}
         clips = body.get("clips", body.get("local_clips", []))
         if not isinstance(clips, list):
             raise ValidationError("canonical child clips must be a list")
@@ -428,12 +442,15 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
             known_tracks = {t.get("id") for t in render_config.get("tracks", []) if isinstance(t, dict)}
             for t in body.get("tracks", []):
                 if isinstance(t, dict) and t.get("id") not in known_tracks:
-                    render_config.setdefault("tracks", []).append(copy.deepcopy(t))
+                    projected_track = copy.deepcopy(t)
+                    if "status" in o:
+                        projected_track.setdefault("status", o["status"])
+                    render_config.setdefault("tracks", []).append(projected_track)
                     known_tracks.add(t.get("id"))
         for c in clips:
             add(c, child_registry, path + ["clip", str(c.get("id", "?"))], offset=offset, bound=(offset, end), inherited_speed=inherited_speed,
                 inherited_track=o["track"], source_offset=source_offset, inherited_gain=o.get("gain", 1), muted=o.get("muted", o.get("mute", False)),
-                track_definitions=child_tracks)
+                track_definitions=child_tracks, occurrence=o, child_status_tracks=child_status_tracks)
         # An overlay-only occurrence cannot create a picture-lane seam either.
         full_frame_pictures = [s for s in spans[span_begin:] if s["primary"] and s["coversFrame"]]
         occurrence_picture = bool(full_frame_pictures)

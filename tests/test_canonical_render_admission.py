@@ -707,3 +707,119 @@ def test_canonical_claim_and_retry_keep_snapshot_and_objects_after_later_publica
     assert retried["attempt_id"] != first["attempt_id"]
     assert retried["spec"] == immutable_spec
     assert retried["input_object_ids"] == first["input_object_ids"]
+
+
+@pytest.mark.parametrize("shot_status", ["draft", "previs"])
+def test_managed_render_freezes_only_effective_output_statuses(canonical_scene, shot_status):
+    from test_visual_seam_admission import _unsafe_publication
+
+    f = canonical_scene
+    service = f["service"]
+    publication = _unsafe_publication(f["project"])
+    parent = publication["parent_composition"]
+    parent["occurrences"][0]["status"] = shot_status
+    parent["config"]["tracks"].extend([
+        {"id": "plate", "kind": "visual", "status": "output"},
+        {"id": "output-lane", "kind": "visual", "status": "output"},
+    ])
+    child = publication["internal_timeline_revisions"][0]["payload"]
+    child["tracks"] = [
+        {"id": "v", "kind": "visual"},
+        {"id": "plate", "kind": "visual", "status": "guide"},
+        {"id": "output-lane", "kind": "visual", "status": "output"},
+        {"id": "audio-child", "kind": "audio"},
+        {"id": "guide-local", "kind": "visual", "status": "guide"},
+    ]
+
+    names = ("parent", "inherited", "guide", "clip-draft", "audio", "override", "parent-draft")
+    entries = {}
+    for name in names:
+        media_type = "audio/wav" if name == "audio" else "image/png"
+        media = service.ingest(f["project"], ("status-" + name).encode(), media_type=media_type,
+                               idempotency_key="status-" + name)["data"]["object_id"]
+        entries[name] = {"media_id": media, "content_sha256": media, "type": media_type}
+
+    def clip(name, track, status=None, *, asset=None):
+        value = {"id": name, "clipType": "media", "track": track, "at": 0, "hold": 1,
+                 "asset": name if asset is None else asset}
+        if status is not None:
+            value["status"] = status
+        return value
+
+    parent["registry"] = {"assets": {name: entries[name] for name in ("parent", "parent-draft", "guide")}}
+    parent["clips"] = [clip("parent", "plate"), clip("parent-draft", "plate", "draft")]
+    child["registry"] = {"assets": {name: entries[name] for name in ("inherited", "clip-draft", "audio", "override")}}
+    child["clips"] = [
+        clip("inherited", "v"),
+        clip("guide", "plate"),
+        clip("clip-draft", "output-lane", "draft"),
+        clip("audio", "audio-child"),
+        clip("override", "guide-local", "output"),
+    ]
+    saved = _accept_visual_publication(service, publication, idempotency_key="publish-statuses")
+    document = saved["data"]["canonical_document"]
+    authored = copy.deepcopy(document)
+    _, metadata = evaluate_closure(
+        document["parent_revision"]["payload"],
+        {(image["shot_id"], image["revision_id"]): image for image in document["shot_revisions"]},
+        {image["revision_id"]: image for image in document["internal_timeline_revisions"]},
+        timeline_id="main", materialize=True,
+    )
+    materialized = metadata["render_config"]
+    assert {c["id"]: c.get("status", "output") for c in materialized["clips"]} == {
+        "parent": "output", "parent-draft": "draft", "o:inherited": shot_status,
+        "o:guide": "guide", "o:clip-draft": "draft", "o:audio": shot_status,
+        "o:override": "output",
+    }
+    # The parent's shared lane must retain its definition and its own output.
+    assert next(t for t in materialized["tracks"] if t["id"] == "plate")["status"] == "output"
+    projected, registry = RealmStore._project_output_timeline(materialized, metadata["render_registry"])
+    assert [c["id"] for c in projected["clips"]] == ["parent", "o:override"]
+    assert {t["id"] for t in projected["tracks"]} >= {"plate", "guide-local"}
+    assert "audio-child" not in {t["id"] for t in projected["tracks"]}
+    assert set(registry["assets"]) == {"parent", "o:override"}
+    assert document == authored
+
+    request = _request(f, head="unsafe-parent", key="render-statuses")
+    request["spec"]["params"]["canonical_occurrence_ids"] = ["o"]
+    spec = service.create_task(request)["task"]["spec"]
+    frozen = _snapshot(service, spec)
+    assert frozen["config"] == projected
+    assert set(frozen["registry"]["assets"]) == {"parent", "o:override"}
+    assert set(spec["input_object_ids"]) == {
+        entries["parent"]["media_id"], entries["override"]["media_id"],
+        spec["spec"]["timeline_snapshot_ref"]["digest"],
+    }
+
+
+@pytest.mark.parametrize("status", ["reference", "draft", "previs", "guide"])
+def test_nonempty_nonoutput_status_only_projection_is_refused(status):
+    config = {"tracks": [{"id": "v", "status": "output"}],
+              "clips": [{"id": "c", "track": "v", "status": status, "asset": "a"}]}
+    with pytest.raises(ValidationError, match="source-only"):
+        RealmStore._project_output_timeline(config, {"assets": {"a": {}}})
+
+
+def test_output_projection_retains_explicit_output_and_declared_custom_statuses():
+    config = {
+        "meta": {"astrid": {"statuses": [
+            {"id": "x-render", "renders": True, "label": "Render", "colour": "#ffffff", "description": ""},
+            {"id": "x-hide", "renders": False, "label": "Hide", "colour": "#000000", "description": ""},
+        ]}},
+        "tracks": [{"id": "v", "status": "guide"}, {"id": "custom", "status": "x-render"}],
+        "clips": [
+            {"id": "override", "track": "v", "status": "output", "asset": "shared"},
+            {"id": "guide", "track": "v", "asset": "shared"},
+            {"id": "custom-output", "track": "custom", "asset": "keep"},
+            {"id": "custom-hidden", "track": "custom", "status": "x-hide", "asset": "discard"},
+        ],
+    }
+    projected, registry = RealmStore._project_output_timeline(
+        config, {"assets": {name: {} for name in ("shared", "keep", "discard")}},
+    )
+    assert [c["id"] for c in projected["clips"]] == ["override", "custom-output"]
+    assert projected["tracks"] == config["tracks"]
+    assert set(registry["assets"]) == {"shared", "keep"}
+    config["clips"][-1]["status"] = "x-undeclared"
+    with pytest.raises(ValidationError, match="unknown timeline render status"):
+        RealmStore._project_output_timeline(config, {"assets": {}})
