@@ -214,6 +214,10 @@
       "additionalProperties": true,
       "required": ["occurrence_id", "shot_id", "shot_revision_id", "placement", "duration_ms", "track"],
       "properties": {
+        "status": {
+          "$ref": "timeline-config.schema.json#/definitions/TimelineStatus"
+        },
+        "role": false,
         "occurrence_id": { "type": "string", "minLength": 1 },
         "shot_id": { "type": "string", "minLength": 1 },
         "shot_revision_id": { "type": "string", "minLength": 1 },

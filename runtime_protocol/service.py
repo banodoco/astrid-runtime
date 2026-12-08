@@ -3110,6 +3110,8 @@ class RuntimeService:
         RuntimeService._validate_timeline_statuses(result["config"])
         if not isinstance(result["clips"], list) or not isinstance(result["occurrences"], list):
             raise ValidationError("parent composition clips and occurrences must be lists")
+        for occurrence in result["occurrences"]:
+            validate_row_status(occurrence, "occurrence")
         for clip in result["clips"]:
             if not isinstance(clip, dict):
                 raise ValidationError("ordinary clips must be objects")
