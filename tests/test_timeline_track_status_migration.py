@@ -264,3 +264,119 @@ def test_only_track_roles_are_converted():
     assert count == 2
     assert converted["config"]["tracks"] == [{"id": "a", "status": "output"}, {"id": "b", "status": "reference"}, {"id": "c"}]
     assert converted["associations"] == value["associations"] and converted["process"] == value["process"]
+
+def test_migration_rewrites_shot_internal_and_parent_occurrence_pins(tmp_path, capsys):
+    # Start with a real, authenticated canonical v31 backup. Add a legacy
+    # payload-only parent revision and its normalized occurrence/dependency
+    # graph directly, so the witness does not use the migration to build its
+    # own pre-migration digests.
+    legacy = _extract("precut-v31.tar.gz", tmp_path / "legacy") / "backup"
+    database = legacy / "realm.sqlite3"
+    def digest(payload):
+        return "sha256:" + hashlib.sha256(canonical_json(payload).encode()).hexdigest()
+
+    with sqlite3.connect(database) as connection:
+        project, timeline, timestamp = connection.execute(
+            "SELECT project_id, timeline_id, created_at FROM parent_composition_revisions ORDER BY rowid LIMIT 1"
+        ).fetchone()
+        shot_id, internal_id, shot_revision_id, parent_id = (
+            "migration-shot", "migration-internal", "migration-shot-revision", "migration-parent"
+        )
+        internal = {
+            "tracks": [{"id": "source-plate", "kind": "visual", "role": "source"},
+                       {"id": "picture", "kind": "visual", "role": "output"}],
+            "clips": [], "effects": [], "audio": [], "layout": {}, "registry": {}, "assets": [],
+        }
+        old_internal = digest(internal)
+        shot = {"name": "Migration shot", "metadata": {}, "items": [],
+                "internal_timeline_revision_id": internal_id, "internal_timeline_content_digest": old_internal}
+        old_shot = digest(shot)
+        provenance = {"shot_revision_content_digest": old_shot, "internal_timeline_content_digest": old_internal}
+        occurrence = {"occurrence_id": "migration-occurrence", "shot_id": shot_id,
+                      "shot_revision_id": shot_revision_id, "placement": {"track": "picture", "start_ms": 0},
+                      "source_offset": 0, "duration_ms": 1000, "speed": 1, "track": "picture",
+                      "transform": {}, "gain": 1, "muted": False, "provenance": provenance}
+        parent = {"config": {"tracks": [{"id": "picture", "kind": "visual", "status": "output"}]},
+                  "registry": {}, "clips": [], "occurrences": [occurrence]}
+        old_parent = digest(parent)
+        connection.execute(
+            "INSERT INTO project_shots(id, project_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (shot_id, project, "Migration shot", timestamp, timestamp),
+        )
+        connection.execute(
+            "INSERT INTO internal_timeline_revisions(id, project_id, timeline_id, payload_json, content_digest, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (internal_id, project, f"shot:{shot_id}", canonical_json(internal), old_internal, timestamp),
+        )
+        connection.execute(
+            "INSERT INTO shot_revisions(id, project_id, shot_id, internal_timeline_revision_id, payload_json, content_digest, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (shot_revision_id, project, shot_id, internal_id, canonical_json(shot), old_shot, timestamp),
+        )
+        connection.execute(
+            "INSERT INTO shot_revision_heads(shot_id, project_id, revision_id, updated_at) VALUES (?, ?, ?, ?)",
+            (shot_id, project, shot_revision_id, timestamp),
+        )
+        connection.execute(
+            "INSERT INTO parent_composition_revisions(id, project_id, timeline_id, payload_json, content_digest, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (parent_id, project, timeline, canonical_json(parent), old_parent, timestamp),
+        )
+        connection.execute(
+            "INSERT INTO composition_revision_occurrences(parent_revision_id, occurrence_id, ordinal, project_id, "
+            "shot_id, shot_revision_id, placement_json, source_offset_json, duration_ms, speed_json, track, "
+            "transform_json, gain, muted, provenance_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (parent_id, occurrence["occurrence_id"], 0, project, shot_id, shot_revision_id,
+             canonical_json(occurrence["placement"]), "0", 1000, "1", "picture", "{}", 1, 0,
+             canonical_json(provenance)),
+        )
+        connection.executemany(
+            "INSERT INTO composition_revision_dependencies(parent_revision_id, dependency_kind, dependency_id, "
+            "content_digest, ordinal) VALUES (?, ?, ?, ?, ?)",
+            [(parent_id, "shot_revision", shot_revision_id, old_shot, 0),
+             (parent_id, "internal_timeline_revision", internal_id, old_internal, 1)],
+        )
+    _resign(legacy)
+    verify_backup(legacy, key=FIXTURE_BACKUP_KEY, older_schema=True)
+    before = _tree(legacy)
+
+    destination = tmp_path / "migrated"
+    result = _run(legacy, destination, _key(tmp_path), capsys=capsys)
+    assert result["ok"]
+    assert result["tracks"] == 2
+    assert result["revisions"] == 3
+    assert _tree(legacy) == before
+    verify_backup(destination, key=FIXTURE_BACKUP_KEY, older_schema=True)
+
+    with sqlite3.connect(destination / "realm.sqlite3") as connection:
+        def read_revision(table, revision_id):
+            payload, stored_digest = connection.execute(
+                f"SELECT payload_json, content_digest FROM {table} WHERE id=?", (revision_id,)
+            ).fetchone()
+            payload = json.loads(payload)
+            assert stored_digest == digest(payload)
+            return payload, stored_digest
+
+        migrated_internal, new_internal = read_revision("internal_timeline_revisions", internal_id)
+        migrated_shot, new_shot = read_revision("shot_revisions", shot_revision_id)
+        migrated_parent, new_parent = read_revision("parent_composition_revisions", parent_id)
+        assert migrated_internal["tracks"] == [
+            {"id": "source-plate", "kind": "visual", "status": "reference"},
+            {"id": "picture", "kind": "visual", "status": "output"},
+        ]
+        assert migrated_shot == {**shot, "internal_timeline_content_digest": new_internal}
+        expected_provenance = {"shot_revision_content_digest": new_shot,
+                               "internal_timeline_content_digest": new_internal}
+        assert migrated_parent == {**parent, "occurrences": [{**occurrence, "provenance": expected_provenance}]}
+        assert json.loads(connection.execute(
+            "SELECT provenance_json FROM composition_revision_occurrences WHERE parent_revision_id=?", (parent_id,)
+        ).fetchone()[0]) == expected_provenance
+        assert connection.execute(
+            "SELECT dependency_kind, dependency_id, content_digest FROM composition_revision_dependencies "
+            "WHERE parent_revision_id=? ORDER BY ordinal", (parent_id,)
+        ).fetchall() == [("shot_revision", shot_revision_id, new_shot),
+                         ("internal_timeline_revision", internal_id, new_internal)]
+        dump = "\n".join(connection.iterdump())
+    expected_digests = {old_internal: new_internal, old_shot: new_shot, old_parent: new_parent}
+    assert result["digests"] == expected_digests
+    assert all(old != new and old.removeprefix("sha256:") not in dump for old, new in expected_digests.items())

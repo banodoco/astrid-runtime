@@ -145,28 +145,65 @@ def _rewrite_database(connection: sqlite3.Connection) -> dict:
     digests: dict[str, str] = {}
     old_document_digests: set[str] = set()
 
-    rows = connection.execute(
-        "SELECT id, project_id, timeline_id, payload_json, content_digest FROM parent_composition_revisions ORDER BY rowid"
-    ).fetchall()
-    for row in rows:
-        payload = json.loads(row["payload_json"])
-        converted, count = convert_track_roles(payload, where=f"parent revision {row['id']}")
-        if not count:
-            continue
-        if _digest(payload) != row["content_digest"]:
-            raise ConflictError("parent revision digest does not match its stored payload",
-                                details={"revision_id": row["id"]})
-        new_digest = _digest(converted)
-        if row["content_digest"] in digests:
-            if digests[row["content_digest"]] != new_digest:
+    def rewrite_revisions(table: str, label: str) -> None:
+        for row in connection.execute(
+            f"SELECT id, payload_json, content_digest FROM {table} ORDER BY rowid"
+        ).fetchall():
+            payload = json.loads(row["payload_json"])
+            converted, count = convert_track_roles(payload, where=f"{label} revision {row['id']}")
+            converted = _replace_strings(converted, digests)
+            if converted == payload:
+                continue
+            if _digest(payload) != row["content_digest"]:
+                raise ConflictError(f"{label} revision digest does not match its stored payload",
+                                    details={"revision_id": row["id"]})
+            new_digest = _digest(converted)
+            if row["content_digest"] in digests and digests[row["content_digest"]] != new_digest:
                 raise ConflictError("one stored digest would convert to two digests", details={"revision_id": row["id"]})
-        digests[row["content_digest"]] = new_digest
+            digests[row["content_digest"]] = new_digest
+            connection.execute(
+                f"UPDATE {table} SET payload_json=?, content_digest=? WHERE id=?",
+                (canonical_json(converted), new_digest, row["id"]),
+            )
+            counts["revisions"] += 1
+            counts["tracks"] += count
+
+    # Revision payloads pin their children, so hash from the leaves upwards.
+    # A parent (or shot) with no track roles can still change solely because
+    # one of its child content pins changed.
+    rewrite_revisions("internal_timeline_revisions", "internal timeline")
+    rewrite_revisions("shot_revisions", "shot")
+    child_digests = dict(digests)
+    rewrite_revisions("parent_composition_revisions", "parent")
+
+    # The normalized occurrence closure and optional publication manifest
+    # duplicate those child pins outside the hashed parent payload.
+    for old, new in child_digests.items():
         connection.execute(
-            "UPDATE parent_composition_revisions SET payload_json=?, content_digest=? WHERE id=? AND project_id=? AND timeline_id=?",
-            (canonical_json(converted), new_digest, row["id"], row["project_id"], row["timeline_id"]),
+            "UPDATE composition_revision_dependencies SET content_digest=? "
+            "WHERE content_digest=? AND dependency_kind IN ('shot_revision', 'internal_timeline_revision')",
+            (new, old),
         )
-        counts["revisions"] += 1
-        counts["tracks"] += count
+    if child_digests:
+        occurrence_columns = ("placement_json", "source_offset_json", "speed_json", "transform_json", "provenance_json")
+        for row in connection.execute(
+            "SELECT rowid, " + ", ".join(occurrence_columns) + " FROM composition_revision_occurrences"
+        ).fetchall():
+            for column in occurrence_columns:
+                value = json.loads(row[column])
+                converted = _replace_strings(value, child_digests)
+                if converted != value:
+                    connection.execute(f"UPDATE composition_revision_occurrences SET {column}=? WHERE rowid=?",
+                                       (canonical_json(converted), row["rowid"]))
+        if "commit_manifest_json" in _columns(connection, "parent_composition_revisions"):
+            for row in connection.execute(
+                "SELECT id, commit_manifest_json FROM parent_composition_revisions WHERE commit_manifest_json IS NOT NULL"
+            ).fetchall():
+                manifest = json.loads(row["commit_manifest_json"])
+                converted = _replace_strings(manifest, child_digests)
+                if converted != manifest:
+                    connection.execute("UPDATE parent_composition_revisions SET commit_manifest_json=? WHERE id=?",
+                                       (canonical_json(converted), row["id"]))
 
     if "project_documents" in _tables(connection):
         for row in connection.execute("SELECT rowid, id, content_json FROM project_documents ORDER BY rowid").fetchall():
