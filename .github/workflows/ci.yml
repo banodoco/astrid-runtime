@@ -313,6 +313,10 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           echo "Runtime: $GITHUB_SHA"
           echo "Agent: $(git -C "$GITHUB_WORKSPACE/../astrid-agent" rev-parse HEAD)"
+      - name: Probe macOS self-task audit-token availability (38-10M)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: python -I tests/probe_macos_task_info.py | tee -a "$GITHUB_STEP_SUMMARY"
       # Windows builtin spawn is deferred to 38-10W (render-observer transport).
       # macOS native token capture remains a claim for 38-10M.
       - name: Installed host spawn and source custody controls
