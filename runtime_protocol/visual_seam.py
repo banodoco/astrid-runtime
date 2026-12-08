@@ -44,7 +44,7 @@ def covers_frame(clip, track, config):
     Declared picture lanes explicitly opt custom renderers into this check.
     Aggregate child picture presence (picture_clip) remains independent.
     """
-    if track.get("kind") != "visual" or track.get("status") == "reference":
+    if (track.get("kind") != "visual" or track.get("status", "output") != "output" or clip.get("status", "output") != "output"):
         return False
     policy = (config.get("app") or {}).get("visualSeamContract") or {}
     declared = policy.get("pictureTracks")
@@ -72,14 +72,14 @@ def picture_clip(clip, track):
     """A visual lane may carry a custom renderer's opaque picture clips.
 
     Unknown types count as picture on visual tracks. Known auxiliary types and
-    source/audio lanes cannot supply picture coverage. Timing disclosure remains independent,
+    non-output clips or lanes and audio lanes cannot supply picture coverage. Timing disclosure remains independent,
     including for custom picture.
     """
     kind = clip.get("clipType", clip.get("clip_type", "media"))
     element = clip.get("elementRef")
     if (kind in AUXILIARY or kind == "audio"
             or isinstance(element, dict) and element.get("kind") in ("effect", "animation", "transition")
-            or track.get("kind") == "audio" or track.get("status") == "reference"):
+            or track.get("kind") == "audio" or track.get("status", "output") != "output" or clip.get("status", "output") != "output"):
         return False
     return kind in PICTURE or track.get("kind") == "visual"
 
@@ -409,7 +409,9 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
             )
 
         extent = max((child_end(c) for c in clips
-                      if active(c) and child_tracks.get(c.get("track", o["track"]), {}).get("status") != "reference"),
+                      if active(c)
+                      and child_tracks.get(c.get("track", o["track"]), {}).get("status", "output") == "output"
+                      and c.get("status", "output") == "output"),
                      default=fallback_duration)
         extent = math.ceil(extent * 1000 - 1e-6) / 1000
         end = min(offset + extent, next_start.get(o["occurrence_id"], offset + extent))
