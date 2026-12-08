@@ -825,8 +825,9 @@ class WorkspaceClient:
         _, _, body = self._request("POST", "/v1/projects", body=json.dumps(payload, separators=(",", ":")).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key}, expected=(200, 201))
         return self._mutation_json(body)
 
-    def get_project(self, project_id: str) -> Project:
-        _, _, body = self._request("GET", f"/v1/projects/{_path_part(project_id)}")
+    def get_project(self, project_id: str, *, expected_authority: Mapping[str, str] | None = None) -> Project:
+        query = (f"?expected_authority={_path_part(json.dumps(dict(expected_authority), separators=(',', ':'), sort_keys=True))}" if expected_authority is not None else "")
+        _, _, body = self._request("GET", f"/v1/projects/{_path_part(project_id)}" + query)
         return Project.from_json(self._json(body))
 
     def update_project(self, project_id: str, *, idempotency_key: str, expected_version: int | None = None, name: str | None = None, metadata: Mapping[str, Any] | None = None) -> Project:
@@ -1387,8 +1388,9 @@ class WorkspaceClient:
         _, _, body = self._request("POST", "/v1/tasks", body=json.dumps(payload, separators=(",", ":")).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key}, expected=(200, 201))
         return self._mutation_json(body)
 
-    def get_task(self, task_id: str) -> Task:
-        _, _, body = self._request("GET", f"/v1/tasks/{_path_part(task_id)}")
+    def get_task(self, task_id: str, *, expected_authority: Mapping[str, str] | None = None) -> Task:
+        query = (f"?expected_authority={_path_part(json.dumps(dict(expected_authority), separators=(',', ':'), sort_keys=True))}" if expected_authority is not None else "")
+        _, _, body = self._request("GET", f"/v1/tasks/{_path_part(task_id)}" + query)
         return Task.from_json(self._json(body))
 
     def list_project_tasks(self, project_id: str, *, cursor: str | None = None, limit: int = 50, kind: Literal["root_generation"] | None = None, order: Literal["admitted_desc"] | None = None) -> tuple[list[Task], str | None]:
@@ -1568,8 +1570,9 @@ class WorkspaceClient:
         items, next_cursor = self._page(value)
         return [Event.from_json(item) for item in items], next_cursor
 
-    def list_generations(self, project_id: str, *, cursor: str | None = None, limit: int = 50, kind: str | None = None, model: str | None = None, target: str | None = None, tag: str | None = None) -> tuple[list[Generation], str | None]:
-        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "")
+    def list_generations(self, project_id: str, *, cursor: str | None = None, limit: int = 50, kind: str | None = None, model: str | None = None, target: str | None = None, tag: str | None = None,
+                         expected_authority: Mapping[str, str] | None = None) -> tuple[list[Generation], str | None]:
+        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "") + (f"&expected_authority={_path_part(json.dumps(dict(expected_authority), separators=(',', ':'), sort_keys=True))}" if expected_authority is not None else "")
         for name, value in (("kind", kind), ("model", model), ("target", target), ("tag", tag)):
             if value is not None:
                 query += f"&{name}={_path_part(value)}"
@@ -1585,8 +1588,9 @@ class WorkspaceClient:
     def get_generation(self, generation_id: str) -> Generation:
         return Generation.from_json(self._json(self._request("GET", f"/v1/generations/{_path_part(generation_id)}")[2]))
 
-    def list_variants(self, generation_id: str, *, cursor: str | None = None, limit: int = 50) -> tuple[list[GenerationVariant], str | None]:
-        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "")
+    def list_variants(self, generation_id: str, *, cursor: str | None = None, limit: int = 50,
+                      expected_authority: Mapping[str, str] | None = None) -> tuple[list[GenerationVariant], str | None]:
+        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "") + (f"&expected_authority={_path_part(json.dumps(dict(expected_authority), separators=(',', ':'), sort_keys=True))}" if expected_authority is not None else "")
         value = self._json(self._request("GET", f"/v1/generations/{_path_part(generation_id)}/variants" + query)[2])
         items, next_cursor = self._page(value)
         return [GenerationVariant.from_json(item) for item in items], next_cursor

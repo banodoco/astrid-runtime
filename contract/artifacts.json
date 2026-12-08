@@ -29,7 +29,7 @@
     "conformance/second-client-core-v1.yaml": "sha256:3a0a5aff4e66435212ba567850a0a27c5555601a33ecbd3ed7e21737948662e3",
     "contract/component-manifest.json": "sha256:7b74a8df08c86bbd8168d11272f13abd3e76becc2bcb4cbed799f11dc2f85f34",
     "contract/manifest.json": "sha256:f1aa2d1b6186e6aec9d1adc23624e197742c72cf41159c943e54c9b0e3a0985d",
-    "contract/openapi/workspace-v1.yaml": "sha256:edb78ba5e77ddf2a9990f7b36c96ad77e852fb0e26c7f43446e73e13636567c6",
+    "contract/openapi/workspace-v1.yaml": "sha256:e5cc16ee44df865e04ccb51f4fbf9bfdde29b543aabf3b1c994c2a77dbf42d15",
     "contract/schemas/app-state.json": "sha256:bba8272c9dbf3039d329af8d05d5e23c94d4f59884b332c7f12ab1bb07ace043",
     "contract/schemas/backup.json": "sha256:71ec2f4bc9ad63ac05e8149cf0d1a4f96fa8d5aa4b85bf12a61938fbafb2151e",
     "contract/schemas/common.json": "sha256:2f608ca95c5be758c47dd70e4ed52d2835e070362c3cfd2f4328b25964dfec61",
@@ -73,14 +73,14 @@
     "contract/schemas/worker.json": "sha256:776b141401352f8eccdbd90a0289a16a503f2ddb34f47e505a41569cbe000d4a",
     "generators/release.json": "sha256:77e8d969c93fc4edf89df26b045a35ea260c871b28113acff629523b37f2f457",
     "packages/python/astrid_runtime_client/__init__.py": "sha256:7412814b477304669ffa7035b375bb6ececbad5048f4667a2681f15f1c51822a",
-    "packages/python/astrid_runtime_client/contract_metadata.py": "sha256:c7fb3325f69ccd1428c18f14b18883c8aca8fcb132bb5d039d7c5697c5fd04be",
-    "packages/python/astrid_runtime_client/generated.py": "sha256:19373d6b408bfa5f2b18de597ef15fb95e14734f19567640a6a3363cb29a281e",
+    "packages/python/astrid_runtime_client/contract_metadata.py": "sha256:c40ec0d51fa2a0b4d73e14938cde38a781cd8a0ae96120c41ab76c1009394e68",
+    "packages/python/astrid_runtime_client/generated.py": "sha256:eb17dc2f915982c4f2560539cad455f357d12c021aa12684135b072635e6d75a",
     "packages/python/astrid_runtime_client/timeline_commit_types.py": "sha256:8a6156cf5bf04be3c59957aebc8211fd13605618244a84ba2edc5ccc38099e06",
     "packages/python/pyproject.toml": "sha256:be666a986009beac6c241e5aae1cafff9903204a7c458a6498c1fb73523b7d1d",
     "packages/typescript/package-lock.json": "sha256:ae3609374722174be3f233d2227acecdb4cc7bb1d006f2046aeceffcf8424459",
     "packages/typescript/package.json": "sha256:09586de53a07df68551148a50494ffc7bedb350bb3e0155d3c4aab8809d0f704",
-    "packages/typescript/src/contract-metadata.ts": "sha256:80419339f59c6640d419399f7ebb91e87699c0894167cbd42db6f6c8b8224db0",
-    "packages/typescript/src/generated.ts": "sha256:dae966e540d6c3ac5297226ae5bfc1344a9a66c2e6a2002363ddad23dadc1d29",
+    "packages/typescript/src/contract-metadata.ts": "sha256:e7e0113cd83fcd39c14169445422e5e45c55a5fc614f0a4958b53b0850d17f08",
+    "packages/typescript/src/generated.ts": "sha256:a054fe0886d0935a0d72750df2b6deef87ac94ca352d8a266e947d8a39dc5e2d",
     "packages/typescript/src/index.ts": "sha256:2d23f8ee1cb38e6b1d3366663887b88a4981ec298d8c8d5a758a62a7ad8cc0e4",
     "packages/typescript/src/operation-handle.ts": "sha256:3f8c69044a0efd5171290f925b0bc3706495c4c0da0252d0008d8056671fa460",
     "packages/typescript/src/timeline-commit-types.ts": "sha256:20793264436c663a3b4409125c066c60850072b8305fa9ab98a0f2785ffe5322",
@@ -89,5 +89,5 @@
     "runtime_protocol/schemas/timeline-commit-bundle.json": "sha256:ce5490aedf1b2932f01219c0e317468ecf397cd9c1f715152faa62d3fa0694f2"
   },
   "producer": "astrid-runtime",
-  "version": "sha256:6048d9f598e2bd043a9d26f1a8605bbf4ada6dbea5f29c45181aea2f9af3b3a4"
+  "version": "sha256:ea2337e41ef0ffcb316fc7a504467db90b40981853b1da60b1acdb6b0d519e84"
 }
