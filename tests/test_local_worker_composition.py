@@ -762,7 +762,7 @@ def retained_host_cleanup(tmp_path, monkeypatch):
         custody_scope=str(tmp_path),
         preparation={"version": "runtime.local-execution-preparation/v1", "operation_id": "op",
             "channel_id": "channel", "owner_epoch": "epoch"},
-        broker=SimpleNamespace(signal=signal))
+        broker=SimpleNamespace(signal=signal, close=lambda: None))
     preparer._active = handle
     monkeypatch.setattr(preparer, "_host_only_report", lambda _: {
         "profile_binding_digest": _digest("1"), "custody_capabilities": {"host": {"pid": child.pid}}})
@@ -954,7 +954,9 @@ def test_host_only_preparer_projects_admitted_slots_and_canonical_binding_withou
         def bind_child(self,proof,**kwargs):assert kwargs['child'] is original
         def verify_child(self,proof,**kwargs):assert kwargs['child'] is original
     class Retained:
-        def __init__(self,process):assert process is original
+        def __init__(self,process):
+            assert process is original
+            self.guard=threading.RLock();captures['retained']=self
         def bind_actor(self):pass
         def verify(self):return identity
     class Broker:
@@ -964,7 +966,12 @@ def test_host_only_preparer_projects_admitted_slots_and_canonical_binding_withou
             os.close(descriptor)
             self.role_authority=SimpleNamespace(reference=lambda:{'role':'host'})
         def child_environment(self,argv,**kwargs):return {}
-        def wait_until_sealed(self):pass
+        def bind_original_child(self,child,*,reap_guard):
+            assert child is original and reap_guard is captures['retained'].guard
+            assert preparer._active.worker is original
+            captures['original_child']=child
+        def wait_until_sealed(self):
+            if sys.platform=='darwin':assert captures['original_child'] is original
     def popen(argv,**kwargs):
         captures['pass_fds']=kwargs['pass_fds']
         observer=int(kwargs['env']['ASTRID_TIMELINE_OBSERVER_FD'])

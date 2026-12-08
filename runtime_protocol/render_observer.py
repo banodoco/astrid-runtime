@@ -36,16 +36,39 @@ def open_host_observer() -> tuple[int, int]:
         read_fd, write_fd = os.pipe2(flags)
     except AttributeError:
         read_fd, write_fd = os.pipe()
-        for descriptor in (read_fd, write_fd):
-            os.set_blocking(descriptor, False)
-            os.set_inheritable(descriptor, False)
+        try:
+            for descriptor in (read_fd, write_fd):
+                os.set_blocking(descriptor, False)
+                os.set_inheritable(descriptor, False)
+        except BaseException as primary:
+            from . import platform as runtime_platform
+            if runtime_platform.sys.platform == "darwin":
+                # Both ends are owned as soon as pipe returns, including
+                # when configuration of the first end fails. Release each
+                # once and preserve the original setup/cancellation.
+                for descriptor in (read_fd, write_fd):
+                    try:
+                        close_observer(descriptor)
+                    except BaseException as cleanup:
+                        if cleanup is not primary and not any(
+                                existing is cleanup for existing in getattr(primary, "native_release_errors", ())):
+                            primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), cleanup)
+                            primary.add_note("Additional Darwin observer release failed: " + str(cleanup))
+            raise
     return read_fd, write_fd
 
 
 def close_observer(descriptor: int | None) -> None:
+    """Consume one close attempt; Darwin owners must see an uncertain result."""
     if descriptor is None:
         return
     try:
         os.close(descriptor)
     except OSError:
+        from . import platform as runtime_platform
+        if runtime_platform.sys.platform == "darwin":
+            # Never retry this integer: the kernel may already have consumed
+            # it and a different resource could acquire the same number.
+            raise
+        # Preserve the existing best-effort close contract for other users.
         pass
