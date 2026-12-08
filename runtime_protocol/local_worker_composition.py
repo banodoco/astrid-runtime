@@ -439,7 +439,12 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
                     ledger_root=scope / "host-admission", authority_scope_root=scope,
                     authority_journal=scope / "admissions.jsonl", owner_epoch=epoch, timeout=min(self.timeout_seconds, 60))
                 environment.update(broker.child_environment(mapped_argv, start_new_session=True))
-                process = runtime_platform.spawn_tree(custody_wrapper_argv(str(profile.host_executable)), start_new_session=False, cwd=str(profile.support_root),
+                wrapper_argv = custody_wrapper_argv(str(profile.host_executable))
+                if sys.platform == "win32":
+                    # Windows keeps this interpreter/PID through custody and
+                    # verified launch. Isolation must hold from its first byte.
+                    wrapper_argv.insert(4, "-S")
+                process = runtime_platform.spawn_tree(wrapper_argv, start_new_session=False, cwd=str(profile.support_root),
                     env=environment, stdin=subprocess.DEVNULL, close_fds=True,
                     pass_fds=(control_child.fileno(), activation_child.fileno(), binding_child.fileno(), observer_child))
                 retained = RetainedProcess(process)
@@ -460,6 +465,11 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
             retained.bind_actor()
             identity = retained.verify(); handle.birth_id = identity["birth_id"]
             verifier.bind_child(verified, child=process, identity=identity)
+            if sys.platform == "win32":
+                from .verified_host_launch import WINDOWS_BINDING_READY
+                binding_parent.settimeout(self.timeout_seconds)
+                if binding_parent.recv(1) != WINDOWS_BINDING_READY:
+                    raise ConflictError("host-only binding socket adoption was not acknowledged")
             binding_parent.sendall(binding); release_once(id(binding_parent), binding_parent.close)
             from astrid_runtime.custody_broker import _atomic_owner_json
             _atomic_owner_json(handle.owner_session_config_path, profile.host_launch)
@@ -508,6 +518,10 @@ class CrossProcessWorkerPreparer(LocalWorkerPreparer):
                             primary.add_note(type(cleanup).__name__ + ": host-only cleanup remains retained")
                 raise
             if not allocation_complete:
+                if sys.platform == "win32":
+                    for channel in (control_child, activation_child, binding_child, binding_parent, parent, activation):
+                        if channel is not None:
+                            channel.close()
                 # Preserve the non-Darwin allocation-failure behavior.
                 raise
             for channel in (control_child, activation_child, binding_child, binding_parent):
@@ -1715,7 +1729,9 @@ def _installed_host_release(profile, config):
     from .verified_host_launch import installed_inventory, raw_digest, source_checkout_closure
     _verify_installed_host_records(profile, config)
     source = Path(config["source_checkout"])
-    roots = [source, Path(sys.base_prefix), Path(sysconfig.get_path("stdlib")), Path(sysconfig.get_config_var("DESTSHARED"))]
+    native_root = (Path(sys.base_exec_prefix) / sys.platlibdir
+        if sys.platform == "win32" else Path(sysconfig.get_config_var("DESTSHARED")))
+    roots = [source, Path(sys.base_prefix), Path(sysconfig.get_path("stdlib")), native_root]
     inventories = {}; entries = []
     for root in dict.fromkeys(roots):
         inventory = installed_inventory(root)
