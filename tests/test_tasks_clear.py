@@ -1121,7 +1121,7 @@ def test_confirm_assertion_is_durable_and_replays_after_interruption(tmp_path, m
 def test_identity_refusal_payload_exposes_only_runtime_stuck_judgement(tmp_path, monkeypatch):
     from dataclasses import replace
     from tests.test_local_worker_handover import _daemon as worker_daemon, _launch, _owned_cancel_claim
-    from astrid_runtime.bootstrap import _validated_matching_owner_identity, BootstrapError
+    from astrid_runtime.bootstrap import _validated_matching_owner_identity, BootstrapError, SourceProfile
     from runtime_protocol import platform
     daemon, _, _, workspace_uuid = worker_daemon(tmp_path / 'worker', host_only=True)
     try:
@@ -1136,7 +1136,9 @@ def test_identity_refusal_payload_exposes_only_runtime_stuck_judgement(tmp_path,
             with pytest.raises(BootstrapError) as caught:
                 _validated_matching_owner_identity({'runtime_instance_id': 'instance',
                     'identity': {'release': 1, 'managed_by': None}}, instance_id='instance',
-                    requested_identity={'release': 2, 'managed_by': None}, paths=paths)
+                    requested_identity={'release': 2, 'managed_by': None},
+                    source=SourceProfile(profile='astrid', runtime_checkout=str(tmp_path),
+                                         source_checkout=str(tmp_path)), paths=paths)
             return caught.value.details
         assert 'stuck_tasks' not in refusal()
         conn = daemon.service.store.conn

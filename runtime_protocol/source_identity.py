@@ -259,3 +259,208 @@ def capture_source_identity(runtime_checkout: Path, agent_checkout: Path) -> dic
         "dirty": runtime_dirty or agent_dirty,
         "dirty_hash": digest.hexdigest(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Loaded-file manifest
+#
+# A source owner's whole-tree identity says "what a client would run", not
+# "what the owner runs". Python code the owner already imported cannot change
+# underneath it, so only edits to files the owner actually loaded can make a
+# client incompatible. The owner therefore publishes ``{key: sha256}`` for every
+# module it has loaded from the two checkouts; clients re-hash just those files.
+# Keys are ``runtime:<posix path>`` or ``agent:<posix path>`` relative to the
+# respective checkout root.
+
+MANIFEST_FIELD = "loaded_manifest"
+_ROOT_LABELS = ("runtime", "agent")
+_MAX_MANIFEST_ENTRIES = 50_000
+
+
+def hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class LoadedSourceManifest:
+    """Hashes of the source files an owner process has loaded from two checkouts.
+
+    ``refresh`` scans ``sys.modules`` and hashes each newly seen file once; a
+    recorded file is never re-hashed, so the manifest describes the bytes as of
+    first sight. It runs at owner start and on every owner identity probe.
+    """
+
+    def __init__(self, runtime_checkout: Path, agent_checkout: Path):
+        import threading
+        roots = []
+        for label, root in zip(_ROOT_LABELS, (runtime_checkout, agent_checkout)):
+            for candidate in {os.path.abspath(root), os.path.realpath(root)}:
+                roots.append((label, candidate))
+        # Longest root first so a nested checkout is attributed to the inner one.
+        self._roots = sorted(roots, key=lambda item: len(item[1]), reverse=True)
+        self._entries: dict[str, str] = {}
+        self._lock = threading.Lock()
+
+    def _key(self, filename: str) -> str | None:
+        for candidate in {os.path.abspath(filename), os.path.realpath(filename)}:
+            for label, root in self._roots:
+                try:
+                    relative = os.path.relpath(candidate, root)
+                except ValueError:
+                    continue
+                if relative == os.curdir or relative == os.pardir or relative.startswith(os.pardir + os.sep):
+                    continue
+                return f"{label}:{Path(relative).as_posix()}"
+        return None
+
+    def record(self, key: str, digest: str, *, overwrite: bool) -> None:
+        with self._lock:
+            if overwrite or key not in self._entries:
+                self._entries[key] = digest
+
+    def install(self) -> None:
+        """Hash guarded source files at the moment they are imported.
+
+        One process-wide finder sits at the front of ``sys.meta_path`` and asks
+        the remaining finders (``PathFinder`` and e.g. editable-install
+        finders) for the spec, returning it unchanged except that, for a
+        ``SourceFileLoader`` whose origin lies inside an installed manifest's
+        root, the loader instance records the sha256 of the bytes it compiles.
+        Other loaders and paths are ignored; import semantics do not change.
+        """
+        import sys
+        with _ACTIVE_LOCK:
+            if self not in _ACTIVE:
+                _ACTIVE.append(self)
+            if _FINDER not in sys.meta_path:
+                sys.meta_path.insert(0, _FINDER)
+        # The one approximation: modules imported before this finder existed
+        # are hashed here, at first sight, moments after they were loaded at
+        # startup. Everything imported later is hashed by the finder.
+        self.refresh()
+
+    def uninstall(self) -> None:
+        import sys
+        with _ACTIVE_LOCK:
+            if self in _ACTIVE:
+                _ACTIVE.remove(self)
+            if not _ACTIVE and _FINDER in sys.meta_path:
+                sys.meta_path.remove(_FINDER)
+
+    def refresh(self) -> dict[str, str]:
+        import sys
+        with self._lock:
+            for module in list(sys.modules.values()):
+                filename = getattr(module, "__file__", None)
+                if not isinstance(filename, str) or not filename:
+                    continue
+                key = self._key(filename)
+                if key is None or key in self._entries:
+                    continue
+                try:
+                    self._entries[key] = hash_file(Path(filename))
+                except OSError:
+                    continue
+            return dict(self._entries)
+
+
+_ACTIVE: list[LoadedSourceManifest] = []
+_ACTIVE_LOCK = __import__("threading").Lock()
+
+
+class _HashingFinder:
+    """``sys.meta_path`` finder that delegates and instruments guarded source loaders."""
+
+    def find_spec(self, name, path=None, target=None):
+        import sys
+        from importlib.machinery import SourceFileLoader
+        spec = None
+        for finder in list(sys.meta_path):
+            if finder is self:
+                continue
+            find = getattr(finder, "find_spec", None)
+            if find is None:
+                continue
+            spec = find(name, path, target)
+            if spec is not None:
+                break
+        if spec is None:
+            return None
+        loader, origin = spec.loader, spec.origin
+        if isinstance(loader, SourceFileLoader) and isinstance(origin, str) and spec.has_location:
+            targets = []
+            for manifest in list(_ACTIVE):
+                key = manifest._key(origin)
+                if key is not None:
+                    targets.append((manifest, key))
+            if targets:
+                self._instrument(loader, origin, targets)
+        return spec
+
+    @staticmethod
+    def _instrument(loader, origin: str, targets) -> None:
+        get_data, get_code = loader.get_data, loader.get_code
+        seen = []
+
+        def record(digest):
+            for manifest, key in targets:
+                manifest.record(key, digest, overwrite=True)
+
+        def hashing_get_data(path):
+            data = get_data(path)
+            if os.fspath(path) == origin:
+                # The exact source bytes that are about to be compiled.
+                record(hashlib.sha256(data).hexdigest())
+                seen.append(True)
+            return data
+
+        def hashing_get_code(fullname):
+            seen.clear()
+            code = get_code(fullname)
+            if not seen:  # served from bytecode: hash the file at this moment
+                try:
+                    record(hash_file(Path(origin)))
+                except OSError:
+                    pass
+            return code
+
+        loader.get_data, loader.get_code = hashing_get_data, hashing_get_code
+
+
+_FINDER = _HashingFinder()
+
+
+def validate_manifest(value) -> dict[str, str] | None:
+    """Return a well-formed non-empty manifest, or None (fail closed)."""
+    if not isinstance(value, dict) or not value or len(value) > _MAX_MANIFEST_ENTRIES:
+        return None
+    for key, digest in value.items():
+        if not isinstance(key, str) or not isinstance(digest, str):
+            return None
+        label, _, relative = key.partition(":")
+        parts = relative.split("/")
+        if (label not in _ROOT_LABELS or not relative or relative.startswith("/")
+                or any(part in ("", ".", "..") for part in parts)):
+            return None
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            return None
+    return dict(value)
+
+
+def changed_manifest_files(manifest: dict[str, str], runtime_checkout: Path,
+                           agent_checkout: Path) -> list[str]:
+    """Sorted manifest keys whose bytes on disk differ or are missing."""
+    roots = {"runtime": Path(runtime_checkout), "agent": Path(agent_checkout)}
+    changed = []
+    for key in sorted(manifest):
+        label, _, relative = key.partition(":")
+        try:
+            current = hash_file(roots[label] / relative)
+        except OSError:
+            current = None
+        if current != manifest[key]:
+            changed.append(key)
+    return changed
