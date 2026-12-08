@@ -261,7 +261,105 @@ def test_core_hivemind_custody_requires_the_measured_installed_root(tmp_path):
 
 
 
-def _report_granted_child_failure(current, log_tail, endpoint, token):
+def _observe_granted_child_selection(runtime):
+    """Observe only this fixture's descendants; retain booleans, not authority bytes."""
+    import stat
+    import threading
+
+    stop = threading.Event()
+    observed = []
+
+    def descendants():
+        pending = [runtime.pid]
+        seen = set()
+        while pending and len(seen) < 256:
+            pid = pending.pop()
+            if pid in seen:
+                continue
+            seen.add(pid)
+            try:
+                for thread in (Path("/proc") / str(pid) / "task").iterdir():
+                    try:
+                        pending.extend(int(child) for child in (thread / "children").read_text().split())
+                    except (OSError, ValueError):
+                        continue
+            except OSError:
+                continue
+            if pid != runtime.pid:
+                yield Path("/proc") / str(pid)
+
+    def identity(process):
+        # The start tick identifies this process even if a PID is recycled.
+        return (process / "stat").read_text().rsplit(")", 1)[1].split()[19]
+
+    def compare(process):
+        try:
+            before = identity(process)
+            argv = (process / "cmdline").read_bytes().split(b"\0")
+            if b"--external-source-fd" not in argv or b"--pack-command" not in argv:
+                return None
+            if not any(b"astrid.core.execution.generic_host_worker" in arg for arg in argv):
+                return None
+            control = json.loads(argv[argv.index(b"--pack-command") + 1])
+            if not isinstance(control, dict) or not isinstance(control.get("argv"), list):
+                return None
+            # This exact fixture is the only command whose operands we observe.
+            if not any(isinstance(arg, str) and "'granted ran'" in arg for arg in control["argv"]):
+                return None
+            number = int(argv[argv.index(b"--external-source-fd") + 1])
+            if number < 3:
+                return None
+            # Only a regular file, opened read-only; pread cannot consume or
+            # move the child's retained descriptor offset.
+            fd = os.open(process / "fd" / str(number), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or not 0 < info.st_size <= 12 * 1024 * 1024):
+                    return None
+                raw = os.pread(fd, info.st_size, 0)
+                if len(raw) != info.st_size:
+                    return None
+                selected = json.loads(raw)
+            finally:
+                os.close(fd)
+            if identity(process) != before:
+                return None
+            if not isinstance(selected, dict) or set(selected) not in (
+                    {"scope", "selected_profile_digest", "source", "definition"},
+                    {"scope", "selected_profile_digest", "source", "definition", "snapshot_root"}):
+                return None
+            root = Path(control["root"]).resolve(strict=True)
+            selected_root = Path(selected.get("snapshot_root") or selected["source"]["root"])
+            prefix = selected["definition"]["capability_id"].startswith(control["pack_id"] + ".")
+            # No argv, descriptor, path, digest, capability or raw data escapes.
+            return (root == selected_root, prefix, bool(selected.get("snapshot_root")))
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+            return None
+
+    def watch():
+        while not stop.is_set() and runtime.poll() is None:
+            for process in descendants():
+                if stop.is_set():
+                    return
+                result = compare(process)
+                if result is not None:
+                    observed.append(result)
+                    return
+            stop.wait(0.01)
+
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+
+    def finish():
+        stop.set()
+        thread.join(timeout=2)
+        return observed[0] if observed else None
+
+    return finish
+
+
+def _report_granted_child_failure(current, log_tail, endpoint, token, selection):
     """Report only the exact attempt's numeric exit and fixed child/lease classes."""
     import re
     import signal
@@ -349,6 +447,46 @@ def _report_granted_child_failure(current, log_tail, endpoint, token):
             child_activation = "worker_module"
         elif match:
             child_activation = "bootstrap_or_unobserved"
+    # Restrict the ValueError message to exact equality with known constant
+    # messages. Use the last traceback block, including any continuation of
+    # its message; do not strip message whitespace or accept substrings.
+    value_category = "not_value_error"
+    raising_function = "unobserved"
+    if exception_type == "ValueError":
+        value_category = "other_value_error"
+        traceback = stderr.rsplit("Traceback (most recent call last):", 1)[-1]
+        exception = re.search(r"(?m)^ValueError(?:: (.*))?$", traceback)
+        if exception:
+            value = (exception.group(1) or "") + traceback[exception.end():].rstrip("\r\n")
+            value_category = {
+                "invalid selected pack command": "invalid_selected_pack_command",
+                "external command differs from Runtime selection": "external_command_differs",
+                "admitted capability source digest changed": "source_digest_changed",
+            }.get(value, "other_value_error")
+            frames = re.findall(r'(?m)^  File "[^"\r\n]+", line \d+, in ([A-Za-z_][A-Za-z0-9_]*)', traceback[:exception.start()])
+            # These are known function identifiers from the pinned worker and
+            # its pack/import helpers. Never emit an arbitrary frame identifier.
+            allowed_functions = {
+                "_run_pack_command", "_read_captured_source", "_run_child_command",
+                "pack_command_args", "pack_module_path", "install_pack_imports",
+                "validate_selected_pack_map", "selected_pack_environment",
+                "pack_digest", "_require_digest_covered_path", "_load_manifest_payload",
+                "resolve", "relative_to", "decode", "raw_decode", "loads",
+                "exec_module", "find_spec", "_get_module_details",
+            }
+            if value_category == "other_value_error" and frames and frames[-1] in allowed_functions:
+                raising_function = frames[-1]
+    root_matches, prefix_matches, snapshot_present = selection if selection is not None else (None, None, None)
+
+    def fixed_boolean(value):
+        return "true" if value is True else "false" if value is False else "unobserved"
+
+    print("38-10U_VALUE "
+          f"category={value_category} raising_function={raising_function} "
+          f"root_matches_selected={fixed_boolean(root_matches)} "
+          f"capability_prefix_matches={fixed_boolean(prefix_matches)} "
+          f"snapshot_present={fixed_boolean(snapshot_present)}",
+          flush=True)
     lease_eof = False
     lease_refusal = False
     lease_observed = False
@@ -572,6 +710,8 @@ def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungrante
     status, project = call("POST", "/v1/projects", {"slug": "custody-spawn", "name": "Custody spawn", "metadata": {}},
         key="custody-spawn-project")
     assert status in (200, 201), project
+    finish_selection_observation = _observe_granted_child_selection(runtime)
+    owned_process_groups.add_cleanup(finish_selection_observation)
     status, task = call("POST", "/v1/tasks", {"project": project["data"]["project_id"], "capability_id": "granted.echo",
         "capability_digest": capabilities["granted.echo"]["definition_digest"], "input_object_ids": [], "spec": {}},
         key="custody-spawn-granted")
@@ -586,7 +726,8 @@ def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungrante
             break
         assert time.monotonic() < deadline, (current, log_tail())
         time.sleep(0.25)
+    selection_observation = finish_selection_observation()
     if state != "succeeded":
         _report_custody_spawn_failure(current, state, log_tail)
-        _report_granted_child_failure(current, log_tail, endpoint, token)
+        _report_granted_child_failure(current, log_tail, endpoint, token, selection_observation)
     assert state == "succeeded", (current, log_tail())
