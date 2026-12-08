@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 
 from .errors import ConflictError
 
@@ -30,6 +31,7 @@ def admitted_run_id(task_run_id, run_id) -> str:
 def open_host_observer() -> tuple[int, int]:
     """Create a nonblocking Runtime-retained FIFO and host-only write end."""
     if os.name == "nt":
+        _require_native_windows()
         read_fd, write_fd = os.pipe()
         try:
             for descriptor in (read_fd, write_fd):
@@ -70,7 +72,15 @@ def open_host_observer() -> tuple[int, int]:
     return read_fd, write_fd
 
 
+def _require_native_windows() -> None:
+    # A projected platform (for example a portable descriptor test) cannot
+    # supply the Windows CRT or kernel pipe APIs on a POSIX host.
+    if sys.platform != "win32":
+        raise ConflictError("render observer is unavailable on Windows without a native Windows host")
+
+
 def _windows_pipe_state(descriptor: int):
+    _require_native_windows()
     import ctypes
     from ctypes import wintypes
     import msvcrt

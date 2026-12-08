@@ -10,6 +10,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import sysconfig
 
 from astrid_runtime.custody_broker import RoleBoundCustodyBroker, default_process_identity
 from runtime_protocol.local_execution_supervisor import RetainedProcess
@@ -55,6 +56,17 @@ _frame_send(channel, reply)
 observer.sendall(b"K")
 observer.recv(1)
 '''
+    # A macOS framework bin/python is a launcher which execs the actual
+    # Python.app image. The broker seals one suspended exec, so using the
+    # launcher as the target would rotate the native token again after seal.
+    target_python = sys.executable
+    if sys.platform == "darwin" and sysconfig.get_config_var("PYTHONFRAMEWORK"):
+        framework = sysconfig.get_config_var("PYTHONFRAMEWORK")
+        interpreter = (Path(sys.base_prefix) / "Resources" / "Python.app"
+                       / "Contents" / "MacOS" / framework)
+        assert interpreter.is_file(), "framework interpreter is unavailable"
+        target_python = str(interpreter)
+
     broker = None
     process = None
     retained = None
@@ -63,7 +75,7 @@ observer.recv(1)
             ledger_root=scope / "admission", authority_scope_root=scope,
             authority_journal=scope / "admissions.jsonl", owner_epoch="synthetic-owner", timeout=5)
         environment = dict(os.environ)
-        environment.update(broker.child_environment([sys.executable, "-I", "-c", code, str(root),
+        environment.update(broker.child_environment([target_python, "-I", "-c", code, str(root),
             str(child_control.fileno()), str(child_observer.fileno())], start_new_session=True))
         wrapper = "import sys;sys.path.insert(0," + repr(str(root)) + ");from astrid_runtime.custody_broker import child_exec_from_environment;raise SystemExit(child_exec_from_environment())"
         process = subprocess.Popen([sys.executable, "-I", "-c", wrapper], env=environment,

@@ -1353,7 +1353,7 @@ def test_live_watchdog_uses_real_handler_and_private_faulthandler_output(tmp_pat
     class Runtime:
         def commit_timeline(self, *_args, **_kwargs):
             entered.set()
-            assert release.wait(2)
+            assert release.wait(10)
             return {"data": {"status": "accepted"}, "receipt": None}
 
     body = {
@@ -1372,7 +1372,7 @@ def test_live_watchdog_uses_real_handler_and_private_faulthandler_output(tmp_pat
     request_result = []
 
     def request():
-        connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=15)
         connection.request("POST", "/v1/projects/project-live-watchdog/timelines/timeline-live-watchdog/commit",
                            body=json.dumps(body), headers={
                                "Authorization": "Bearer phase-token",
@@ -1389,13 +1389,27 @@ def test_live_watchdog_uses_real_handler_and_private_faulthandler_output(tmp_pat
     request_thread = threading.Thread(target=request)
     request_thread.start()
     try:
-        assert entered.wait(2)
-        time.sleep(0.05)
+        assert entered.wait(5)
+        # Keep the real request pending until both independent observer threads
+        # have actually made progress, rather than assuming a scheduler tick.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with capture._lock:
+                sampled = capture._sample_total > 0
+            with capture._watchdog_lock:
+                dumped = (capture.watchdog_sink is not None
+                          and capture.watchdog_sink.exists()
+                          and capture.watchdog_sink.stat().st_size > 0)
+            if sampled and dumped:
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("live request was not sampled and dumped within the deadline")
         release.set()
-        request_thread.join(timeout=2)
+        request_thread.join(timeout=5)
     finally:
         release.set()
-        request_thread.join(timeout=2)
+        request_thread.join(timeout=5)
         server.shutdown()
         server.server_close()
         server_thread.join(timeout=2)

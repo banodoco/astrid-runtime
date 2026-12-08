@@ -2066,9 +2066,15 @@ def test_observer_open_api_preserves_descriptor_projection(
         set_inheritable=lambda fd, value: calls.append(("inheritable", fd, value)),
         close=lambda fd: calls.append(("close", fd))))
     if selected == "win32":
+        # On native Windows this same portable projection still represents a
+        # non-Windows host. Native pipe behavior has its own transport tests.
+        if sys.platform == "win32":
+            monkeypatch.setattr(render_observer, "sys", SimpleNamespace(platform="linux"))
         with pytest.raises(ConflictError, match="unavailable on Windows"):
             render_observer.open_host_observer()
         assert calls == []
+        with pytest.raises(ConflictError, match="unavailable on Windows"):
+            render_observer.validate_windows_observer_write(802)
     else:
         assert render_observer.open_host_observer() == (801, 802)
         assert calls == [("pipe",), ("blocking", 801, False), ("inheritable", 801, False),
