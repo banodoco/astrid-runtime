@@ -54,7 +54,7 @@
     "contract/schemas/realm.json": "sha256:bb1d4d1eed025bc26414f5cb3231e695d9843bcfa066c1f5cab6523bcf0be3ad",
     "contract/schemas/run.json": "sha256:07613763162af9d11571093e7aac7f43694ca5dd2a26171d51dcd08508e46c3f",
     "contract/schemas/services.json": "sha256:10614b9c5a8f044b4c6727701147197b91410ddaf4230b8fa990b78255574018",
-    "contract/schemas/shot-composition.json": "sha256:15b263a3d4bec10b6b18c7cb42abe38de6fea6d3806cc7854155be41f766387e",
+    "contract/schemas/shot-composition.json": "sha256:60f313bf2fc780e5eadbfc46c7a7ce245ec688edc0b22d6ae81f11388a869e83",
     "contract/schemas/shot-text-binding.json": "sha256:312a12cc7e3e4a8f97fdade1097387f990380d15965dffafdbb35f830bb4cae9",
     "contract/schemas/task-abandon.json": "sha256:a1626dd4f3baa4e966b0fdfd3b60ad44fa05bc53a64c4368afa3b85226fa16a7",
     "contract/schemas/task.json": "sha256:696d1a9c3feda8ffcec3ed360fe4ecc49b4ef44a590a802b9cf1958ce555a230",
@@ -88,5 +88,5 @@
     "runtime_protocol/schemas/timeline-commit-bundle.json": "sha256:ae93eb713e8989e708e1d9079688135625453570f067ac8846d46d45b84a5039"
   },
   "producer": "astrid-runtime",
-  "version": "sha256:e098d99eedba461efe1a3fe3fc1a9453196577155103c3eb860f543996f93896"
+  "version": "sha256:c2830c14fd7a5e1a18248cad455e2446f000b9a91d7ea24425b816869f81b8ee"
 }
