@@ -99,6 +99,7 @@ class RuntimeDaemon:
         from astrid_runtime.update import UpdateAdmission
         self.update_admission = UpdateAdmission(self)
         self._startup_identity = None
+        self._loaded_manifest = None
         self._startup_identity_instance_id = None
         self.service = None
         self.httpd = None
@@ -169,6 +170,24 @@ class RuntimeDaemon:
                 runtime_checkout=self._identity_runtime_checkout,
                 agent_checkout=self._identity_agent_checkout)
             self._startup_identity_instance_id = self.instance_id
+        # One manifest per process: modules stay loaded across an in-process
+        # instance rotation, so re-seeding could bless files edited since import.
+        if (getattr(self, "_loaded_manifest", None) is None
+                and isinstance(self._startup_identity, dict)
+                and self._startup_identity.get("managed_by") == "source"):
+            from .source_identity import LoadedSourceManifest
+            self._loaded_manifest = LoadedSourceManifest(
+                self._identity_runtime_checkout, self._identity_agent_checkout)
+            self._loaded_manifest.install()
+        manifest = getattr(self, "_loaded_manifest", None)
+        if manifest is not None:
+            manifest.refresh()
+
+    @property
+    def loaded_manifest(self):
+        """{key: sha256} of source files this owner loaded; None unless a source owner."""
+        manifest = getattr(self, "_loaded_manifest", None)
+        return None if manifest is None else manifest.refresh()
 
     def _catalog_owner_valid(self, proof):
         return self.service is not None and self.service.validate_catalog_admission(proof)
