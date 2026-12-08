@@ -80,7 +80,7 @@
     "packages/typescript/package-lock.json": "sha256:ae3609374722174be3f233d2227acecdb4cc7bb1d006f2046aeceffcf8424459",
     "packages/typescript/package.json": "sha256:09586de53a07df68551148a50494ffc7bedb350bb3e0155d3c4aab8809d0f704",
     "packages/typescript/src/contract-metadata.ts": "sha256:e7e0113cd83fcd39c14169445422e5e45c55a5fc614f0a4958b53b0850d17f08",
-    "packages/typescript/src/generated.ts": "sha256:a054fe0886d0935a0d72750df2b6deef87ac94ca352d8a266e947d8a39dc5e2d",
+    "packages/typescript/src/generated.ts": "sha256:c40ee3b8565239b831079efecde662387c4a801b33d32e5dd95ac5ab42eaadc8",
     "packages/typescript/src/index.ts": "sha256:2d23f8ee1cb38e6b1d3366663887b88a4981ec298d8c8d5a758a62a7ad8cc0e4",
     "packages/typescript/src/operation-handle.ts": "sha256:3f8c69044a0efd5171290f925b0bc3706495c4c0da0252d0008d8056671fa460",
     "packages/typescript/src/timeline-commit-types.ts": "sha256:20793264436c663a3b4409125c066c60850072b8305fa9ab98a0f2785ffe5322",
@@ -89,5 +89,5 @@
     "runtime_protocol/schemas/timeline-commit-bundle.json": "sha256:ce5490aedf1b2932f01219c0e317468ecf397cd9c1f715152faa62d3fa0694f2"
   },
   "producer": "astrid-runtime",
-  "version": "sha256:ea2337e41ef0ffcb316fc7a504467db90b40981853b1da60b1acdb6b0d519e84"
+  "version": "sha256:5d0c205660c8beee299c29a71f433b3165fc2225eddfceba60eb164a6f7bfb4a"
 }
