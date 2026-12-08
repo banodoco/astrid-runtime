@@ -88,5 +88,5 @@
     "runtime_protocol/schemas/timeline-commit-bundle.json": "sha256:ae93eb713e8989e708e1d9079688135625453570f067ac8846d46d45b84a5039"
   },
   "producer": "astrid-runtime",
-  "version": "sha256:cc477156cfbc040cc73deef6c8a65d4b30bf9f93c6a0d9af915381a34f086c8c"
+  "version": "sha256:e098d99eedba461efe1a3fe3fc1a9453196577155103c3eb860f543996f93896"
 }
