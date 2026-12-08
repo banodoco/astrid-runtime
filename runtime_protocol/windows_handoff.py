@@ -905,6 +905,28 @@ def enter_module(argv):
     flags, arguments = _consume_interpreter_prefix(argv[1:])
     if "-X" in flags and sys.flags.utf8_mode != 1:
         raise ConflictError("Windows custody UTF-8 flag was not active in the selected interpreter")
+    if arguments and arguments[0] == str(Path(__file__).with_name("verified_host_launch.py")):
+        return _enter_verified_host(flags, arguments)
+    if (flags == ["-X", "utf8", "-I", "-S"]
+            and arguments == ["-m", "astrid_runtime.custody_broker", "--custody-exec"]):
+        if not sys.flags.isolated or not sys.flags.no_site:
+            raise ConflictError("Windows isolated custody requires startup isolation")
+        # -S excludes site-packages. Admit only the installed Runtime custody
+        # wrapper from this bootstrap's own root, then remove the import path
+        # before consuming its authenticated target. No generic script route.
+        root = Path(__file__).parent.parent
+        previous = sys.path[:]
+        try:
+            sys.path.append(str(root))
+            import astrid_runtime
+            from astrid_runtime import custody_broker
+        finally:
+            sys.path[:] = previous
+        if (Path(astrid_runtime.__file__) != root / "astrid_runtime" / "__init__.py"
+                or Path(custody_broker.__file__) != root / "astrid_runtime" / "custody_broker.py"):
+            raise ConflictError("Windows isolated custody differs from selected Runtime")
+        sys.argv = arguments[1:]
+        return custody_broker.child_exec_from_environment()
     if len(arguments) < 2 or arguments[0] not in ("-m", "-c"):
         raise ConflictError("Windows worker launch requires a Python module or command")
     if "-I" not in flags:
@@ -916,6 +938,25 @@ def enter_module(argv):
     else:
         sys.argv = arguments[1:]
         runpy.run_module(arguments[1], run_name="__main__", alter_sys=True)
+
+
+def _enter_verified_host(flags, arguments):
+    """Consume only the retained exact isolated-launcher dispatch in this PID."""
+    from .verified_host_launch import read_source
+
+    if (flags != ["-X", "utf8", "-I", "-S"] or not sys.flags.isolated
+            or not sys.flags.no_site or sys.flags.utf8_mode != 1
+            or len(arguments) != 5 or arguments[1] != "--binding-fd"
+            or not arguments[2].isdecimal() or str(int(arguments[2])) != arguments[2]
+            or int(arguments[2]) < 3 or arguments[3] != "--launcher-sha256"
+            or Path(arguments[0]) != Path(__file__).with_name("verified_host_launch.py")):
+        raise ConflictError("Windows isolated host launcher dispatch is invalid")
+    source = read_source(Path(arguments[0]), arguments[4])
+    module = type(sys)("__main__")
+    module.__file__ = arguments[0]
+    sys.argv = arguments[:3]
+    sys.modules["__main__"] = module
+    exec(compile(source, arguments[0], "exec", dont_inherit=True), module.__dict__)
 
 
 _inherited_owner = None
