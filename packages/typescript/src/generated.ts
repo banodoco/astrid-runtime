@@ -59,6 +59,7 @@ export interface RecoveryCheckpointReceipt { checkpoint_id: string; attempt_id: 
 export interface RecoveryReceipt { type: string; checkpoint_id: string; attempt_id: string; task_id: string; runtime_epoch: number; command: string; status: string; version?: number; checkpoint_digest?: string; executor_result?: unknown; checkpoint?: unknown; error?: { type: string; message: string } }
 export interface RecoveryResumeReceipt { receipt: RecoveryReceipt; attempt: AttemptFence }
 export interface MutationReceipt { receipt_id: string; command_kind: string; idempotency_key: string; request_hash: string; project_id: string; project_seq: [number, number]; event_ids: string[]; result: unknown; created_at: string }
+export interface AppStateAuthority { readonly actor_id: string; readonly realm_id: string; readonly runtime_instance_id: string; readonly runtime_session_id: string }
 export type GrantKind = "pack" | "model" | "node";
 export interface GrantStatus { grant_id: string; state: "absent" | "approved" | "revoked"; authorized: boolean; generation: number }
 export interface GrantRecord { grant_id: string; kind: GrantKind; subject: string; digest: string; state: "approved" | "revoked"; generation: number; approved_at: string | null; revoked_at: string | null }
@@ -179,8 +180,9 @@ export class WorkspaceClient {
   async getUserAppState(key: string): Promise<AppStateResource> {
     return this.appStateResource(this.json((await this.request("GET", `/v1/app-state/user/${encodeURIComponent(key)}`)).body), key);
   }
-  async updateUserAppState(key: string, content: Record<string, unknown>, expectedVersion: number, idempotencyKey: string): Promise<AppStateResource> {
-    const value = this.json<Record<string, unknown>>((await this.request("PUT", `/v1/app-state/user/${encodeURIComponent(key)}`, new TextEncoder().encode(JSON.stringify({ content, expected_version: expectedVersion })), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey })).body);
+  async updateUserAppState(key: string, content: Record<string, unknown>, expectedVersion: number, idempotencyKey: string, expectedAuthority?: AppStateAuthority): Promise<AppStateResource> {
+    if (key.startsWith("ext.") !== (expectedAuthority !== undefined)) throw new Error("expected_authority is required for extension app-state and forbidden otherwise");
+    const value = this.json<Record<string, unknown>>((await this.request("PUT", `/v1/app-state/user/${encodeURIComponent(key)}`, new TextEncoder().encode(JSON.stringify({ content, expected_version: expectedVersion, ...(expectedAuthority === undefined ? {} : { expected_authority: expectedAuthority }) })), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey })).body);
     if (!value || typeof value !== "object" || !("data" in value) || value.receipt !== null) throw new Error("invalid app-state mutation: data and null receipt are required");
     return this.appStateResource(value.data, key);
   }
@@ -203,6 +205,7 @@ export class WorkspaceClient {
   async listProjects(cursor?: string, limit = 50): Promise<Page<Project>> { return this.page((await this.request("GET", `/v1/projects?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`)).body) }
   async selectProject(project: string, scope: "workspace" | "user" = "workspace", idempotencyKey: string): Promise<MutationResult<Record<string, unknown>>> { return this.mutation<Record<string, unknown>>((await this.request("PUT", "/v1/projects/selection", new TextEncoder().encode(JSON.stringify({ project, scope })), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey })).body) }
   async currentProject(): Promise<Record<string, unknown>> { return this.json((await this.request("GET", "/v1/projects/selection")).body) }
+  async clearProjectSelection(idempotencyKey: string): Promise<void> { await this.request("DELETE", "/v1/projects/selection", undefined, { "Idempotency-Key": idempotencyKey }, [204]); }
   async createTimeline(projectId: string, timelineId: string, idempotencyKey: string, name?: string): Promise<MutationResult<Record<string, unknown>>> { return this.mutation((await this.request("POST", `/v1/projects/${encodeURIComponent(projectId)}/timelines`, new TextEncoder().encode(JSON.stringify({ timeline_id: timelineId, ...(name === undefined ? {} : { name }) })), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey }, [200, 201])).body) }
   async renameTimeline(projectId: string, timelineId: string, name: string, idempotencyKey: string): Promise<MutationResult<Record<string, unknown>>> { return this.mutation((await this.request("PATCH", `/v1/projects/${encodeURIComponent(projectId)}/timelines/${encodeURIComponent(timelineId)}`, new TextEncoder().encode(JSON.stringify({ name })), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey })).body) }
   async createTimelineDocument(projectId: string, timelineId: string, config: Record<string, unknown>, registry: Record<string, unknown>, idempotencyKey: string, slug?: string | null, name?: string | null): Promise<MutationResult<Record<string, unknown>>> {

@@ -1676,6 +1676,27 @@ class RuntimeService:
             "updated_at": value["updated_at"],
         }
 
+    @_verified_mutation
+    def clear_project_selection(self, actor_id, *, idempotency_key):
+        require_idempotency_key(idempotency_key)
+        kind = "project.selection.clear"
+        request_hash = hashlib.sha256(canonical_json({
+            "actor_id": actor_id, "scopes": ["user", "workspace"],
+        }).encode()).hexdigest()
+        with self.store._transaction():
+            replayed, result = self._command_replay_state(
+                kind, actor_id, idempotency_key, request_hash,
+            )
+            if replayed:
+                return result
+            self.store.clear_project_selection(actor_id)
+            # A completed empty clear still fences retries after a later select.
+            # This actor command has no single project or project sequence.
+            return self._command_record(
+                kind, actor_id, idempotency_key, request_hash,
+                result=None, project_id=None,
+            )
+
     def current_project(self, actor_id):
         value = self.store.current_project(actor_id)
         return {
@@ -5074,11 +5095,44 @@ class RuntimeService:
             row = self.store.conn.execute("SELECT * FROM user_app_state WHERE actor_id=? AND key=?", (actor, key)).fetchone()
             return self._app_state_resource(key, actor, row)
 
+    def _assert_app_state_authority(self, actor, expected, listener):
+        fields = {"actor_id", "realm_id", "runtime_instance_id", "runtime_session_id"}
+        if (not isinstance(expected, dict) or set(expected) != fields
+                or any(not isinstance(value, str) or not value.strip() for value in expected.values())):
+            raise ValidationError("expected_authority requires exactly four nonempty identity strings")
+
+        # The route supplies its actual server, never a request-supplied
+        # instance. Check ownership here, under the durable mutation fence,
+        # rather than treating an earlier health/handshake as write authority.
+        daemon = getattr(listener, "daemon_runtime", None)
+        instance = getattr(daemon, "startup_identity_instance_id", None)
+        realm = self.store.realm
+        boot = self.store.conn.execute("SELECT boot_id FROM runtime_lifecycle WHERE id=1").fetchone()
+        if (daemon is None or getattr(listener, "runtime", None) is not self
+                or getattr(daemon, "service", None) is not self
+                or not (listener is getattr(daemon, "httpd", None)
+                        or listener is getattr(daemon, "door_httpd", None))
+                or not getattr(listener, "accepting_authenticated_requests", False)
+                or not isinstance(instance, str) or not instance
+                or instance != getattr(daemon, "instance_id", None)
+                or realm is None or realm["id"] != self.realm["id"]
+                or boot is None or boot[0] != self.runtime_session_id
+                or expected != {"actor_id": actor, "realm_id": realm["id"],
+                                "runtime_instance_id": instance,
+                                "runtime_session_id": self.runtime_session_id}):
+            raise ConflictError("app-state authority mismatch",
+                                details={"reason": "app_state_authority_mismatch"})
+
     @_durable_mutation
-    def update_app_state(self, key, content, expected_version, idempotency_key, *, identity):
+    def update_app_state(self, key, content, expected_version, idempotency_key, *,
+                         identity, expected_authority=None, _listener=None):
         actor = self._app_state_target(key, identity)
         if key.startswith(self.GRANT_KEY_PREFIX):
             raise ValidationError("app-state keys starting with 'grants.' belong to the grant ledger")
+        if key.startswith("ext."):
+            self._assert_app_state_authority(actor, expected_authority, _listener)
+        elif expected_authority is not None:
+            raise ValidationError("expected_authority is only for extension app-state")
         require_idempotency_key(idempotency_key)
         if not isinstance(content, dict):
             raise ValidationError("app-state content must be a JSON object")
@@ -5588,9 +5642,55 @@ class RuntimeService:
         if carries_timeline_id or str(document_id).startswith("timeline:") or kind == "timeline.composition":
             RuntimeService._require_timeline_command()
 
+    _PRIVATE_DOCUMENT_KINDS = (
+        "ui.hidden-shots", "media.stroke-draft", "editor.effect-drafts", "join.pending-clips",
+    )
+    _DOCUMENT_AUTHORITY_FIELDS = frozenset({
+        "actor", "actor_id", "owner", "owner_actor", "owner_actor_id",
+        "owner_id", "realm", "realm_id", "owner_realm_id", "authenticated_actor", "identity",
+    })
+
+    @classmethod
+    def _reject_document_authority_fields(cls, fields):
+        if cls._DOCUMENT_AUTHORITY_FIELDS.intersection(fields):
+            raise InvalidRequestError("document ownership is Runtime-owned")
+
+    def _document_actor(self, project, identity):
+        # The project's realm is resolved from the admitted Runtime, not the
+        # request or credential metadata. Internal shared-document callers may
+        # omit identity, but never gain a private-document authority that way.
+        if project["realm_id"] != self.realm["id"]:
+            raise NotFoundError("document not found")
+        actor = identity.get("actor") if isinstance(identity, dict) else None
+        return actor if isinstance(actor, str) and actor else None
+
+    def _visible_document_rows(self, project, actor, *, document_id=None, kind=None):
+        # Filter before exposing content, ordering keys or pagination. A missing
+        # private owner (or an owner attached to a shared row) is not visible.
+        private = self._PRIVATE_DOCUMENT_KINDS
+        slots = ",".join("?" for _ in private)
+        sql = (
+            "SELECT d.* FROM project_documents d "
+            "LEFT JOIN project_document_owners o ON o.document_id=d.id "
+            "WHERE d.project_id=? AND "
+            f"((d.kind NOT IN ({slots}) AND o.document_id IS NULL) OR "
+            f"(d.kind IN ({slots}) AND o.project_id=d.project_id AND o.realm_id=? AND o.actor_id=?))"
+        )
+        args = [project["id"], *private, *private, project["realm_id"], actor]
+        if document_id is not None:
+            sql += " AND d.id=?"
+            args.append(document_id)
+        else:
+            sql += " AND d.id NOT LIKE 'timeline:%'"
+            if kind is not None:
+                sql += " AND d.kind=?"
+                args.append(kind)
+        return self.store.conn.execute(sql + " ORDER BY d.created_at, d.id", args).fetchall()
+
     @_durable_mutation
-    def create_document(self, project_id, body, *, idempotency_key=None):
+    def create_document(self, project_id, body, *, idempotency_key=None, identity=None):
         self._require_object_body(body)
+        self._reject_document_authority_fields(body)
         project = self.store.get_project(project_id)
         document_id = str(body.get("document_id") or "")
         kind = str(body.get("kind") or "")
@@ -5599,12 +5699,26 @@ class RuntimeService:
         self._reject_canonical_document_write(
             document_id, kind, carries_timeline_id="timeline_id" in body,
         )
-        existing = self.store.conn.execute("SELECT * FROM project_documents WHERE project_id=? AND id=?", (project["id"], document_id)).fetchone()
+        actor = self._document_actor(project, identity)
+        private = kind in self._PRIVATE_DOCUMENT_KINDS
+        existing = self.store.conn.execute("SELECT * FROM project_documents WHERE id=?", (document_id,)).fetchone()
         if existing:
-            self._reject_canonical_document_write(existing["id"], existing["kind"])
+            if existing["project_id"] != project["id"]:
+                if private or existing["kind"] in self._PRIVATE_DOCUMENT_KINDS:
+                    raise NotFoundError("document not found")
+                existing = None
+            else:
+                if not self._visible_document_rows(project, actor, document_id=document_id):
+                    raise NotFoundError("document not found")
+                self._reject_canonical_document_write(existing["id"], existing["kind"])
+        if private and actor is None:
+            raise AuthorizationError("authenticated actor is required")
         content = body["content"]
         self._validate_project_document(project["id"], document_id, kind, content)
-        request_hash = hashlib.sha256(canonical_json({"project_id": project["id"], "document_id": document_id, "kind": kind, "content": content}).encode()).hexdigest()
+        request = {"project_id": project["id"], "document_id": document_id, "kind": kind, "content": content}
+        if private:
+            request["owner"] = [project["realm_id"], actor]
+        request_hash = hashlib.sha256(canonical_json(request).encode()).hexdigest()
         replay = self._command_replay("document.create", document_id, idempotency_key, request_hash, project_id=project["id"])
         if replay is not None:
             return replay
@@ -5614,34 +5728,46 @@ class RuntimeService:
             raise ConflictError("document already exists", details={"document_id": document_id})
         timestamp = now()
         self.store.conn.execute("INSERT INTO project_documents VALUES (?, ?, ?, ?, 1, ?, ?)", (document_id, project["id"], kind, canonical_json(content), timestamp, timestamp))
+        if private:
+            self.store.conn.execute(
+                "INSERT INTO project_document_owners(document_id, project_id, realm_id, actor_id) VALUES (?, ?, ?, ?)",
+                (document_id, project["id"], project["realm_id"], actor),
+            )
         result = self._document_resource(self.store.conn.execute("SELECT * FROM project_documents WHERE id=?", (document_id,)).fetchone())
         return self._command_record("document.create", document_id, idempotency_key, request_hash, result, project_id=project["id"])
 
-    def list_documents(self, project_id, *, cursor=None, limit=PAGE_DEFAULT_LIMIT, kind=None):
-        project = self.store.get_project(project_id)
-        # Timeline composition documents are immutable recovery material, not
-        # a public document authority. Keep ordinary project documents
-        # listable while forcing timeline callers through inspectTimeline.
-        rows = self.store.conn.execute(
-            "SELECT * FROM project_documents WHERE project_id=? AND id NOT LIKE 'timeline:%' AND (? IS NULL OR kind=?) ORDER BY created_at, id",
-            (project["id"], kind, kind),
-        ).fetchall()
-        return _page_rows(rows, scope=f"documents:{project['id']}" if kind is None else canonical_json({"documents": project["id"], "kind": kind}), cursor=cursor, limit=limit,
-                          key_fn=lambda row: (str(row["created_at"]), str(row["id"])),
-                          resource_fn=self._document_resource)
+    def list_documents(self, project_id, *, cursor=None, limit=PAGE_DEFAULT_LIMIT, kind=None, identity=None):
+        with self.store._mutex:
+            project = self.store.get_project(project_id)
+            actor = self._document_actor(project, identity)
+            # Timeline composition documents are immutable recovery material,
+            # not public document authority. Preserve the existing exclusion.
+            rows = self._visible_document_rows(project, actor, kind=kind)
+            scope = f"documents:{project['id']}" if kind is None else canonical_json({"documents": project["id"], "kind": kind})
+            if kind is None or kind in self._PRIVATE_DOCUMENT_KINDS:
+                scope = canonical_json({"collection": scope, "realm": project["realm_id"], "actor": actor})
+            return _page_rows(rows, scope=scope, cursor=cursor, limit=limit,
+                              key_fn=lambda row: (str(row["created_at"]), str(row["id"])),
+                              resource_fn=self._document_resource)
 
-    def get_document(self, project_id, document_id):
-        project = self.store.get_project(project_id)
-        row = self.store.conn.execute("SELECT * FROM project_documents WHERE project_id=? AND id=?", (project["id"], document_id)).fetchone()
-        if not row:
+    def get_document(self, project_id, document_id, *, identity=None):
+        if document_id is None:
             raise NotFoundError("document not found")
-        return self._document_resource(row)
+        with self.store._mutex:
+            project = self.store.get_project(project_id)
+            actor = self._document_actor(project, identity)
+            rows = self._visible_document_rows(project, actor, document_id=document_id)
+            if not rows:
+                raise NotFoundError("document not found")
+            return self._document_resource(rows[0])
 
     @_durable_mutation
-    def update_document(self, project_id, document_id, body, *, idempotency_key=None):
+    def update_document(self, project_id, document_id, body, *, idempotency_key=None, identity=None):
         self._require_object_body(body)
+        self._reject_document_authority_fields(body)
         expected = self._expected_version(body)
         project = self.store.get_project(project_id)
+        actor = self._document_actor(project, identity)
         carries_timeline_id = "timeline_id" in body
         self._reject_canonical_document_write(
             document_id, body.get("kind"), carries_timeline_id=carries_timeline_id,
@@ -5650,21 +5776,31 @@ class RuntimeService:
             body.get("document_id", document_id), body.get("kind"),
             carries_timeline_id=carries_timeline_id,
         )
-        row = self.store.conn.execute("SELECT * FROM project_documents WHERE project_id=? AND id=?", (project["id"], document_id)).fetchone()
-        if row:
-            self._reject_canonical_document_write(row["id"], row["kind"])
-        request_hash = hashlib.sha256(canonical_json({"project_id": project["id"], "document_id": document_id, "body": body}).encode()).hexdigest()
+        if document_id is None:
+            raise NotFoundError("document not found")
+        rows = self._visible_document_rows(project, actor, document_id=document_id)
+        if not rows:
+            raise NotFoundError("document not found")
+        row = rows[0]
+        self._reject_canonical_document_write(row["id"], row["kind"])
+        private = row["kind"] in self._PRIVATE_DOCUMENT_KINDS
+        request = {"project_id": project["id"], "document_id": document_id, "body": body}
+        if private:
+            request["owner"] = [project["realm_id"], actor]
+        request_hash = hashlib.sha256(canonical_json(request).encode()).hexdigest()
         replay = self._command_replay("document.update", document_id, idempotency_key, request_hash, project_id=project["id"])
         if replay is not None:
             return replay
-        if not row:
-            raise NotFoundError("document not found")
         if int(row["version"]) != expected:
             raise ConflictError("document version conflict", details={"expected": expected, "actual": int(row["version"])})
         kind = str(body.get("kind", row["kind"]))
         content = body.get("content", json.loads(row["content_json"]))
         if not kind:
             raise ValidationError("document kind is required")
+        # A CAS update must neither publish a private draft nor seize an
+        # existing shared document as private state.
+        if private != (kind in self._PRIVATE_DOCUMENT_KINDS):
+            raise ValidationError("document ownership class is immutable")
         previous_content = json.loads(row["content_json"])
         self._validate_project_document(project["id"], document_id, row["kind"], previous_content)
         self._validate_project_document(project["id"], document_id, kind, content)
@@ -8142,10 +8278,10 @@ class RuntimeService:
         return association, attempt, data, export_filename
 
     def _ensure_export_root(self) -> Path:
-        """Use the configured export root, else default to ~/Downloads/Astrid exports (created on demand)."""
+        """Use the configured export root, else default to ~/Downloads (created on demand)."""
         if self.export_root is not None:
             return self.export_root
-        default = Path.home() / "Downloads" / "Astrid exports"
+        default = Path.home() / "Downloads"
         try:
             default.mkdir(parents=True, exist_ok=True)
             resolved = default.resolve()
@@ -8208,20 +8344,24 @@ class RuntimeService:
         if len(raw) <= limit:
             return str(value)
         truncated = raw[:limit].decode("utf-8", "ignore")
-        return truncated or "output"
+        return truncated or "output"[:max(1, limit)]
 
-    def _collision_safe_export_filename(self, association_id, filename):
-        """Return a deterministic direct-leaf fallback under the export root."""
-        prefix = f"{association_id}--"
+    def _collision_safe_export_filename(self, filename):
+        """Return an available numbered direct-leaf name under the export root."""
         filename = str(filename)
-        if filename.startswith(prefix):
-            filename = filename[len(prefix):]
-        counter = 1
+        stem, extension = os.path.splitext(filename)
+        counter = 2
         while True:
-            suffix = "" if counter == 1 else f"--{counter}"
-            available = self._export_leaf_max_bytes() - len((prefix + suffix).encode("utf-8"))
-            base = self._truncate_utf8(filename, max(1, available))
-            candidate = f"{prefix}{base}{suffix}"
+            suffix = f"-{counter}"
+            available = self._export_leaf_max_bytes() - len((suffix + extension).encode("utf-8"))
+            if available > 0:
+                base = self._truncate_utf8(stem, available)
+                candidate = f"{base}{suffix}{extension}"
+            else:
+                # If an unusually long extension cannot fit, still allocate a
+                # safe leaf rather than exceed the filesystem's name budget.
+                available = self._export_leaf_max_bytes() - len(suffix.encode("utf-8"))
+                candidate = f"{self._truncate_utf8(filename, max(1, available))}{suffix}"
             if not os.path.lexists(self.export_root / candidate):
                 return candidate
             counter += 1
@@ -8273,9 +8413,7 @@ class RuntimeService:
             len(destination_export_filename.encode("utf-8")) > self._export_leaf_max_bytes()
             or os.path.lexists(export_root / destination_export_filename)
         ):
-            destination_export_filename = self._collision_safe_export_filename(
-                association["association_id"], export_filename
-            )
+            destination_export_filename = self._collision_safe_export_filename(export_filename)
         for _attempt in range(100):
             try:
                 self._materialize_export(destination_export_filename, data)
@@ -8283,9 +8421,7 @@ class RuntimeService:
             except ConflictError as exc:
                 if "destination already exists" not in str(exc):
                     raise
-                destination_export_filename = self._collision_safe_export_filename(
-                    association["association_id"], export_filename
-                )
+                destination_export_filename = self._collision_safe_export_filename(export_filename)
         else:
             raise ConflictError("managed-output export could not allocate a collision-safe destination")
         result = {
@@ -8937,8 +9073,20 @@ class RuntimeService:
     def _capability_resource(self, row):
         status = row["status"]
         reason = row["unavailable_reason"]
-        if status == "ready" and not self.store.matching_live_executor(row["id"], row["definition_digest"]):
-            status, reason = "unavailable", "no_live_matching_executor"
+        if status == "ready":
+            if not self.store.matching_live_executor(row["id"], row["definition_digest"], include_storage=False):
+                status, reason = "unavailable", "no_live_matching_executor"
+            else:
+                storage = self.store.storage_preflight(row["id"])
+                if not storage["ok"]:
+                    status = "unavailable"
+                    needed = storage["required_bytes"] + storage["floor_bytes"]
+                    reason = (
+                        "Not enough disk space on the Astrid Runtime volume. "
+                        f"{storage['available_bytes'] / 1e9:.2f} GB free, {needed / 1e9:.2f} GB needed "
+                        f"including the {storage['floor_bytes'] / 1e9:.2f} GB reserve. "
+                        "Free disk space and try again."
+                    )
         return {"capability_id": row["id"], "definition_digest": row["definition_digest"], "status": status, "required_resource_keys": json.loads(row["required_resource_keys_json"]), "estimated_scratch_bytes": row["estimated_scratch_bytes"], "estimated_output_bytes": row["estimated_output_bytes"], "unavailable_reason": reason}
 
     @_verified_mutation

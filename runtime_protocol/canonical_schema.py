@@ -171,6 +171,13 @@ CREATE TABLE project_documents (
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
     UNIQUE(project_id, id)
 );
+CREATE TABLE project_document_owners (
+    document_id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT NOT NULL,
+    realm_id TEXT NOT NULL REFERENCES realm(id),
+    actor_id TEXT NOT NULL CHECK (length(actor_id) > 0),
+    FOREIGN KEY(project_id, document_id) REFERENCES project_documents(project_id, id) ON DELETE CASCADE
+);
 CREATE TABLE user_preferences (
     actor_id TEXT PRIMARY KEY NOT NULL, id TEXT NOT NULL UNIQUE,
     content TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),

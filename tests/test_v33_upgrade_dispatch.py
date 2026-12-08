@@ -1,8 +1,10 @@
 """Focused empty-realm DDL dispatch and side-effect refusal checks."""
 import sqlite3
+import time
 
 import pytest
 
+from runtime_protocol import upgrade, v33_lifecycle as lifecycle
 from runtime_protocol.errors import ValidationError
 from runtime_protocol.store import SCHEMA_VERSION
 from runtime_protocol.upgrade import inspect_realm_schema, migrate_canonical_to_current, upgrade_realm
@@ -88,8 +90,13 @@ def test_legacy_locked_reclassification_precedes_archive(tmp_path, monkeypatch):
             connection.execute("CREATE INDEX injected ON generations(id)")
         yield
     monkeypatch.setattr(upgrade, "_owner_fence", change_before_lock)
+    identity = inspect_realm_schema(root)
     with pytest.raises(ValidationError, match="unsupported legacy"):
-        upgrade_realm(root, confirmation="UPGRADE r", retain_backup=True, archive_root=tmp_path / "backups")
+        upgrade._upgrade_legacy_realm(
+            root, archive_parent=tmp_path / "backups", retain_backup=True,
+            timeout_seconds=upgrade.DEFAULT_UPGRADE_TIMEOUT_SECONDS,
+            confirmation="UPGRADE r", identity=identity, lifecycle=lifecycle,
+        )
     assert not (tmp_path / "backups").exists()
 
 
@@ -121,8 +128,14 @@ def test_orphan_generation_refuses_before_migration(tmp_path):
     write_realm(root, connection)
     from runtime_protocol.errors import ConflictError
     before = (root / "realm.sqlite3").read_bytes()
+    identity = upgrade.inspect_canonical_schema(root)
     with pytest.raises(ConflictError, match="integrity checks"):
-        migrate_canonical_to_current(root, confirmation="MIGRATE CANONICAL r")
+        upgrade._migrate_canonical_chain(
+            root, timeout_seconds=upgrade.DEFAULT_UPGRADE_TIMEOUT_SECONDS,
+            identity=identity, realm_id=str(identity["realm_id"]),
+            source_version=int(identity["version"]), pending=lifecycle.activation(root),
+            started=time.monotonic(), lifecycle=lifecycle,
+        )
     assert (root / "realm.sqlite3").read_bytes() == before
     assert not (root / ".v33-activation.json").exists()
 
@@ -138,8 +151,14 @@ def test_locked_reclassification_refuses_schema_change(tmp_path, monkeypatch):
             connection.execute("CREATE INDEX injected ON generations(id)")
         yield
     monkeypatch.setattr(upgrade, "_owner_fence", change_before_lock)
+    identity = upgrade.inspect_canonical_schema(root)
     with pytest.raises(ValidationError, match="unsupported canonical"):
-        migrate_canonical_to_current(root, confirmation="MIGRATE CANONICAL r")
+        upgrade._migrate_canonical_chain(
+            root, timeout_seconds=upgrade.DEFAULT_UPGRADE_TIMEOUT_SECONDS,
+            identity=identity, realm_id=str(identity["realm_id"]),
+            source_version=int(identity["version"]), pending=lifecycle.activation(root),
+            started=time.monotonic(), lifecycle=lifecycle,
+        )
     with sqlite3.connect(root / "realm.sqlite3") as connection:
         assert connection.execute("SELECT version FROM runtime_schema").fetchone()[0] == 31
 
@@ -164,8 +183,14 @@ def test_canonical_chain_rolls_back_interrupted_ddl(tmp_path, monkeypatch):
         connection.execute("CREATE TABLE interrupted (id INTEGER)")
         raise RuntimeError("interrupted migration")
     monkeypatch.setattr(upgrade, "_apply_v25_to_v26", interrupt)
+    identity = upgrade.inspect_canonical_schema(root)
     with pytest.raises(RuntimeError, match="interrupted migration"):
-        migrate_canonical_to_current(root, confirmation="MIGRATE CANONICAL r")
+        upgrade._migrate_canonical_chain(
+            root, timeout_seconds=upgrade.DEFAULT_UPGRADE_TIMEOUT_SECONDS,
+            identity=identity, realm_id=str(identity["realm_id"]),
+            source_version=int(identity["version"]), pending=lifecycle.activation(root),
+            started=time.monotonic(), lifecycle=lifecycle,
+        )
     assert inspect_realm_schema(root)["kind"] == "C24"
 
 

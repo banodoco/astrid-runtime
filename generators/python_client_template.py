@@ -898,8 +898,13 @@ class WorkspaceClient:
     def get_user_app_state(self, key: str) -> AppStateResource:
         return AppStateResource.from_json(self._json(self._request("GET", f"/v1/app-state/user/{_path_part(key)}")[2]), key)
 
-    def update_user_app_state(self, key: str, content: Mapping[str, Any], expected_version: int, idempotency_key: str) -> AppStateResource:
+    def update_user_app_state(self, key: str, content: Mapping[str, Any], expected_version: int, idempotency_key: str, *,
+                              expected_authority: Mapping[str, str] | None = None) -> AppStateResource:
+        if key.startswith("ext.") != (expected_authority is not None):
+            raise ValueError("expected_authority is required for extension app-state and forbidden otherwise")
         payload = {"content": content, "expected_version": expected_version}
+        if expected_authority is not None:
+            payload["expected_authority"] = dict(expected_authority)
         value = self._json(self._request("PUT", f"/v1/app-state/user/{_path_part(key)}", body=json.dumps(payload, separators=(",", ":")).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key})[2])
         if not isinstance(value, Mapping) or not {"data", "receipt"}.issubset(value) or value["receipt"] is not None:
             raise ApiError(0, "invalid_response", "app-state mutation requires data and null receipt")
@@ -1243,6 +1248,9 @@ class WorkspaceClient:
 
     def current_project(self) -> Mapping[str, Any]:
         return self._json(self._request("GET", "/v1/projects/selection")[2])
+
+    def clear_project_selection(self, *, idempotency_key: str) -> None:
+        self._request("DELETE", "/v1/projects/selection", headers={"Idempotency-Key": idempotency_key}, expected=(204,))
 
     def ingest_object(self, data: bytes, *, media_type: str, idempotency_key: str, filename: str | None = None, upload_binding: Mapping[str, Any] | None = None) -> MutationResult:
         headers = {"Content-Type": media_type, "Idempotency-Key": idempotency_key}

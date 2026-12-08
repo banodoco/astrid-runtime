@@ -121,6 +121,13 @@ def retain_child(child, *, reap_guard, expected=None):
     return _native_call("retain_child", child, reap_guard=reap_guard, expected=expected)
 
 
+def retain_service_main(expected, *, attest):
+    """Linux only: pin a pre-rendezvous owner its own service manager attests."""
+    if backend() == "linux":
+        return _linux_call("retain_service_main", expected, attest=attest)
+    raise ProcessBindingUnavailable("service-manager owner attestation exists only on Linux")
+
+
 def signal(words, signum, *, authority=None):
     from . import platform
     admitted = {platform.TERM, platform.KILL}

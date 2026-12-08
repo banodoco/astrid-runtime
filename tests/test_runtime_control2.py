@@ -416,6 +416,43 @@ def test_storage_admission_sets_exact_waiting_reason(tmp_path, monkeypatch):
         service.close()
 
 
+def test_capability_catalog_explains_low_storage_with_a_live_worker(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASTRID_RUNTIME_FREE_DISK_FLOOR_BYTES", "1000000000")
+    daemon = _daemon(tmp_path / "realm", tmp_path / "support")
+    try:
+        owner = Api(daemon.endpoint, daemon.token)
+        owner.request("POST", "/v1/capabilities", {
+            "capability_id": "render.storage",
+            "definition_digest": _digest("render.storage-v1"),
+            "required_resource_keys": ["render"],
+            "estimated_scratch_bytes": 200_000_000,
+            "estimated_output_bytes": 300_000_000,
+        })
+        free = {"bytes": 1_200_000_000}
+        monkeypatch.setattr("runtime_protocol.store.shutil.disk_usage", lambda _path: SimpleNamespace(free=free["bytes"]))
+
+        def capability():
+            return owner.request("GET", "/v1/capabilities")["items"][0]
+
+        assert capability()["unavailable_reason"] == "no_live_matching_executor"
+        owner.request("POST", "/v1/executors", {
+            "executor_id": "worker", "capabilities": ["render.storage"], "resource_keys": ["render"],
+        }, headers={"Idempotency-Key": "render-storage-worker"})
+        blocked = capability()
+        assert blocked["status"] == "unavailable"
+        assert blocked["unavailable_reason"] == (
+            "Not enough disk space on the Astrid Runtime volume. "
+            "1.20 GB free, 1.50 GB needed including the 1.00 GB reserve. Free disk space and try again."
+        )
+
+        free["bytes"] = 1_500_000_000
+        ready = capability()
+        assert ready["status"] == "ready"
+        assert ready["unavailable_reason"] is None
+    finally:
+        daemon.stop()
+
+
 def test_storage_admission_below_default_floor_is_refused(tmp_path, monkeypatch):
     monkeypatch.delenv("ASTRID_RUNTIME_FREE_DISK_FLOOR_BYTES", raising=False)
     service = _service(tmp_path / "realm")

@@ -995,14 +995,28 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 raise ProtocolError("app-state accepts no query parameters")
             if method == "GET":
                 return self._send(200, self.runtime.get_app_state(path[3], identity=identity))
+            if path[3].startswith("ext."):
+                body = self._strict_json_body("extension app-state mutation")
+                if set(body) != {"content", "expected_version", "expected_authority"}:
+                    raise ProtocolError("extension app-state requires content, expected_version and expected_authority")
+                return self._send(200, self.runtime.update_app_state(
+                    path[3], body["content"], body["expected_version"], self._idempotency_key(),
+                    identity=identity, expected_authority=body["expected_authority"], _listener=self.server,
+                ))
             body = self._project_mutation_body()
             if set(body) != {"content", "expected_version"}:
                 raise ProtocolError("app-state requires only content and expected_version")
             return self._send(200, self.runtime.update_app_state(path[3], body["content"], body["expected_version"], self._idempotency_key(), identity=identity))
-        if path == ["v1", "projects", "selection"] and method in ("GET", "PUT"):
+        if path == ["v1", "projects", "selection"] and method in ("GET", "PUT", "DELETE"):
             identity = self._identity("projects:read" if method == "GET" else "projects:write")
             if method == "GET":
                 return self._send(200, self.runtime.current_project(identity["actor"]))
+            if method == "DELETE":
+                body_declared = self._header_values("Content-Length") or self._header_values("Transfer-Encoding")
+                if urlsplit(self.path).query or (body_declared and self._raw_body()):
+                    raise ProtocolError("selection clear accepts no query parameters or request body")
+                self.runtime.clear_project_selection(identity["actor"], idempotency_key=self._idempotency_key())
+                return self._send(204, body=b"")
             body = self._project_mutation_body()
             if not isinstance(body, dict) or not body.get("project"):
                 raise ProtocolError("project is required")
@@ -1217,10 +1231,11 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                     value = self.runtime.update_project(selector, self._body(), idempotency_key=key)
                     return self._send(200, self.runtime._project_resource(value))
             if len(path) == 4 and path[3] == "documents":
-                self._identity("projects:read" if method == "GET" else "projects:write")
+                identity = self._identity("projects:read" if method == "GET" else "projects:write")
+                self.runtime._reject_document_authority_fields(parse_qs(urlsplit(self.path).query, keep_blank_values=True))
                 if method == "GET":
                     query = parse_qs(urlsplit(self.path).query)
-                    return self._send(200, self.runtime.list_documents(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], kind=query.get("kind", [None])[0]))
+                    return self._send(200, self.runtime.list_documents(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], kind=query.get("kind", [None])[0], identity=identity))
                 if method == "POST":
                     body = self._body()
                     if isinstance(body, dict) and (
@@ -1229,19 +1244,20 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                         or body.get("kind") == "timeline.composition"
                     ):
                         self.runtime._require_timeline_command()
-                    return self._send(201, self.runtime.create_document(selector, body, idempotency_key=self._idempotency_key()))
+                    return self._send(201, self.runtime.create_document(selector, body, idempotency_key=self._idempotency_key(), identity=identity))
             if len(path) == 5 and path[3] == "documents" and method in ("GET", "PATCH"):
-                self._identity("projects:read" if method == "GET" else "projects:write")
+                identity = self._identity("projects:read" if method == "GET" else "projects:write")
+                self.runtime._reject_document_authority_fields(parse_qs(urlsplit(self.path).query, keep_blank_values=True))
                 if path[4].startswith("timeline:"):
                     raise RetiredRouteError(
                         "timeline-document reads and CAS writes are retired; use inspectTimeline and canonical publication",
                         details={"replacement": "POST /v1/projects/{project_id}/timelines/{timeline_id}/inspect"},
                     )
-                if method == "GET": return self._send(200, self.runtime.get_document(selector, path[4]))
+                if method == "GET": return self._send(200, self.runtime.get_document(selector, path[4], identity=identity))
                 body = self._body()
                 if isinstance(body, dict) and "timeline_id" in body:
                     self.runtime._require_timeline_command()
-                return self._send(200, self.runtime.update_document(selector, path[4], body, idempotency_key=self._idempotency_key()))
+                return self._send(200, self.runtime.update_document(selector, path[4], body, idempotency_key=self._idempotency_key(), identity=identity))
             if len(path) == 4 and path[3] == "media-imports" and method == "POST":
                 identity = self._identity("projects:write")
                 key = self._idempotency_key()

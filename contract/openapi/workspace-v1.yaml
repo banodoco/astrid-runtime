@@ -107,6 +107,15 @@ paths:
       responses:
         '200': { description: Persisted actor-scoped selection with committed receipt, content: { application/json: { schema: { $ref: '#/components/schemas/CommittedMutation' } } } }
         '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: clearProjectSelection
+      description: Clear the authenticated actor's workspace and user selections together. Requires projects:write and Idempotency-Key. Accepts no query parameters or request body. Each logical clear uses one actor-scoped key, including an initially empty clear. Replaying that key within 24 hours returns the completed result without clearing a later selection; after expiry it returns 409 without executing again. A new key performs a new clear, after which GET returns the existing no-selection 404. Other actors are unchanged.
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      responses:
+        '204': { description: Clear completed or its in-window completion replayed, including when no selection existed }
+        '400': { description: Missing or invalid Idempotency-Key, or unsupported query parameters or request body, content: { application/json: { schema: { $ref: './schemas/common.json#/$defs/Error' } } } }
+        '401': { description: Missing or invalid credential or projects:write scope, content: { application/json: { schema: { $ref: './schemas/common.json#/$defs/Error' } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
   /v1/preferences/{scope}:
     get:
       operationId: getPreferences
@@ -175,7 +184,7 @@ paths:
         '200': { description: App-state resource, content: { application/json: { schema: { $ref: '#/components/schemas/AppStateResource' } } } }
     put:
       operationId: updateUserAppState
-      description: Write one app-state record with compare-and-swap (expected_version 0 creates) and durable idempotency. Content must be a JSON object of at most 16384 bytes once canonicalized. Ownership comes exclusively from bearer identity.
+      description: Write one app-state record with compare-and-swap (expected_version 0 creates) and durable idempotency. Content must be a JSON object of at most 16384 bytes once canonicalized. Ownership comes exclusively from bearer identity. Keys beginning with ext. require expected_authority (the previously verified actor, realm, Runtime instance and Runtime boot session); all other keys forbid that field. A mismatched live authority returns 409 with details.reason app_state_authority_mismatch before replay or mutation, distinct from a version conflict.
       parameters: [ { $ref: '#/components/parameters/AppStateKey' }, { $ref: '#/components/parameters/IdempotencyKey' } ]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/UpdateAppState' } } } }
       responses:
@@ -1567,7 +1576,19 @@ components:
       type: object
       additionalProperties: false
       required: [content, expected_version]
-      properties: { content: { type: object }, expected_version: { type: integer, minimum: 0 } }
+      properties:
+        content: { type: object }
+        expected_version: { type: integer, minimum: 0 }
+        expected_authority:
+          description: Required for ext.* keys and forbidden otherwise; exact frozen verified owner and Runtime boot, not a credential or ownership selector.
+          type: object
+          additionalProperties: false
+          required: [actor_id, realm_id, runtime_instance_id, runtime_session_id]
+          properties:
+            actor_id: { type: string, minLength: 1, pattern: '\S' }
+            realm_id: { type: string, minLength: 1, pattern: '\S' }
+            runtime_instance_id: { type: string, minLength: 1, pattern: '\S' }
+            runtime_session_id: { type: string, minLength: 1, pattern: '\S' }
     AppStateMutation:
       type: object
       additionalProperties: false
