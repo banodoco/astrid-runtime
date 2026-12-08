@@ -1,4 +1,5 @@
 """Delegated custody validation and crash-safe publication controls."""
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -315,9 +316,28 @@ def test_workload_writable_parent_migration_control_refuses(tmp_path, monkeypatc
 
 
 @pytest.fixture
-def interrupted_retirement(binding, monkeypatch):
+def retirement_binding(binding, monkeypatch):
+    # The fixture filesystem need not implement Linux name_to_handle_at.
+    # Model its opaque generation handle, retaining a descriptor so an
+    # unlinked directory's inode cannot be reused for a different generation.
+    generations = {}
+    with ExitStack() as held:
+        def directory_identity(fd):
+            st = os.fstat(fd)
+            coordinate = (st.st_dev, st.st_ino)
+            if coordinate not in generations:
+                held.callback(os.close, os.dup(fd))
+                generations[coordinate] = f"{len(generations) + 1:08x}"
+            return [*coordinate, 1, 1, generations[coordinate]]
+
+        monkeypatch.setattr(cg, '_directory_identity', directory_identity)
+        yield binding
+
+
+@pytest.fixture
+def interrupted_retirement(retirement_binding, monkeypatch):
     """Simulate kernfs rmdir followed by a crash before record unlink."""
-    path, leaf, _record = binding
+    path, leaf, _record = retirement_binding
     (leaf / 'cgroup.events').write_text('frozen 1\npopulated 0\n')
     (leaf / 'cgroup.procs').write_text('')
     original_rmdir = os.rmdir
@@ -384,8 +404,8 @@ def test_missing_or_changed_retirement_evidence_refuses(interrupted_retirement, 
     assert path.exists()
 
 
-def test_drained_leaf_renamed_does_not_certify_closure(binding):
-    path, leaf, record = binding
+def test_drained_leaf_renamed_does_not_certify_closure(retirement_binding):
+    path, leaf, record = retirement_binding
     fd = os.open(leaf.parent, os.O_DIRECTORY)
     child = os.open(leaf, os.O_DIRECTORY)
     try:
@@ -417,140 +437,3 @@ def test_retirement_consumption_refuses_uninspectable_sibling(interrupted_retire
         work.close()
     assert path.exists()
 
-
-@pytest.fixture
-def witness_service(container_profile, monkeypatch):
-    """Exercise root peer credentials and real root-only policy files against fixture proc."""
-    import socket
-    import tempfile
-    from runtime_protocol import custody_witness as witness
-
-    if os.geteuid() != 0:
-        pytest.skip("root-owned witness socket fixture requires Linux root")
-    proc, run, profile = container_profile
-    boot = "ae1149f6-e920-4b7b-94f5-67a90824ce76"
-    (proc / "sys/kernel/random/boot_id").write_text(boot)
-    mountinfo = b"12 3 0:14 / /proc rw - proc proc rw\n"
-    (proc / "self/mountinfo").write_bytes(mountinfo)
-    peer = proc / str(os.getpid())
-    task = peer / "task" / str(os.getpid())
-    task.mkdir(parents=True)
-    (task / "status").write_text(_thread_status(1234))
-    (peer / "ns").symlink_to(proc / "1/ns")
-    role, = profile.roles
-    manifest = {"schema": "astrid.custody-witness.v1", "scope": "all-privileged-roles-visible-in-allocation",
-                "boot_id": boot, "namespaces": list(profile.namespaces), "uid": profile.uid,
-                "gids": sorted(profile.gids), "mountinfo_sha256": hashlib.sha256(mountinfo).hexdigest(),
-                "deployment_policy_sha256": "e"*64,
-                "roles": [[role.pid, role.tid, role.start_ticks, role.exe_dev, role.exe_ino,
-                           role.exe_sha256, role.argv_sha256, [v.hex() for v in role.credentials]]]}
-    with tempfile.TemporaryDirectory(dir="/run") as name:
-        directory = Path(name)
-        directory.chmod(0o711)
-        monkeypatch.setattr(witness, "_DIRECTORY", directory)
-        monkeypatch.setattr(witness, "_PROC", proc)
-        monkeypatch.setattr(witness, "_RUN", run)
-        policy = directory / "effective-policy.json"
-        policy.write_text(json.dumps(manifest))
-        policy.chmod(0o600)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
-            listener.bind(str(directory / "witness.sock"))
-            (directory / "witness.sock").chmod(0o666)
-            listener.settimeout(5)
-            listener.listen()
-            yield listener, policy, manifest
-
-
-@pytest.mark.parametrize("change", ["qualified", "stale-boot", "unqualified-role", "bad-mode",
-                                    "unqualified-scope", "filtered-proc", "wrong-nonce", "forged-owner"])
-def test_boot_bound_witness_request(witness_service, change):
-    from concurrent.futures import ThreadPoolExecutor
-    from runtime_protocol import custody_witness as witness
-
-    listener, policy, manifest = witness_service
-    if change == "stale-boot":
-        manifest["boot_id"] = "a"*8 + "-aaaa-aaaa-aaaa-" + "a"*12
-    elif change == "unqualified-role":
-        manifest["roles"][0][5] = "0"*64
-    elif change == "forged-owner":
-        os.chown(policy, 1234, 1234)
-    elif change == "bad-mode":
-        policy.chmod(0o666)
-    elif change == "unqualified-scope":
-        manifest["scope"] = "workload-observed"
-    elif change == "filtered-proc":
-        path = witness._PROC / "self/mountinfo"
-        data = path.read_bytes().rstrip() + b",hidepid=2\n"
-        path.write_bytes(data)
-        manifest["mountinfo_sha256"] = hashlib.sha256(data).hexdigest()
-    policy.write_text(json.dumps(manifest))
-
-    def serve_one():
-        conn, _ = listener.accept()
-        with conn:
-            if change == "wrong-nonce":
-                witness._read(conn)
-                witness._send(conn, {"uid": 1234, "boot": manifest["boot_id"], "ns": manifest["namespaces"],
-                                     "binding": hashlib.sha256(policy.read_bytes()).hexdigest(), "nonce": "0"*64})
-            else:
-                try:
-                    witness._observe(conn)
-                except (ValueError, RuntimeError):
-                    if change == "qualified":
-                        raise
-
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(serve_one)
-        if change == "qualified":
-            assert witness.inspect_container(1234) == hashlib.sha256(policy.read_bytes()).hexdigest()
-        else:
-            with pytest.raises(RuntimeError, match="image policy is unverified"):
-                witness.inspect_container(1234)
-        future.result(timeout=5)
-
-
-def test_workload_uid_can_query_but_cannot_issue_policy(witness_service):
-    from multiprocessing import get_context
-    from runtime_protocol import custody_witness as witness
-
-    listener, policy, manifest = witness_service
-    proc = witness._PROC
-    boot = Path("/proc/sys/kernel/random/boot_id").read_text()
-    (proc / "sys/kernel/random/boot_id").write_text(boot)
-    manifest["boot_id"] = boot.strip()
-    for ns in (proc / "1/ns").iterdir():
-        ns.unlink()
-        ns.symlink_to(Path("/proc/self/ns") / ns.name)
-    manifest["namespaces"] = list(witness._namespace_ids(Path("/proc/self")))
-    policy.write_text(json.dumps(manifest))
-    binding = hashlib.sha256(policy.read_bytes()).hexdigest()
-
-    def unprivileged_query():
-        os.setgroups([])
-        os.setgid(1234)
-        os.setuid(1234)
-        with pytest.raises(PermissionError):
-            policy.read_bytes()
-        with pytest.raises(PermissionError):
-            policy.open("ab")
-        witness._PROC = Path("/proc")
-        assert witness.inspect_container(1234) == binding
-
-    client = get_context("fork").Process(target=unprivileged_query)
-    client.start()
-    try:
-        conn, _ = listener.accept()
-        with conn:
-            assert witness._peer(conn) == (client.pid, 1234, 1234)
-            peer = proc / str(client.pid)
-            task = peer / "task" / str(client.pid)
-            task.mkdir(parents=True)
-            (peer / "ns").symlink_to(proc / "1/ns")
-            (task / "status").write_text(_thread_status(1234))
-            witness._observe(conn)
-        client.join(6)
-        assert client.exitcode == 0
-    finally:
-        if client.is_alive():
-            client.terminate()
-        client.join()

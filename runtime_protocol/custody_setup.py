@@ -259,7 +259,7 @@ def main():
                         f"-DROOT_INO={delegated.stat().st_ino}ULL",
                         f"-DMOUNT_NS={ns.st_ino}ULL",
                         str(Path(__file__).with_name("custody_admit.c")), "-o", binary],
-                       check=True, env={"PATH": "/usr/bin:/bin"})
+                       check=True, env={"PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL)
         binary.chmod(0o4755)
         os.replace(binary, dest / f"admit-{uid}")
     # cgroupfs is volatile. Boot restoration uses root-owned source copies,
@@ -282,7 +282,7 @@ def main():
             stream.write(content)
         os.chmod(stream.name, 0o644)
         os.replace(stream.name, unit)
-        subprocess.run(["/usr/bin/systemctl", "enable", unit.name], check=True)
+        subprocess.run(["/usr/bin/systemctl", "enable", unit.name], check=True, stdin=subprocess.DEVNULL)
     print(delegated)
 
 

@@ -2201,7 +2201,7 @@ class RoleBoundCustodyBroker:
         connection: socket.socket | None = None
         try:
             deadline = time.monotonic() + self.timeout
-            if sys.platform == "win32":
+            if process_binding.backend() == "windows":
                 connection, _ = self.listener.accept_child(self.launch_parent.verify(), deadline=deadline)
                 # accept_child pinned a process handle during authentication.
                 # Duplicate that authority before reading the application
