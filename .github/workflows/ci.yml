@@ -32,11 +32,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Checkout published Agent alongside Runtime
+      - name: Checkout pinned Agent alongside Runtime
         shell: bash
-        env:
-          AGENT_SHA: ff40f2c684fc7ce22e42a5cacda5c63a0c8800a9
         run: |
+          AGENT_SHA="$(cat tests/astrid-agent.pin | tr -d '\r\n')"
+          [[ "$AGENT_SHA" =~ ^[0-9a-f]{40}$ ]]
           agent_dir="$GITHUB_WORKSPACE/../astrid-agent"
           git init --quiet "$agent_dir"
           git -C "$agent_dir" remote add origin https://github.com/banodoco/astrid-agent
@@ -223,11 +223,11 @@ jobs:
       # Non-editable: the host-only spawn test needs the installed pair (runtime_protocol and astrid in the
       # same site-packages), the layout the verified launcher's import mapping covers.
       - run: python -m pip install '.[test]'
-      - name: Checkout published Agent alongside Runtime (darwin spawn test needs the Agent)
+      - name: Checkout pinned Agent alongside Runtime
         shell: bash
-        env:
-          AGENT_SHA: 4866090edcce7df31d1f0e03cf2354b878e94105
         run: |
+          AGENT_SHA="$(cat tests/astrid-agent.pin | tr -d '\r\n')"
+          [[ "$AGENT_SHA" =~ ^[0-9a-f]{40}$ ]]
           agent_dir="$GITHUB_WORKSPACE/../astrid-agent"
           git init --quiet "$agent_dir"
           git -C "$agent_dir" remote add origin https://github.com/banodoco/astrid-agent
@@ -247,6 +247,82 @@ jobs:
         with:
           path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
           key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('**/requirements.txt', 'pyproject.toml') }}
+
+  host-spawn:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      # Non-editable: the host-only spawn test needs the installed pair (runtime_protocol and astrid in the
+      # same site-packages), the layout the verified launcher's import mapping covers.
+      - run: python -m pip install '.[test]'
+      - name: Checkout published Agent alongside Runtime (darwin spawn test needs the Agent)
+        shell: bash
+        run: |
+          AGENT_SHA="$(cat tests/astrid-agent.pin | tr -d '\r\n')"
+          [[ "$AGENT_SHA" =~ ^[0-9a-f]{40}$ ]]
+          agent_dir="$GITHUB_WORKSPACE/../astrid-agent"
+          git init --quiet "$agent_dir"
+          git -C "$agent_dir" remote add origin https://github.com/banodoco/astrid-agent
+          git -C "$agent_dir" fetch --depth=1 origin "$AGENT_SHA"
+          git -C "$agent_dir" checkout --detach --quiet FETCH_HEAD
+          test "$(git -C "$agent_dir" rev-parse HEAD)" = "$AGENT_SHA"
+      - name: Install the Agent's locked dependencies, then the Agent non-editably
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check --no-input --require-hashes -r "$GITHUB_WORKSPACE/../astrid-agent/requirements/runtime.lock"
+          python -m pip install --disable-pip-version-check --no-input --no-deps "$GITHUB_WORKSPACE/../astrid-agent"
+      - name: Read the Agent's pinned VibeComfy revision
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        id: host-spawn-vibecomfy-pin
+        shell: bash
+        run: |
+          revision="$(python "$GITHUB_WORKSPACE/../astrid-agent/scripts/vibecomfy_pin.py")"
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - name: Check out VibeComfy at the pinned engine revision
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/VibeComfy
+          ref: ${{ steps.host-spawn-vibecomfy-pin.outputs.revision }}
+          path: vibecomfy-checkout
+          persist-credentials: false
+      - name: Install VibeComfy into the measured Python environment
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        shell: bash
+        env:
+          VIBECOMFY_REVISION: ${{ steps.host-spawn-vibecomfy-pin.outputs.revision }}
+        run: |
+          test "$(git -C vibecomfy-checkout rev-parse HEAD)" = "$VIBECOMFY_REVISION"
+          echo "VibeComfy: $VIBECOMFY_REVISION"
+          python -m pip install --disable-pip-version-check --no-input --no-deps ./vibecomfy-checkout
+      - name: Record exact installed pair
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "Runtime: $GITHUB_SHA"
+          echo "Agent: $(git -C "$GITHUB_WORKSPACE/../astrid-agent" rev-parse HEAD)"
+      # Windows builtin spawn is deferred to 38-10W (render-observer transport).
+      # macOS native token capture remains a claim for 38-10M.
+      - name: Installed host spawn and source custody controls
+        if: runner.os != 'Windows'
+        shell: bash
+        run: python -m pytest -q -rA -m "" tests/test_host_only_spawn.py tests/test_installed_pack_custody_spawn.py
+      - name: Installed measured-root source custody controls (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python -m pytest -q -rA -m "" tests/test_installed_pack_custody_spawn.py::test_core_hivemind_custody_requires_the_measured_installed_root
 
   typescript-client:
     runs-on: ubuntu-latest

@@ -19,6 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import NamedTuple
+from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
@@ -34,6 +35,7 @@ LANE_MARKERS = {
     "integration": "needs a long-lived subprocess, Node, ffmpeg, the network, or a second checkout",
     "darwin_native": "needs native macOS APIs; skipped elsewhere",
     "live": "needs real provider credentials",
+    "host_spawn": "installed-pair tests, automatically run by the three-OS host-spawn job",
     "needs_real_pidfd": "exercises the real Linux pidfd syscalls; only the seccomp sandbox-process-control job deselects it",
 }
 
@@ -216,19 +218,6 @@ DECLARED_XFAILS = {
         owner="R14 Lead",
         expires="2026-12-12",
     ),
-    "installed-pair-source-closure": DeclaredXfail(
-        "installed-pair-source-closure",
-        ("tests/test_installed_pack_custody_spawn.py::test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungranted",),
-        _xfail_reason("installed-pair-source-closure",
-                      "the Agent and Runtime measure different source-closure digests for an installed pair, so "
-                      "the darwin custody spawn is refused as 'differs from original launch'; proven by CI run "
-                      "42602337622 (darwin-native job 129109610936 at 49a062c raised KnownSourceClosureMismatch "
-                      "under the strict xfail); fixed by astrid-dev Plan 38"),
-        "tests.test_installed_pack_custody_spawn.KnownSourceClosureMismatch",
-        issue="https://github.com/banodoco/astrid-dev/issues/808",
-        owner="R14 Lead",
-        expires="2026-12-12",
-    ),
     "p1-top-level-text-hook": DeclaredXfail(
         "p1-top-level-text-hook",
         ("tests/test_timeline_visual_fields.py::test_supported_top_level_type_on_retains_original_roundtrip_expectations",),
@@ -241,7 +230,7 @@ DECLARED_XFAILS = {
 }
 
 # Release 14 quarantine ceiling. Lower it as quarantines are retired.
-MAX_DECLARED_XFAIL_TESTS = 20
+MAX_DECLARED_XFAIL_TESTS = 19
 MAX_XFAIL_DAYS = 14
 
 
@@ -640,6 +629,15 @@ def pytest_configure(config):
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
+    # The ordinary suites install editable checkouts. The installed-pair job
+    # explicitly selects these files on all three OSes; it never skips them.
+    explicit = {Path(arg.split("::", 1)[0]).resolve() for arg in config.args}
+    deferred = [item for item in items if item.get_closest_marker("host_spawn")
+                and item.path.resolve() not in explicit]
+    if deferred:
+        config.hook.pytest_deselected(items=deferred)
+        deferred_ids = {id(item) for item in deferred}
+        items[:] = [item for item in items if id(item) not in deferred_ids]
     for item in items:
         if _DARWIN_NATIVE.applies(CURRENT) and item.get_closest_marker("darwin_native"):
             item.add_marker(pytest.mark.skip(reason=f"{_DARWIN_NATIVE.tag} {_DARWIN_NATIVE.reason}"))
