@@ -1281,6 +1281,16 @@ class WorkspaceClient:
         status, response_headers, body = self._request("HEAD", f"/v1/objects/{_path_part(object_id)}", headers=headers, expected=(200, 206))
         return ByteResponse(body, status, response_headers)
 
+    def request_clip_render(self, *, project: str, revision: str, clip: str, idempotency_key: str) -> MutationResult:
+        payload = {"project": project, "revision": revision, "clip": clip}
+        _, _, body = self._request("POST", "/v1/clip-renders", body=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key})
+        return self._mutation_json(body)
+
+    def lookup_clip_render(self, *, project: str, revision: str, clip: str, idempotency_key: str) -> MutationResult:
+        payload = {"project": project, "revision": revision, "clip": clip}
+        _, _, body = self._request("POST", "/v1/clip-renders/lookup", body=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key})
+        return self._mutation_json(body)
+
     def admit_task(self, *, capability_id: str, capability_digest: str, input_object_ids: list[str], idempotency_key: str, schema_version: str = "1", settlement_effect: Mapping[str, Any] | None = None, project_id: str | None = None, spec: Mapping[str, Any] | None = None, generation_intent: Mapping[str, Any] | None = None, storage_estimate: Mapping[str, int] | None = None, required_facts: Mapping[str, Any] | None = None, execution_request: Mapping[str, Any] | None = None, child_delegation: Mapping[str, Any] | None = None) -> MutationResult:
         payload: dict[str, Any] = {"capability_id": capability_id, "capability_digest": capability_digest, "schema_version": schema_version, "input_object_ids": input_object_ids}
         if settlement_effect is not None:

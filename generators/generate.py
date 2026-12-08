@@ -148,6 +148,22 @@ def render_python_client(manifest_path: Path = MANIFEST) -> str:
 def render_typescript_client() -> str:
     """Render contract response guards and resource operations into the TS client."""
     source = _regular(TYPESCRIPT_CLIENT_OUTPUT, "TypeScript client").decode("utf-8")
+    clip_types = (
+        'export interface ClipRenderRequest { project: string; revision: string; clip: string }\n'
+        'export interface ClipRenderResult { project_id: string; timeline_id: string; revision_id: string; clip: string; phase: "check" | "copy" | "complete"; task: Task; copy: { task_id: string; attempt_id: string; current: boolean; render_identity: string; outputs: { clip_copy: ManagedOutput; contact_sheet: ManagedOutput } } | null }'
+    )
+    for declaration in clip_types.splitlines():
+        prefix = declaration.split(' {', 1)[0] + ' '
+        if prefix in source:
+            source = '\n'.join(declaration if line.startswith(prefix) else line for line in source.split('\n'))
+        else:
+            source = source.replace('export interface Task {', declaration + '\nexport interface Task {', 1)
+    for method, route in (("requestClipRender", "/v1/clip-renders"), ("lookupClipRender", "/v1/clip-renders/lookup")):
+        generated = f'  async {method}(input: ClipRenderRequest, idempotencyKey: string): Promise<MutationResult<ClipRenderResult>> {{ return this.mutation<ClipRenderResult>((await this.request("POST", "{route}", new TextEncoder().encode(JSON.stringify(input)), {{ "Content-Type": "application/json", "Idempotency-Key": idempotencyKey }})).body) }}'
+        if f'  async {method}(' in source:
+            source = '\n'.join(generated if line.startswith(f'  async {method}(') else line for line in source.split('\n'))
+        else:
+            source = source.replace('  async admitTask(', generated + '\n  async admitTask(', 1)
     generation_query_method = '  async listGenerations(projectId: string, cursor?: string, limit = 50, filters: { kind?: string; model?: string; target?: string; tag?: string } = {}): Promise<Page<Generation>> { const query = new URLSearchParams({ limit: String(limit) }); if (cursor) query.set("cursor", cursor); for (const name of ["kind", "model", "target", "tag"] as const) { const value = filters[name]; if (value !== undefined) query.set(name, value); } return this.page((await this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/generations?${query}`)).body) }'
     source = '\n'.join(generation_query_method if line.startswith('  async listGenerations(') else line for line in source.split('\n'))
     task_query_method = '  async listProjectTasks(projectId: string, cursor?: string, limit = 50, kind?: "root_generation", order?: "admitted_desc"): Promise<Page<Task>> { return this.page((await this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/tasks?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}${kind !== undefined ? `&kind=${encodeURIComponent(kind)}` : ""}${order !== undefined ? `&order=${encodeURIComponent(order)}` : ""}`)).body) }'

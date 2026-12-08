@@ -706,6 +706,26 @@ paths:
       responses:
         '200': { description: Metadata, headers: { ETag: { $ref: '#/components/headers/ETag' }, ContentLength: { $ref: '#/components/headers/ContentLength' }, AcceptRanges: { $ref: '#/components/headers/AcceptRanges' } } }
         '206': { description: Range metadata, headers: { ContentRange: { $ref: '#/components/headers/ContentRange' }, ETag: { $ref: '#/components/headers/ETag' } } }
+  /v1/clip-renders:
+    post:
+      operationId: requestClipRender
+      description: Freeze the current saved revision and advance the installed host's shared clip check/copy orchestration. Repeat this exact request with the same idempotency key while its task is pending. The server owns every stage and returns only fenced managed output identities; no caller snapshot, source digest or currentness is accepted.
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ClipRenderRequest' } } } }
+      responses:
+        '200': { description: Clip progress or verified copy with the last admission receipt, content: { application/json: { schema: { $ref: '#/components/schemas/ClipRenderMutation' } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v1/clip-renders/lookup:
+    post:
+      operationId: lookupClipRender
+      description: Check the current saved revision's renderer and return its newest usable copy with server-computed currentness. Repeat with the same idempotency key while checking. This operation can admit a check task but never a copy task.
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ClipRenderRequest' } } } }
+      responses:
+        '200': { description: Check progress, a current or stale copy, or no usable copy, content: { application/json: { schema: { $ref: '#/components/schemas/ClipRenderMutation' } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /v1/tasks:
     post:
       operationId: admitTask
@@ -1176,6 +1196,50 @@ components:
             verified: { type: boolean, const: true }
             evidence_digest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
             executor_incarnation: { type: string, minLength: 1, maxLength: 256 }
+    ClipRenderRequest:
+      type: object
+      additionalProperties: false
+      required: [project, revision, clip]
+      properties:
+        project: { type: string, minLength: 1 }
+        revision: { type: string, minLength: 1, description: Saved canonical parent revision; must still be the current head of a timeline in this project. }
+        clip: { type: string, minLength: 1 }
+    ClipRenderResult:
+      type: object
+      additionalProperties: false
+      required: [project_id, timeline_id, revision_id, clip, phase, task, copy]
+      properties:
+        project_id: { type: string }
+        timeline_id: { type: string }
+        revision_id: { type: string }
+        clip: { type: string }
+        phase: { type: string, enum: [check, copy, complete] }
+        task: { $ref: './schemas/task.json' }
+        copy:
+          oneOf:
+          - type: 'null'
+          - type: object
+            additionalProperties: false
+            required: [task_id, attempt_id, current, render_identity, outputs]
+            properties:
+              task_id: { type: string }
+              attempt_id: { type: string }
+              current: { type: boolean }
+              render_identity: { type: string, pattern: '^[0-9a-f]{64}$' }
+              outputs:
+                type: object
+                additionalProperties: false
+                required: [clip_copy, contact_sheet]
+                properties:
+                  clip_copy: { $ref: './schemas/managed-output.json' }
+                  contact_sheet: { $ref: './schemas/managed-output.json' }
+    ClipRenderMutation:
+      type: object
+      additionalProperties: false
+      required: [data, receipt]
+      properties:
+        data: { $ref: '#/components/schemas/ClipRenderResult' }
+        receipt: { $ref: '#/components/schemas/CommittedMutation/properties/receipt' }
     AdmitTask:
       type: object
       additionalProperties: false
