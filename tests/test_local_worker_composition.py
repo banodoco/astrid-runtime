@@ -787,7 +787,8 @@ def retained_host_cleanup(tmp_path, monkeypatch):
     monkeypatch.setattr(retained, "wait", wait)
     try:
         yield SimpleNamespace(preparer=preparer, handle=handle, child=child, retained=retained,
-            events=events, receive=receive, original_wait=original_wait)
+            events=events, receive=receive, original_wait=original_wait,
+            control=control, activation=activation)
     finally:
         child.stdin.close()
         for channel in (control, peer, activation, activation_peer):
@@ -891,7 +892,11 @@ def test_terminal_shutdown_child_exit_without_valid_ack_releases_channels_but_ke
     assert case.retained.exit_code == case.child.returncode == 23
     assert case.preparer.current_handle() is case.handle and not case.handle.closed
     assert case.handle.cleanup_abandoned and case.preparer.cleanup_uncertain
-    assert case.handle.control.fileno() == case.handle.activation.fileno() == -1
+    assert case.control.fileno() == case.activation.fileno() == -1
+    if sys.platform == "darwin":
+        assert case.handle.control is case.handle.activation is None
+    else:
+        assert case.handle.control is case.control and case.handle.activation is case.activation
 
 
 def test_terminal_shutdown_timeout_prevents_late_cleanup_from_clearing_custody(
@@ -919,7 +924,11 @@ def test_terminal_shutdown_timeout_prevents_late_cleanup_from_clearing_custody(
         with pytest.raises(ConflictError, match="bounded deadline"):
             _terminal_cleanup_launcher(case.preparer).finish_shutdown([case.handle])
         assert entered.is_set()
-        assert case.handle.control.fileno() == case.handle.activation.fileno() == -1
+        assert case.control.fileno() == case.activation.fileno() == -1
+        if sys.platform == "darwin":
+            assert case.handle.control is case.handle.activation is None
+        else:
+            assert case.handle.control is case.control and case.handle.activation is case.activation
     finally:
         release.set()
         assert completed.wait(5.0)

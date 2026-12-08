@@ -1,10 +1,11 @@
 """Delegated custody validation and crash-safe publication controls."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import signal
+import sys
 
 import pytest
 
@@ -111,11 +112,36 @@ def _thread_status(uid):
             "".join(f"{cap}: {0:016x}\n" for cap in ("CapInh", "CapEff", "CapPrm", "CapAmb")))
 
 
+def _opened_directory_path(fd):
+    if sys.platform == "darwin":
+        # macOS has no Linux procfs descriptor symlink. F_GETPATH queries
+        # the actual open directory rather than inferring it from a test name.
+        import fcntl
+        return Path(os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0]))
+    return Path(os.readlink(f"/proc/self/fd/{fd}"))
+
+
 @pytest.fixture
 def container_profile(tmp_path, monkeypatch):
     from runtime_protocol import custody_setup as setup
 
     proc, run = tmp_path / "proc", tmp_path / "run"
+    if sys.platform == "darwin":
+        # The proc tree below is synthetic, not an actual Linux process
+        # census. Keep the real directory open and resolve its native fd
+        # for these immutable fixture paths. Linux exercises _pinned itself.
+        @contextmanager
+        def pinned_fixture_directory(directory):
+            fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                opened = _opened_directory_path(fd)
+                assert opened.is_relative_to(proc.resolve())
+                assert os.path.samestat(os.fstat(fd), opened.stat())
+                yield opened
+            finally:
+                os.close(fd)
+
+        monkeypatch.setattr(setup, "_pinned", pinned_fixture_directory)
     (run / "systemd").mkdir(parents=True)
     (proc / "1/ns").mkdir(parents=True)
     (proc / "self").symlink_to(proc / "1")
@@ -301,7 +327,7 @@ def test_workload_writable_parent_migration_control_refuses(tmp_path, monkeypatc
 
     def effective_write_access(name, mode, *, dir_fd, effective_ids):
         assert mode == os.W_OK and effective_ids
-        return name == control and Path(os.readlink(f"/proc/self/fd/{dir_fd}")).name == writable
+        return name == control and _opened_directory_path(dir_fd).name == writable
 
     monkeypatch.setattr(custody_setup, "hierarchy", lambda: mount)
     monkeypatch.setattr(cg, "_cgroup_fs", lambda fd: None)

@@ -636,7 +636,9 @@ def test_retained_stop_owner_reclaims_release_before_term_kill_and_positive_wait
 @pytest.mark.parametrize("replacement", [False, True, "invalid"])
 def test_postterm_escalation_allows_withdrawal_but_rejects_replacement(tmp_path, monkeypatch, replacement):
     module, boundary, authority, _, identities, _, signals, kwargs = _detached_runtime(tmp_path, monkeypatch)
-    def deliver(words, signum):
+    def deliver(words, signum, *, authority=None):
+        if module.sys.platform == "darwin":
+            assert authority is not None
         signals.append(signum)
         if signum == signal.SIGTERM:
             Path(kwargs["discovery_path"]).unlink()

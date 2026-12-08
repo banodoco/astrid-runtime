@@ -68,10 +68,12 @@ observer.recv(1)
         wrapper = "import sys;sys.path.insert(0," + repr(str(root)) + ");from astrid_runtime.custody_broker import child_exec_from_environment;raise SystemExit(child_exec_from_environment())"
         process = subprocess.Popen([sys.executable, "-I", "-c", wrapper], env=environment,
             stdin=subprocess.DEVNULL, pass_fds=(child_control.fileno(), child_observer.fileno()))
+        retained = RetainedProcess(process)
+        if sys.platform == "darwin":
+            broker.bind_original_child(process, reap_guard=retained.guard)
         child_control.close()
         child_observer.close()
         broker.wait_until_sealed()
-        retained = RetainedProcess(process)
         retained.bind_actor()
         identity = retained.verify()
         preparer = SelectedHostPreparer(profile=profile, config={}, environment={}, cleanup_timeout_seconds=5)
