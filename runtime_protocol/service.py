@@ -5664,6 +5664,24 @@ class RuntimeService:
         actor = identity.get("actor") if isinstance(identity, dict) else None
         return actor if isinstance(actor, str) and actor else None
 
+    def _assert_document_expected_authority(self, identity, expected, listener):
+        actor = identity.get("actor") if isinstance(identity, dict) else None
+        # Reuse the live-listener/realm/boot check, not caller-supplied ownership.
+        # Run before project/document lookup or receipt replay under the store fence.
+        try:
+            self._assert_app_state_authority(actor, expected, listener)
+        except ConflictError as exc:
+            raise ConflictError("project-document authority mismatch",
+                                details={"reason": "project_document_authority_mismatch"}) from exc
+
+    def _document_mutation_authority(self, body, identity, listener):
+        if "expected_authority" not in body:
+            return body
+        self._assert_document_expected_authority(identity, body["expected_authority"], listener)
+        # A verified epoch is an admission condition, not logical command content.
+        # A freshly verified epoch may replay the same owner/key/content.
+        return {key: value for key, value in body.items() if key != "expected_authority"}
+
     def _visible_document_rows(self, project, actor, *, document_id=None, kind=None):
         # Filter before exposing content, ordering keys or pagination. A missing
         # private owner (or an owner attached to a shared row) is not visible.
@@ -5688,9 +5706,10 @@ class RuntimeService:
         return self.store.conn.execute(sql + " ORDER BY d.created_at, d.id", args).fetchall()
 
     @_durable_mutation
-    def create_document(self, project_id, body, *, idempotency_key=None, identity=None):
+    def create_document(self, project_id, body, *, idempotency_key=None, identity=None, _listener=None):
         self._require_object_body(body)
         self._reject_document_authority_fields(body)
+        body = self._document_mutation_authority(body, identity, _listener)
         project = self.store.get_project(project_id)
         document_id = str(body.get("document_id") or "")
         kind = str(body.get("kind") or "")
@@ -5736,8 +5755,11 @@ class RuntimeService:
         result = self._document_resource(self.store.conn.execute("SELECT * FROM project_documents WHERE id=?", (document_id,)).fetchone())
         return self._command_record("document.create", document_id, idempotency_key, request_hash, result, project_id=project["id"])
 
-    def list_documents(self, project_id, *, cursor=None, limit=PAGE_DEFAULT_LIMIT, kind=None, identity=None):
+    def list_documents(self, project_id, *, cursor=None, limit=PAGE_DEFAULT_LIMIT, kind=None, identity=None,
+                       expected_authority=None, _listener=None):
         with self.store._mutex:
+            if expected_authority is not None:
+                self._assert_document_expected_authority(identity, expected_authority, _listener)
             project = self.store.get_project(project_id)
             actor = self._document_actor(project, identity)
             # Timeline composition documents are immutable recovery material,
@@ -5750,10 +5772,12 @@ class RuntimeService:
                               key_fn=lambda row: (str(row["created_at"]), str(row["id"])),
                               resource_fn=self._document_resource)
 
-    def get_document(self, project_id, document_id, *, identity=None):
-        if document_id is None:
-            raise NotFoundError("document not found")
+    def get_document(self, project_id, document_id, *, identity=None, expected_authority=None, _listener=None):
         with self.store._mutex:
+            if expected_authority is not None:
+                self._assert_document_expected_authority(identity, expected_authority, _listener)
+            if document_id is None:
+                raise NotFoundError("document not found")
             project = self.store.get_project(project_id)
             actor = self._document_actor(project, identity)
             rows = self._visible_document_rows(project, actor, document_id=document_id)
@@ -5762,9 +5786,10 @@ class RuntimeService:
             return self._document_resource(rows[0])
 
     @_durable_mutation
-    def update_document(self, project_id, document_id, body, *, idempotency_key=None, identity=None):
+    def update_document(self, project_id, document_id, body, *, idempotency_key=None, identity=None, _listener=None):
         self._require_object_body(body)
         self._reject_document_authority_fields(body)
+        body = self._document_mutation_authority(body, identity, _listener)
         expected = self._expected_version(body)
         project = self.store.get_project(project_id)
         actor = self._document_actor(project, identity)

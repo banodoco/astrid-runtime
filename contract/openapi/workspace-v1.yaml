@@ -193,23 +193,24 @@ paths:
   /v1/projects/{project_id}/documents:
     get:
       operationId: listDocuments
-      parameters: [ { $ref: '#/components/parameters/ProjectId' }, { $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }, { name: kind, in: query, schema: { type: string } } ]
-      responses: { '200': { description: Project documents, content: { application/json: { schema: { $ref: '#/components/schemas/DocumentPage' } } } } }
+      description: Bind a private document read to the previously verified authority using expected_authority. Omission retains ordinary authenticated document semantics.
+      parameters: [ { $ref: '#/components/parameters/ProjectId' }, { $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }, { name: kind, in: query, schema: { type: string } }, { name: expected_authority, in: query, description: JSON-encoded frozen verified actor/realm/instance/boot identity (same shape as the mutation field). A mismatch returns 409 before document lookup., schema: { type: string } } ]
+      responses: { '200': { description: Project documents, content: { application/json: { schema: { $ref: '#/components/schemas/DocumentPage' } } } }, '409': { $ref: '#/components/responses/Conflict' } }
     post:
       operationId: createDocument
-      description: Timeline document payloads (timeline_id, timeline-prefixed document_id, or timeline.composition kind) are retired; use commitTimeline.
+      description: Timeline document payloads (timeline_id, timeline-prefixed document_id, or timeline.composition kind) are retired; use commitTimeline. Bind a private document mutation to the previously verified authority using expected_authority; a mismatch returns 409 with details.reason project_document_authority_mismatch before lookup, mutation or replay. Omission retains ordinary authenticated document semantics.
       parameters: [ { $ref: '#/components/parameters/ProjectId' }, { $ref: '#/components/parameters/IdempotencyKey' } ]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/CreateDocument' } } } }
       responses: { '201': { description: Versioned document with committed receipt, content: { application/json: { schema: { $ref: '#/components/schemas/CommittedMutation' } } } }, '409': { $ref: '#/components/responses/Conflict' }, '410': { $ref: '#/components/responses/RetiredRoute' } }
   /v1/projects/{project_id}/documents/{document_id}:
     get:
       operationId: getDocument
-      description: Timeline-prefixed document IDs are retired; use inspectTimeline.
-      parameters: [ { $ref: '#/components/parameters/ProjectId' }, { $ref: '#/components/parameters/DocumentId' } ]
-      responses: { '200': { description: Versioned document, content: { application/json: { schema: { $ref: './schemas/document.json' } } } }, '410': { $ref: '#/components/responses/RetiredRoute' } }
+      description: Timeline-prefixed document IDs are retired; use inspectTimeline. Bind a private document read to the previously verified authority using expected_authority. Omission retains ordinary authenticated document semantics.
+      parameters: [ { $ref: '#/components/parameters/ProjectId' }, { $ref: '#/components/parameters/DocumentId' }, { name: expected_authority, in: query, description: JSON-encoded frozen verified actor/realm/instance/boot identity (same shape as the mutation field). A mismatch returns 409 before document lookup., schema: { type: string } } ]
+      responses: { '200': { description: Versioned document, content: { application/json: { schema: { $ref: './schemas/document.json' } } } }, '409': { $ref: '#/components/responses/Conflict' }, '410': { $ref: '#/components/responses/RetiredRoute' } }
     patch:
       operationId: updateDocument
-      description: Timeline-prefixed document IDs and payloads carrying timeline_id are retired; use commitTimeline.
+      description: Timeline-prefixed document IDs and payloads carrying timeline_id are retired; use commitTimeline. Bind a private document mutation to the previously verified authority using expected_authority; a mismatch returns 409 with details.reason project_document_authority_mismatch before lookup, mutation or replay. Omission retains ordinary authenticated document semantics.
       parameters: [ { $ref: '#/components/parameters/ProjectId' }, { $ref: '#/components/parameters/DocumentId' }, { $ref: '#/components/parameters/IdempotencyKey' } ]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/UpdateDocument' } } } }
       responses: { '200': { description: Updated document with committed receipt, content: { application/json: { schema: { $ref: '#/components/schemas/CommittedMutation' } } } }, '409': { $ref: '#/components/responses/Conflict' }, '410': { $ref: '#/components/responses/RetiredRoute' } }
@@ -1309,7 +1310,20 @@ components:
     CreateDocument:
       type: object
       required: [document_id, kind, content]
-      properties: { document_id: { type: string }, kind: { type: string }, content: {} }
+      properties:
+        document_id: { type: string }
+        kind: { type: string }
+        content: {}
+        expected_authority:
+          description: Frozen verified actor and Runtime realm, instance and boot; an admission condition, never a credential or ownership selector.
+          type: object
+          additionalProperties: false
+          required: [actor_id, realm_id, runtime_instance_id, runtime_session_id]
+          properties:
+            actor_id: { type: string, minLength: 1, pattern: '\S' }
+            realm_id: { type: string, minLength: 1, pattern: '\S' }
+            runtime_instance_id: { type: string, minLength: 1, pattern: '\S' }
+            runtime_session_id: { type: string, minLength: 1, pattern: '\S' }
       allOf:
         - if: { properties: { kind: { const: media.transcript } }, required: [kind] }
           then:
@@ -1321,7 +1335,20 @@ components:
     UpdateDocument:
       type: object
       required: [expected_version]
-      properties: { expected_version: { type: integer, minimum: 1 }, kind: { type: string }, content: {} }
+      properties:
+        expected_version: { type: integer, minimum: 1 }
+        kind: { type: string }
+        content: {}
+        expected_authority:
+          description: Frozen verified actor and Runtime realm, instance and boot; an admission condition, never a credential or ownership selector.
+          type: object
+          additionalProperties: false
+          required: [actor_id, realm_id, runtime_instance_id, runtime_session_id]
+          properties:
+            actor_id: { type: string, minLength: 1, pattern: '\S' }
+            realm_id: { type: string, minLength: 1, pattern: '\S' }
+            runtime_instance_id: { type: string, minLength: 1, pattern: '\S' }
+            runtime_session_id: { type: string, minLength: 1, pattern: '\S' }
       allOf:
         - if: { properties: { kind: { const: media.transcript } }, required: [kind] }
           then: { properties: { content: { $ref: 'https://astrid.haus/workspace/v1/schemas/document.json#/$defs/MediaTranscript' } } }

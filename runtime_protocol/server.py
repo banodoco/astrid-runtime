@@ -1230,12 +1230,27 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                         raise ProtocolError("Idempotency-Key header is required")
                     value = self.runtime.update_project(selector, self._body(), idempotency_key=key)
                     return self._send(200, self.runtime._project_resource(value))
-            if len(path) == 4 and path[3] == "documents":
+            if (len(path) == 4 and path[3] == "documents"
+                    or len(path) == 5 and path[3] == "documents" and method in ("GET", "PATCH")):
                 identity = self._identity("projects:read" if method == "GET" else "projects:write")
-                self.runtime._reject_document_authority_fields(parse_qs(urlsplit(self.path).query, keep_blank_values=True))
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                self.runtime._reject_document_authority_fields(query)
+                expected_authority = None
+                if "expected_authority" in query:
+                    values = query["expected_authority"]
+                    if method != "GET" or len(values) != 1:
+                        raise ProtocolError("expected_authority query parameter is only for reads and must occur once")
+                    try:
+                        expected_authority = json.loads(values[0], object_pairs_hook=_reject_duplicate_json_keys,
+                                                        parse_constant=_reject_non_finite_json)
+                    except (ValueError, json.JSONDecodeError) as exc:
+                        raise ProtocolError("expected_authority must be a JSON object") from exc
+                    if not isinstance(expected_authority, dict):
+                        raise ProtocolError("expected_authority must be a JSON object")
+            if len(path) == 4 and path[3] == "documents":
                 if method == "GET":
                     query = parse_qs(urlsplit(self.path).query)
-                    return self._send(200, self.runtime.list_documents(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], kind=query.get("kind", [None])[0], identity=identity))
+                    return self._send(200, self.runtime.list_documents(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], kind=query.get("kind", [None])[0], identity=identity, expected_authority=expected_authority, _listener=self.server))
                 if method == "POST":
                     body = self._body()
                     if isinstance(body, dict) and (
@@ -1244,20 +1259,18 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                         or body.get("kind") == "timeline.composition"
                     ):
                         self.runtime._require_timeline_command()
-                    return self._send(201, self.runtime.create_document(selector, body, idempotency_key=self._idempotency_key(), identity=identity))
+                    return self._send(201, self.runtime.create_document(selector, body, idempotency_key=self._idempotency_key(), identity=identity, _listener=self.server))
             if len(path) == 5 and path[3] == "documents" and method in ("GET", "PATCH"):
-                identity = self._identity("projects:read" if method == "GET" else "projects:write")
-                self.runtime._reject_document_authority_fields(parse_qs(urlsplit(self.path).query, keep_blank_values=True))
                 if path[4].startswith("timeline:"):
                     raise RetiredRouteError(
                         "timeline-document reads and CAS writes are retired; use inspectTimeline and canonical publication",
                         details={"replacement": "POST /v1/projects/{project_id}/timelines/{timeline_id}/inspect"},
                     )
-                if method == "GET": return self._send(200, self.runtime.get_document(selector, path[4], identity=identity))
+                if method == "GET": return self._send(200, self.runtime.get_document(selector, path[4], identity=identity, expected_authority=expected_authority, _listener=self.server))
                 body = self._body()
                 if isinstance(body, dict) and "timeline_id" in body:
                     self.runtime._require_timeline_command()
-                return self._send(200, self.runtime.update_document(selector, path[4], body, idempotency_key=self._idempotency_key(), identity=identity))
+                return self._send(200, self.runtime.update_document(selector, path[4], body, idempotency_key=self._idempotency_key(), identity=identity, _listener=self.server))
             if len(path) == 4 and path[3] == "media-imports" and method == "POST":
                 identity = self._identity("projects:write")
                 key = self._idempotency_key()
