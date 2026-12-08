@@ -80,9 +80,10 @@ paths:
   /v1/projects/{project_id}:
     get:
       operationId: getProject
-      parameters: [ { $ref: '#/components/parameters/ProjectId' } ]
+      parameters: [ { $ref: '#/components/parameters/ProjectId' }, { name: expected_authority, in: query, required: false, description: JSON-encoded frozen verified actor/realm/instance/boot identity. Omission retains ordinary authenticated read semantics. A mismatch returns 409 with details.reason generation_history_authority_mismatch before lookup., schema: { type: string } } ]
       responses:
         '200': { description: Project, content: { application/json: { schema: { $ref: './schemas/project.json' } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
     patch:
       operationId: updateProject
       parameters: [ { $ref: '#/components/parameters/ProjectId' }, { $ref: '#/components/parameters/IdempotencyKey' } ]
@@ -788,8 +789,8 @@ paths:
   /v1/tasks/{task_id}:
     get:
       operationId: getTask
-      parameters: [ { $ref: '#/components/parameters/TaskId' } ]
-      responses: { '200': { description: Task, content: { application/json: { schema: { $ref: './schemas/task.json' } } } } }
+      parameters: [ { $ref: '#/components/parameters/TaskId' }, { name: expected_authority, in: query, required: false, description: JSON-encoded frozen verified actor/realm/instance/boot identity. Omission retains ordinary authenticated read semantics. A mismatch returns 409 with details.reason generation_history_authority_mismatch before lookup., schema: { type: string } } ]
+      responses: { '200': { description: Task, content: { application/json: { schema: { $ref: './schemas/task.json' } } } }, '409': { $ref: '#/components/responses/Conflict' } }
   /v1/tasks/{task_id}/cancel:
     post:
       operationId: cancelTask
@@ -915,6 +916,7 @@ paths:
       operationId: listGenerations
       description: All supplied filters match the same generation's metadata.gen. String comparisons and tag membership are exact and case-sensitive; absent or malformed optional values do not match. Cursor continuation requires the same project and complete filter set.
       parameters:
+        - { name: expected_authority, in: query, required: false, description: JSON-encoded frozen verified actor/realm/instance/boot identity. Omission retains ordinary authenticated read semantics. A mismatch returns 409 with details.reason generation_history_authority_mismatch before lookup., schema: { type: string } }
         - { $ref: '#/components/parameters/ProjectId' }
         - { $ref: '#/components/parameters/Cursor' }
         - { $ref: '#/components/parameters/Limit' }
@@ -922,7 +924,7 @@ paths:
         - { name: model, in: query, required: false, schema: { type: string, minLength: 1 } }
         - { name: target, in: query, required: false, schema: { type: string, minLength: 1 } }
         - { name: tag, in: query, required: false, schema: { type: string, minLength: 1 } }
-      responses: { '200': { description: Project generations, content: { application/json: { schema: { $ref: '#/components/schemas/GenerationPage' } } } } }
+      responses: { '200': { description: Project generations, content: { application/json: { schema: { $ref: '#/components/schemas/GenerationPage' } } } }, '409': { $ref: '#/components/responses/Conflict' } }
     post:
       operationId: createGeneration
       parameters: [ { $ref: '#/components/parameters/ProjectId' }, { $ref: '#/components/parameters/IdempotencyKey' } ]
@@ -936,8 +938,8 @@ paths:
   /v1/generations/{generation_id}/variants:
     get:
       operationId: listVariants
-      parameters: [ { $ref: '#/components/parameters/GenerationId' }, { $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' } ]
-      responses: { '200': { description: Generation variants, content: { application/json: { schema: { $ref: '#/components/schemas/VariantPage' } } } } }
+      parameters: [ { $ref: '#/components/parameters/GenerationId' }, { $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }, { name: expected_authority, in: query, required: false, description: JSON-encoded frozen verified actor/realm/instance/boot identity. Omission retains ordinary authenticated read semantics. A mismatch returns 409 with details.reason generation_history_authority_mismatch before lookup., schema: { type: string } } ]
+      responses: { '200': { description: Generation variants, content: { application/json: { schema: { $ref: '#/components/schemas/VariantPage' } } } }, '409': { $ref: '#/components/responses/Conflict' } }
     post:
       operationId: createVariant
       parameters: [ { $ref: '#/components/parameters/GenerationId' }, { $ref: '#/components/parameters/IdempotencyKey' } ]

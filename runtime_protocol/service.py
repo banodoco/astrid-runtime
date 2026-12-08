@@ -5664,6 +5664,17 @@ class RuntimeService:
         actor = identity.get("actor") if isinstance(identity, dict) else None
         return actor if isinstance(actor, str) and actor else None
 
+    def _read_with_history_authority(self, identity, expected, listener, reader):
+        """Check the receiving authenticated authority before lookup or projection."""
+        actor = identity.get("actor") if isinstance(identity, dict) else None
+        with self.store._mutex:
+            try:
+                self._assert_app_state_authority(actor, expected, listener)
+            except ConflictError as exc:
+                raise ConflictError("generation-history authority mismatch",
+                                    details={"reason": "generation_history_authority_mismatch"}) from exc
+            return reader()
+
     def _assert_document_expected_authority(self, identity, expected, listener):
         actor = identity.get("actor") if isinstance(identity, dict) else None
         # Reuse the live-listener/realm/boot check, not caller-supplied ownership.

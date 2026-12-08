@@ -1218,12 +1218,27 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 value = self.runtime.create_project(body, idempotency_key=key)
                 resource = self.runtime._project_resource(value)
                 return self._send(201, {"data": resource, "receipt": self.runtime.committed_receipt("project.create", value["id"], key, project_id=value["id"])})
+        def read_history(identity, reader):
+            values = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("expected_authority")
+            if values is None:
+                return reader()
+            if len(values) != 1:
+                raise ProtocolError("expected_authority query parameter must occur once")
+            try:
+                expected = json.loads(values[0], object_pairs_hook=_reject_duplicate_json_keys,
+                                      parse_constant=_reject_non_finite_json)
+            except (ValueError, json.JSONDecodeError) as exc:
+                raise ProtocolError("expected_authority must be a JSON object") from exc
+            if not isinstance(expected, dict):
+                raise ProtocolError("expected_authority must be a JSON object")
+            return self.runtime._read_with_history_authority(identity, expected, self.server, reader)
+
         if len(path) >= 3 and path[:2] == ["v1", "projects"]:
             selector = path[2]
             if len(path) == 3:
-                self._identity("projects:read" if method == "GET" else "projects:write")
+                identity = self._identity("projects:read" if method == "GET" else "projects:write")
                 if method == "GET":
-                    return self._send(200, self.runtime._project_resource(self.runtime.get_project(selector)))
+                    return self._send(200, read_history(identity, lambda: self.runtime._project_resource(self.runtime.get_project(selector))))
                 if method == "PATCH":
                     key = self.headers.get("Idempotency-Key")
                     if not key:
@@ -1292,11 +1307,11 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 self._identity("projects:read")
                 return self._send(200, self.runtime.get_media_import(selector, path[4]))
             if len(path) == 4 and path[3] == "generations":
-                self._identity("projects:read" if method == "GET" else "projects:write")
+                identity = self._identity("projects:read" if method == "GET" else "projects:write")
                 if method == "GET":
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                     filters = {name: query[name][0] for name in ("kind", "model", "target", "tag") if name in query}
-                    return self._send(200, self.runtime.list_generations(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], **filters))
+                    return self._send(200, read_history(identity, lambda: self.runtime.list_generations(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], **filters)))
                 if method == "POST": return self._send(201, self.runtime.create_generation(selector, self._body(), idempotency_key=self._idempotency_key()))
             if len(path) == 4 and path[3] == "objects":
                 # Project association is control-plane mutation.  A worker may
@@ -1484,9 +1499,8 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         if len(path) == 3 and path[:2] == ["v1", "tasks"]:
             task_id = path[2]
             if method == "GET":
-                self._identity("tasks:read")
-                value = self.runtime.task(task_id)
-                return self._send(200, self.runtime._task_resource(value))
+                identity = self._identity("tasks:read")
+                return self._send(200, read_history(identity, lambda: self.runtime._task_resource(self.runtime.task(task_id))))
         if len(path) == 4 and path[:2] == ["v1", "tasks"] and path[3] == "managed-outputs" and method == "GET":
             self._identity("tasks:read")
             return self._send(200, self.runtime.managed_output_page(path[2]))
@@ -1596,10 +1610,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             self._identity("projects:write")
             return self._send(200, self.runtime.mark_generation_variants_viewed(path[2], idempotency_key=self._idempotency_key()))
         if len(path) == 4 and path[:2] == ["v1", "generations"] and path[3] == "variants":
-            self._identity("projects:read" if method == "GET" else "projects:write")
+            identity = self._identity("projects:read" if method == "GET" else "projects:write")
             if method == "GET":
                 query = parse_qs(urlsplit(self.path).query)
-                return self._send(200, self.runtime.list_variants(path[2], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0]))
+                return self._send(200, read_history(identity, lambda: self.runtime.list_variants(path[2], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0])))
             if method == "POST": return self._send(201, self.runtime.create_variant(path[2], self._body(), idempotency_key=self._idempotency_key()))
         if len(path) == 3 and path[:2] == ["v1", "variants"] and method == "GET":
             self._identity("projects:read"); return self._send(200, self.runtime.get_variant(path[2]))
