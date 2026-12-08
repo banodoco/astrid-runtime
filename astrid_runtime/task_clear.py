@@ -282,6 +282,105 @@ def clear_tasks(paths, task_ids: list[str], *, credential_reader, client_factory
     return _result(task_ids, outcomes)
 
 
+OFFLINE_VERIFICATION_TIMEOUT_SECONDS = 900.0
+
+
+def offline_clear_owner(paths, boundary=None) -> dict[str, Any] | None:
+    """The absent owner when ``tasks clear --confirm-stopped`` must work offline.
+
+    Returns None whenever a Runtime owner may be alive: the live owner then
+    keeps sole authority. Otherwise returns the dead or cleanly stopped
+    owner's recorded identity (all None when nothing was published).
+    """
+    from .bootstrap import _dead_owner_publication, _realm_owner_present, _selected_stop_realm
+
+    _validate_support_paths(paths)
+    realm, realm_root = _selected_stop_realm(paths)
+    discovery = _read_support_json(paths.discovery_path)
+    marker = _read_support_json(paths.instance_lock_path)
+    if discovery is None and (marker is None or marker.get("state") == "completed_stop"):
+        if _realm_owner_present(realm_root):
+            return None
+        marker = marker or {}
+        return {key: marker.get(key) for key in ("pid", "process_birth_id", "runtime_instance_id")}
+    return _dead_owner_publication(paths, realm, realm_root, boundary)
+
+
+def _await_history_writable(store, timeout: float) -> None:
+    import time
+
+    deadline = time.monotonic() + timeout
+    while True:
+        status = store.history_verification_status()
+        if status is None or status.get("state") == "complete":
+            return
+        if status.get("state") != "pending":
+            raise RuntimeError(f"Realm history verification failed: {status.get('message')}")
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Realm history verification did not finish; retry tasks clear.")
+        time.sleep(0.2)
+
+
+def clear_tasks_offline(paths, task_ids: list[str], *, boundary=None,
+                        verification_timeout: float = OFFLINE_VERIFICATION_TIMEOUT_SECONDS) -> dict[str, Any]:
+    """Settle named tasks orphaned by a dead owner, without starting Runtime.
+
+    ``up`` must not be the only way out of a crash: a dead owner's claimed
+    work can otherwise only be cleared by a live owner. Under the launcher
+    mutex this proves no owner is alive, takes the realm owner lock itself
+    (so no Runtime can start or write meanwhile), and records the operator's
+    stop confirmation with each settlement.
+    """
+    from .bootstrap import _bootstrap_mutex, _selected_stop_realm
+    from runtime_protocol.errors import NotFoundError
+    from runtime_protocol.lifecycle import _interruption_report
+    from runtime_protocol.store import RealmStore
+
+    unique_ids = list(dict.fromkeys(task_ids))
+    outcomes: dict[str, dict[str, Any]] = {}
+    try:
+        _validate_support_paths(paths)
+        with _bootstrap_mutex(paths):
+            dead_owner = offline_clear_owner(paths, boundary)
+            if dead_owner is None:
+                raise RuntimeError("A Runtime owner may still be running; tasks clear settles offline only when none is.")
+            _realm, realm_root = _selected_stop_realm(paths)
+            confirmation = {
+                "command": "python -m astrid_runtime tasks clear --confirm-stopped",
+                "mode": "offline", "executable": sys.executable, "host": socket.gethostname(),
+                "user": str(os.getuid()) if hasattr(os, "getuid") else os.environ.get("USERNAME", "unknown"),
+            }
+            # Same integrity budget as a launched owner's startup admission.
+            from .runtime_boundary import _admission_timeout_from_environment
+            store = RealmStore(realm_root, admission_timeout=_admission_timeout_from_environment())
+            try:
+                _await_history_writable(store, verification_timeout)
+                for task_id in unique_ids:
+                    try:
+                        value = store.settle_orphaned_task(task_id, dead_owner=dead_owner, confirmation=confirmation)
+                    except NotFoundError:
+                        outcomes[task_id] = _error_row(task_id, "unknown", "task id is unknown")
+                        continue
+                    except Exception as exc:
+                        outcomes[task_id] = _error_row(task_id, "failed", str(exc))
+                        continue
+                    state = str(value["task"]["status"])
+                    state = "succeeded" if state == "completed" else state
+                    blockers = [row for row in _interruption_report(store.conn, support_root=paths.runtime_support)["blockers"]
+                                if row["task_id"] == task_id]
+                    row = {"task_id": task_id, "outcome": "settled" if state in TERMINAL_STATES and not blockers else "unresolved",
+                           "state": state, "offline": True, "dead_owner": dead_owner}
+                    if blockers:
+                        row["blockers"] = blockers
+                    outcomes[task_id] = row
+            finally:
+                store.close()
+    except Exception as exc:
+        for task_id in unique_ids:
+            outcomes.setdefault(task_id, _error_row(task_id, "failed", str(exc)))
+    return _result(task_ids, outcomes)
+
+
 def _result(task_ids: list[str], outcomes: Mapping[str, dict[str, Any]]) -> dict[str, Any]:
     rows = []
     first_occurrence: dict[str, int] = {}

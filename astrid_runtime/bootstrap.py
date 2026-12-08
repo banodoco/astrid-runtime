@@ -8,6 +8,7 @@ that boundary and legacy roots are always rejected.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import contextvars
 import errno
 import hashlib
 import json
@@ -30,7 +31,9 @@ from runtime_protocol import process_control
 from runtime_protocol.errors import ConflictError
 from .paths import INSTALL_RECORD_OWNER, RuntimePaths, _install_record_path
 from .refusal import refusal_from
-from runtime_protocol.lifecycle import interruption_fence, inspect_interruption_state
+from runtime_protocol.lifecycle import (
+    interruption_fence, inspect_interruption_state, orphaned_work_report,
+)
 from .identity import (
     identity_refusal_message,
     StartupIdentityError,
@@ -694,6 +697,87 @@ def _reclaim_stale_owner_locked(paths: RuntimePaths, boundary: RuntimeBoundary) 
     for path, _ in present:
         remove_file(path)
     return True
+
+
+# The boundary a lifecycle caller already observes its owner through. Read
+# by preflight_stop so its orphan admission never disagrees with that caller.
+_OWNER_OBSERVER: contextvars.ContextVar[RuntimeBoundary | None] = contextvars.ContextVar(
+    "astrid_runtime_owner_observer", default=None,
+)
+
+
+def _owner_process_absent(boundary: RuntimeBoundary | None, pid: int, birth: str) -> bool:
+    """True only on positive absence of this exact owner birth; never on doubt."""
+    try:
+        if boundary is not None:
+            observe = getattr(boundary, "process_birth_identity", None)
+            if not _pid_alive(boundary, pid):
+                # Same rule as stop admission: a boundary-provided absence is
+                # proof unless its birth probe still observes a process.
+                return not callable(observe) or observe(pid) is None
+            actual = observe(pid) if callable(observe) else None
+            return (actual is not None
+                    and runtime_platform.process_birth_matches(birth, actual) is False)
+        try:
+            identity = runtime_platform.process_identity(pid)
+        except PermissionError:
+            return False
+        except OSError as exc:
+            return exc.errno == errno.ESRCH
+        if identity is None:
+            return True
+        return runtime_platform.process_birth_matches(
+            birth, str(identity.get("birth_id") or "")) is False
+    except Exception:
+        return False
+
+
+def _dead_owner_publication(
+    paths: RuntimePaths, realm: Mapping[str, Any], realm_root: Path,
+    boundary: RuntimeBoundary | None = None,
+) -> dict[str, Any] | None:
+    """Identity of the selected realm's published owner once proven dead.
+
+    A container restart or crash can kill the owner while tasks are claimed.
+    That work is already orphaned: its leases and fences belong to an ended
+    runtime epoch and ``begin_runtime_session`` reconciles it on the next
+    boot. Reclaiming the dead owner's publications therefore interrupts
+    nothing, so lifecycle admission must not refuse it as "busy". Any doubt
+    (live or unknown process, held realm lock, mismatched records) returns
+    None and keeps the ordinary busy refusal.
+    """
+    try:
+        realm_id = str(realm.get("realm_id") or "")
+        discovery = _read_support_json(paths.discovery_path)
+        marker = _read_support_json(paths.instance_lock_path)
+        if discovery is not None:
+            if marker is None or marker.get("state") not in (None, "stopping"):
+                return None
+            pid, birth, instance_id, _endpoint = _recorded_owner_identity(
+                discovery, realm_id=realm_id, realm_root=realm_root,
+            )
+            if not _owner_record_matches(
+                marker, pid=pid, instance_id=instance_id, process_birth_id=birth,
+                realm_id=realm_id, realm_root=realm_root,
+            ):
+                return None
+        elif marker is not None and marker.get("state") == "stopping":
+            stopping = _validate_stopping_marker(marker)
+            if (stopping["data_root"] != str(paths.app_support)
+                    or stopping["realm_id"] != realm_id
+                    or _canonical_realm_root(stopping["realm_root"]) != realm_root):
+                return None
+            pid, birth = int(stopping["pid"]), str(stopping["process_birth_id"])
+            instance_id = str(stopping["runtime_instance_id"])
+        else:
+            return None
+        if _realm_owner_present(realm_root):
+            return None
+        if not _owner_process_absent(boundary, pid, birth):
+            return None
+        return {"pid": pid, "process_birth_id": birth, "runtime_instance_id": instance_id}
+    except Exception:
+        return None
 
 
 def _canonical_realm_root(value: str | Path, *, allow_missing: bool = False) -> Path:
@@ -1902,11 +1986,24 @@ def _fenced_stop_and_manager(
     allow_missing_realm: bool = False,
     completed_stop_binding: Mapping[str, Any] | None = None,
     retained_completed_stop: Mapping[str, Any] | None = None,
+    orphaned_by: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Stop an admitted owner and its manager while the caller holds the mutex."""
+    """Stop an admitted owner and its manager while the caller holds the mutex.
+
+    ``orphaned_by`` names a published owner already proven dead. Its cleanup
+    still takes the realm write fence, but reports rather than refuses the
+    work that owner orphaned.
+    """
+    if orphaned_by is not None and owner is not None:
+        raise BootstrapError("Runtime interruption refused: a live owner cannot orphan its work.")
     try:
-        fence = (nullcontext({"safe": True, "realm_absent": True})
-                 if allow_missing_realm else interruption_fence(realm_root, support_root=paths.runtime_support))
+        if allow_missing_realm:
+            fence = nullcontext({"safe": True, "realm_absent": True})
+        elif orphaned_by is not None:
+            fence = interruption_fence(realm_root, support_root=paths.runtime_support,
+                                       orphaned_by=dict(orphaned_by))
+        else:
+            fence = interruption_fence(realm_root, support_root=paths.runtime_support)
         with fence as final_report:
             if owner is None and not allow_missing_realm and _realm_owner_present(realm_root):
                 raise BootstrapError(
@@ -2567,9 +2664,21 @@ def _interrupt_owner_locked(
             _durable_remove(paths.instance_lock_path)
             raise _pinokio_stop_refusal(str(exc)) from exc
 
+    # A published owner proven dead (absent, or its pid reused) left only
+    # orphaned work behind: its cleanup interrupts nothing, and the next boot
+    # reconciles that work. The fence re-proves absence before cleanup.
+    orphaned_by = None
+    if owner is None and retained_completed_stop is None:
+        if discovery is not None and (reused_owner or stale_owner_identity is not None):
+            orphaned_by = {"pid": stale_pid, "process_birth_id": stale_birth,
+                           "runtime_instance_id": stale_instance}
+        elif stale_owner_identity is not None and marker is not None:
+            orphaned_by = {"pid": stale_owner_identity[0], "process_birth_id": stale_owner_identity[1],
+                           "runtime_instance_id": str(marker.get("runtime_instance_id") or "")}
     result = _fenced_stop_and_manager(
         paths, boundary, realm_id=str(realm["realm_id"]), realm_root=realm_root,
         discovery=discovery, marker=marker, owner=owner, stop_manager=stop_manager,
+        orphaned_by=orphaned_by,
         pre_stop_manager=pre_stop_manager,
         stop_foreground=stop_foreground if owner is None else None,
         stale_owner_identity=stale_owner_identity,
@@ -2587,7 +2696,7 @@ def _interrupt_owner(
     stop_foreground=None, restore_selection: RestoreSelection | None = None,
 ) -> dict[str, Any]:
     """Serialize owner validation, the lifecycle fence and manager callback."""
-    _preflight_owner_interruption(paths, restore_selection=restore_selection)
+    _preflight_owner_interruption(paths, restore_selection=restore_selection, boundary=boundary)
     with _bootstrap_mutex(paths):
         return _interrupt_owner_locked(
             paths, boundary, stop_manager=stop_manager,
@@ -2598,6 +2707,7 @@ def _interrupt_owner(
 
 def _preflight_owner_interruption(
     paths: RuntimePaths, *, restore_selection: RestoreSelection | None = None,
+    boundary: RuntimeBoundary | None = None,
 ) -> None:
     """Refuse known busy state before acquiring launcher sidecars."""
     _validate_support_paths(paths)
@@ -2628,7 +2738,11 @@ def _preflight_owner_interruption(
         if pinokio_binding is not None:
             raise _pinokio_stop_refusal("Runtime Pinokio interruption refused: no owner or completed-stop evidence.")
     if restore_selection is None:
-        preflight_stop(paths)
+        token = _OWNER_OBSERVER.set(boundary)
+        try:
+            preflight_stop(paths)
+        finally:
+            _OWNER_OBSERVER.reset(token)
     else:
         preflight_stop(paths, restore_selection=restore_selection)
 
@@ -2674,8 +2788,15 @@ def _raise_conflict(exc: ConflictError) -> BootstrapError:
 
 def preflight_stop(
     paths: RuntimePaths, *, restore_selection: RestoreSelection | None = None,
+    boundary: RuntimeBoundary | None = None,
 ) -> dict[str, Any]:
-    """Read-only selected-realm interruption check for installer callers."""
+    """Read-only selected-realm interruption check for installer callers.
+
+    Work left unsettled by a published owner that is proven dead is reported
+    as orphaned, not refused: nothing live is interrupted, and the next boot
+    reconciles it. Refusing would deadlock ``up`` behind ``tasks clear``,
+    which itself needs a live owner.
+    """
     _validate_support_paths(paths)
     if restore_selection is not None and not isinstance(restore_selection, RestoreSelection):
         raise TypeError("restore_selection must be a RestoreSelection")
@@ -2690,6 +2811,11 @@ def preflight_stop(
         _realm, realm_root = _selected_stop_realm(paths)
     try:
         report = inspect_interruption_state(realm_root, support_root=paths.runtime_support)
+        if not report.get("safe", False) and restore_selection is None:
+            observer = boundary if boundary is not None else _OWNER_OBSERVER.get()
+            orphaned_by = _dead_owner_publication(paths, _realm, realm_root, observer)
+            if orphaned_by is not None:
+                return orphaned_work_report(report, orphaned_by)
         if not report.get("safe", False):
             message, details = refusal_from(BootstrapError(
                 "Runtime interruption refused while work is active or unreconciled.",
@@ -2792,7 +2918,7 @@ def restart(paths: RuntimePaths, boundary: RuntimeBoundary, config: BootstrapCon
     """Stop under the shared lifecycle fence, then explicitly start again."""
     config = config or BootstrapConfig()
     _validate_support_paths(paths)
-    _preflight_owner_interruption(paths)
+    _preflight_owner_interruption(paths, boundary=boundary)
     with _bootstrap_mutex(paths):
         _interrupt_owner_locked(paths, boundary)
         result = _bootstrap_locked(paths, boundary, config)

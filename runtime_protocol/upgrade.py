@@ -40,6 +40,7 @@ from .store import (REQUIRED_SCHEMA_COLUMNS, REQUIRED_SCHEMA_TABLES, SCHEMA_VERS
                     EXPIRABLE_RESULT_SQL, expired_command_result, expired_publication_result,
                     retire_terminal_specs, configured_spec_retention_days)
 from .util import canonical_json, now
+from .temp_copies import temporary_realm_copy
 from .snapshot_refs import publish_snapshot, rewrite_spec_snapshots, restore_spec_snapshots
 from .sqlite_uri import sqlite_file_uri
 
@@ -415,7 +416,7 @@ def inspect_realm_schema(root: str | Path, *, expected_realm_id: str | None = No
             raise ValidationError(f"SQLite component is not a regular file: {path.name}")
         return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     before = {path: identity(path) for path in paths}
-    with tempfile.TemporaryDirectory(prefix="astrid-upgrade-observation-") as tmp:
+    with temporary_realm_copy("astrid-upgrade-observation-") as tmp:
         for path in paths:
             if before[path] is not None:
                 shutil.copyfile(path, Path(tmp) / path.name)

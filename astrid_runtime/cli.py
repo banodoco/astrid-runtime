@@ -92,7 +92,7 @@ def parser() -> argparse.ArgumentParser:
     tasks = sub.add_parser("tasks", help="manage named Runtime tasks")
     tasks_sub = tasks.add_subparsers(dest="tasks_command", required=True)
     clear = tasks_sub.add_parser("clear", help="cancel and settle exact named task ids")
-    clear.add_argument("--confirm-stopped", action="store_true", help="assert that the named local executor and all its children stopped")
+    clear.add_argument("--confirm-stopped", action="store_true", help="assert that the named task's executors and all their children stopped; settles offline when no Runtime owner is alive")
     clear.add_argument("task_ids", nargs="+", help="exact task ids to clear")
     _read_args(clear)
 
@@ -614,8 +614,22 @@ def main(argv: list[str] | None = None, *, managed_launch: dict | None = None) -
             print(diagnostics_report(paths, result))
         return 0 if result["healthy"] else 1
     if args.command == "tasks" and args.tasks_command == "clear":
-        from .task_clear import clear_tasks
+        from .task_clear import clear_tasks, clear_tasks_offline, offline_clear_owner
 
+        if args.confirm_stopped:
+            # A dead owner cannot answer; its orphaned work is settled offline
+            # rather than leaving `up` and `tasks clear` waiting on each other.
+            # Without positive proof that no owner is alive, the live owner
+            # path below keeps sole authority.
+            boundary = LocalRuntimeBoundary()
+            try:
+                offline = offline_clear_owner(paths, boundary) is not None
+            except Exception:
+                offline = False
+            if offline:
+                result = clear_tasks_offline(paths, args.task_ids, boundary=boundary)
+                _emit(result, json_mode=args.json)
+                return 0 if result["ok"] else 1
         result = clear_tasks(
             paths, args.task_ids, confirm_stopped=args.confirm_stopped,
             credential_reader=lambda current: _credential(current, advise_start=False),
