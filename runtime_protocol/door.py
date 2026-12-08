@@ -224,6 +224,8 @@ WORKSPACE_ROUTES = (
     _entry("GET", "/v1/projects/:/media-imports/:"),
     _entry("GET,HEAD", "/v1/objects/:"),
     _entry("POST", "/v1/tasks"),
+    _entry("POST", "/v1/clip-renders"),
+    _entry("POST", "/v1/clip-renders/lookup"),
     _entry("GET", "/v1/tasks/:"),
     _entry("POST", "/v1/tasks/:/cancel"),
     _entry("POST", "/v1/tasks/:/retry"),
