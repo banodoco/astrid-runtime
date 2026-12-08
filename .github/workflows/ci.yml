@@ -82,10 +82,7 @@ jobs:
           set -e
           # Never publish pytest's raw payload, exception or private path.
           grep -E '^38-10U_DIAG state=[a-z_]+ code=[a-z_]+ phase=[a-z_]+ category=[a-z_]+ failure=[a-z_,]+ log_tail=[a-z_,]+$' "$RUNNER_TEMP/38-10u-pytest.log" || echo '38-10U_DIAG terminal classification not emitted'
-          grep -E '^38-10U_CHILD exit=(-?[0-9]{1,3}|unobserved) signal=([0-9]{1,2}|none|unobserved) exception=[A-Za-z_][A-Za-z0-9_]{0,40} host_activation=(registered|unobserved) child_activation=(command_body|pack_command|source_descriptor|child_command|worker_module|bootstrap_or_unobserved|unobserved) lease_eof=(observed|not_observed|unobserved) lease_refusal=(observed|not_observed|unobserved) lease_transport_fault=(observed|not_observed|unobserved)
-          printf '38-10U_DIAG pytest_exit=%s\n' "$rc"
-          exit "$rc"
- "$RUNNER_TEMP/38-10u-pytest.log" || echo '38-10U_CHILD classification not emitted'
+          grep -E '^38-10U_CHILD exit=(-?[0-9]{1,3}|unobserved) signal=([0-9]{1,2}|none|unobserved) exception=[A-Za-z_][A-Za-z0-9_]{0,40} host_activation=(registered|unobserved) child_activation=(command_body|pack_command|source_descriptor|child_command|worker_module|bootstrap_or_unobserved|unobserved) lease_eof=(observed|not_observed|unobserved) lease_refusal=(observed|not_observed|unobserved) lease_transport_fault=(observed|not_observed|unobserved)$' "$RUNNER_TEMP/38-10u-pytest.log" || echo '38-10U_CHILD classification not emitted'
           rm -f "$RUNNER_TEMP/38-10u-pytest.log"
           printf '38-10U_DIAG pytest_exit=%s\n' "$rc"
           exit "$rc"
