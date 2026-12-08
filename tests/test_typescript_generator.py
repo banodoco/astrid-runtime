@@ -164,8 +164,9 @@ async function check(path) {
   assert.deepEqual(calls[0].data, { content, expected_version: 0, expected_authority: authority });
   await client.updateUserAppState("editor-tour", content, 0, "two");
   assert.deepEqual(calls[1].data, { content, expected_version: 0 });
-  await assert.rejects(client.updateUserAppState("editor-tour", content, 0, "extra", authority), /expected_authority/);
-  assert.equal(calls.length, 2);
+  await client.updateUserAppState("editor-tour", content, 0, "extra", authority);
+  assert.deepEqual(calls[2].data, { content, expected_version: 0, expected_authority: authority });
+  assert.equal(calls.length, 3);
 }
 (async () => { for (const path of process.argv.slice(1)) await check(path); })().catch(error => {
   console.error(error);

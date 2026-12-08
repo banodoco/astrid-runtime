@@ -355,7 +355,8 @@ def test_ext_authority_malformed_and_existing_safety_controls(tmp_path):
         assert request(daemon, revoked, 'PUT', EXT_ROUTE, ext_body(revoked_authority), 'revoked')[0] == 401
         assert request(daemon, alice, 'PUT', '/v1/app-state/user/grants.pack',
                        {'content': {}, 'expected_version': 0}, 'grant')[0] == 422
-        assert request(daemon, alice, 'PUT', '/v1/app-state/user/editor-tour', ext_body(authority), 'nonext')[0] == 400
+        assert request(daemon, alice, 'PUT', '/v1/app-state/user/editor-tour',
+                       ext_body({**authority, 'runtime_session_id': 'stale'}), 'nonext')[0] == 409
         assert request(daemon, alice, 'PUT', EXT_ROUTE, ext_body(authority, content='not an object'), 'object')[0] == 422
         assert request(daemon, alice, 'PUT', EXT_ROUTE, ext_body(authority, True), 'version')[0] == 422
         overhead = len(json.dumps({'blob': ''}, separators=(',', ':')).encode())
