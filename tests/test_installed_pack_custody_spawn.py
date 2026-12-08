@@ -259,3 +259,209 @@ def test_core_hivemind_custody_requires_the_measured_installed_root(tmp_path):
     with pytest.raises(HostError, match="^external source has no Runtime owner grant$"):
         editable.select(core_hivemind)
 
+
+
+def _report_custody_spawn_failure(current, state, log_tail):
+    """Emit only fixed classifications; never print payloads, IDs or raw log text."""
+    task = current.get("data") or current
+    error = (task.get("result") or {}).get("error") or {}
+    error = error if isinstance(error, dict) else {}
+    progress = task.get("progress") or {}
+    progress = progress if isinstance(progress, dict) else {}
+    codes = {
+        "executor_failed", "selected_pack_capture_failed", "storage_envelope",
+        "storage_exhausted", "insufficient_storage", "evidence_cap",
+        "timeout", "cancelled", "lease_lost", "deadline_exceeded",
+        "execution_deadline_exceeded", "invalid_request", "conflict",
+        "authorization_error", "validation_error", "worker_lost",
+    }
+    phases = {"admission", "preparation", "execution", "collection", "publication", "settlement"}
+    code = error.get("code")
+    code = code if isinstance(code, str) and code in codes else "unclassified"
+    phase = progress.get("phase")
+    phase = phase if isinstance(phase, str) and phase in phases else "unobserved"
+    state = state if state in ("failed", "cancelled", "succeeded") else "unexpected"
+    # Match stable messages in the pinned implementation, never interpolate them.
+    signatures = (
+        ("external source has no Runtime owner grant", "source_grant_missing"),
+        ("external source owner grant was revoked", "source_grant_revoked"),
+        ("external source custody changed", "source_custody_changed"),
+        ("external source owner scope changed", "source_scope_changed"),
+        ("external definition changed after discovery", "definition_changed"),
+        ("external definition has no exact Runtime selection", "selection_missing"),
+        ("selected pack map must be a nonempty mapping", "selected_map_empty"),
+        ("selected pack snapshot digest mismatch", "snapshot_digest_mismatch"),
+        ("selected pack changed during snapshot capture", "snapshot_source_changed"),
+        ("cannot make or verify selected pack snapshot", "snapshot_verification_failed"),
+        ("selected pack snapshot capture refused", "snapshot_capture_refused"),
+        ("selected pack snapshot cleanup failed", "snapshot_cleanup_failed"),
+        ("admitted capability source digest changed", "source_digest_changed"),
+        ("selected pack differs from admitted map", "selected_map_mismatch"),
+        ("selected pack differs from verified relocation", "relocation_mismatch"),
+        ("selected pack dependency", "selected_dependency_unavailable"),
+        ("executor registration refresh is blocked", "registration_refresh_blocked"),
+        ("task storage exhausted", "free_disk_floor"),
+        ("exceed task output limit", "output_budget"),
+        ("exceed task scratch limit", "scratch_budget"),
+        ("whole-task storage_estimate", "storage_estimate_missing"),
+        ("unsupported selected Python command", "unsupported_python_command"),
+        ("captured external commands require the admitted Python interpreter", "interpreter_mismatch"),
+        ("host network hook context differs", "network_hook_mismatch"),
+        ("capability 'granted.echo' exited", "granted_child_nonzero"),
+        ("PermissionError", "permission_error"),
+        ("ModuleNotFoundError", "module_not_found"),
+        ("FileNotFoundError", "file_not_found"),
+        ("ImportError", "import_error"),
+        ("No space left on device", "no_space"),
+        ("produced no typed settled outputs", "typed_outputs_missing"),
+        ("output capture failed", "output_capture_failed"),
+        ("terminal publication rejected", "publication_rejected"),
+        ("terminal publication recorded", "publication_recorded"),
+        ("ceded terminal publication", "publication_ceded"),
+        ("execution lease lost", "lease_lost"),
+        ("execution deadline exceeded", "deadline_exceeded"),
+        ("lease-pump", "lease_pump"),
+        ("lease loss", "lease_loss"),
+    )
+    def categories(value):
+        if not isinstance(value, str):
+            return []
+        return [label for fragment, label in signatures if fragment in value]
+    matches = categories(error.get("message"))[:8]
+    diagnostic = error.get("diagnostic") or {}
+    category = diagnostic.get("category") if isinstance(diagnostic, dict) else None
+    known_categories = {
+        "insufficient_storage", "output_overrun", "scratch_overrun", "publication_rejected",
+        "publication_refused", "lease_loss_unclassified", "task_state_changed",
+        "attempt_changed", "fence_changed", "runtime_epoch_changed", "heartbeat_exception",
+    }
+    category = category if isinstance(category, str) and category in known_categories else "unobserved"
+    tail = [label for line in log_tail()[-4000:].splitlines()[-32:] for label in categories(line)][-8:]
+    print("38-10U_DIAG "
+          f"state={state} code={code} phase={phase} category={category} "
+          f"failure={','.join(matches) or 'unclassified'} log_tail={','.join(tail) or 'unclassified'}",
+          flush=True)
+
+
+@pytest.mark.host_spawn
+def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungranted(tmp_path, owned_process_groups):
+    base = tmp_path.resolve()
+    home, realm, support = base / "home", base / "realm", base / "support"
+    home.mkdir()
+    python = Path(os.path.abspath(sys.executable))
+    environment = _isolated_environment(home)
+    source = _source_repository(base / "source")
+    for pack in ("granted", "ungranted"):
+        subprocess.run([str(python), "-c", "import sys; from astrid.core.pack.cli import main; sys.exit(main(sys.argv[1:]))",
+            "add", "--pack-id", pack, "--subpath", "packs/" + pack, "--revision", "main", "--yes", str(source)],
+            check=True, env=environment, capture_output=True, cwd=str(base))
+    collection = home / "Astrid" / "packs"
+    # Settle the intact install through normal refresh before the custody refusal.
+    subprocess.run([str(python), "-c", SETTLE_INSTALLED_PACKS, str(collection)],
+        check=True, env=environment, cwd=str(base), timeout=120)
+    granted, ungranted = collection / "granted", collection / "ungranted"
+    record_path = ungranted / ".build" / "definitions.json"
+    record = json.loads(record_path.read_text())
+    record["definitions"][0]["capability_id"] = "ungranted.forged"
+    record_path.write_text(json.dumps(record))
+    profile = _worker_profile(base, support, python, include_granted_pack=True)
+
+    realm_id = str(uuid.uuid4())
+    _create_spawn_realm(python, realm, realm_id, environment=environment, cwd=base)
+    argv_record = base / "host-argv.jsonl"
+    log_path = base / "runtime.log"
+    with log_path.open("w") as log:
+        runtime = owned_process_groups.popen([str(python), "-c", RECORDING_RUNTIME, str(argv_record), "start",
+            "--root", str(realm), "--support-root", str(support), "--realm-id", realm_id, "--worker-profile", str(profile)],
+            env=environment, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            cwd=str(base))  # not the checkout: its *.egg-info would shadow the installed dist-info
+
+    def stop_runtime():
+        # Graceful first, so the Runtime retires its custody host; the group kill follows.
+        if runtime.poll() is None:
+            runtime.terminate()
+            runtime.wait(30)
+    owned_process_groups.add_cleanup(stop_runtime)
+
+    def log_tail():
+        return log_path.read_text(errors="replace")[-4000:]
+
+    discovery_path = support / "discovery.json"
+    deadline = time.monotonic() + 60
+    while not discovery_path.exists():
+        assert runtime.poll() is None, "Runtime exited before discovery:\n" + log_tail()
+        assert time.monotonic() < deadline, "Runtime published no discovery:\n" + log_tail()
+        time.sleep(0.1)
+    while True:
+        try:
+            endpoint = json.loads(discovery_path.read_text())["endpoint"]
+            break
+        except (ValueError, KeyError):
+            assert time.monotonic() < deadline, "Runtime discovery is unreadable:\n" + log_tail()
+            time.sleep(0.1)
+    token = (support / "credentials" / "owner.token").read_text().strip()
+
+    def call(method, path, body=None, *, key=None):
+        headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+        if key:
+            headers["Idempotency-Key"] = key
+        request = urllib.request.Request(endpoint + path, method=method, headers=headers,
+            data=None if body is None else json.dumps(body).encode())
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            return error.code, error.read().decode(errors="replace")
+        except (urllib.error.URLError, ConnectionError) as error:  # the Runtime dropped the call
+            return None, repr(error)
+
+    status, started = call("POST", "/v1/control/local-worker/start",
+        {"profile_id": "astrid", "expected_workspace_uuid": realm_id})
+    assert status == 200, (started, log_tail())
+
+    # (1) The verified host argv carries the granted installed root, never the refused one.
+    launches = [json.loads(line) for line in argv_record.read_text().splitlines()]
+    assert launches, "custody build handed no argv to the verified launcher:\n" + log_tail()
+    argv = launches[-1]
+    roots = [argv[i + 1] for i, value in enumerate(argv) if value == "--pack-root"]
+    assert str(granted) in roots
+    assert str(ungranted) not in argv and str(collection) not in roots
+
+    # (2) The ungranted pack is a named refusal in discovery.json.
+    named = json.loads((support / "external-pack-sources" / "discovery.json").read_text())
+    assert named["installed_pack_root"] == str(collection)
+    assert named["refusals"] == [{"pack_id": "ungranted", "root": str(ungranted),
+        "reason": "installed pack ungranted is excluded from host discovery: "
+                  "installed pack definitions record differs from its admission digest"}]
+
+    # (3) The real spawn succeeded; the granted executor registers (the ungranted one
+    # never does) and runs.
+    deadline = time.monotonic() + 60
+    while True:
+        capabilities = _capability_catalog(call, deadline=deadline, log_tail=log_tail)
+        if capabilities.get("granted.echo", {}).get("status") == "ready" and "hivemind.search" in capabilities:
+            break
+        assert runtime.poll() is None, "Runtime exited before registration:\n" + log_tail()
+        assert time.monotonic() < deadline, (capabilities, log_tail())
+        time.sleep(0.25)
+    assert not {name for name in capabilities if name.startswith("ungranted.")}
+    status, project = call("POST", "/v1/projects", {"slug": "custody-spawn", "name": "Custody spawn", "metadata": {}},
+        key="custody-spawn-project")
+    assert status in (200, 201), project
+    status, task = call("POST", "/v1/tasks", {"project": project["data"]["project_id"], "capability_id": "granted.echo",
+        "capability_digest": capabilities["granted.echo"]["definition_digest"], "input_object_ids": [], "spec": {}},
+        key="custody-spawn-granted")
+    assert status in (200, 201), task
+    task_id = task["data"]["task_id"]
+    deadline = time.monotonic() + 120
+    while True:
+        status, current = call("GET", f"/v1/tasks/{task_id}")
+        assert status == 200, current
+        state = (current.get("data") or current)["state"]
+        if state not in ("queued", "claimed", "running", "pending"):
+            break
+        assert time.monotonic() < deadline, (current, log_tail())
+        time.sleep(0.25)
+    if state != "succeeded":
+        _report_custody_spawn_failure(current, state, log_tail)
+    assert state == "succeeded", (current, log_tail())
