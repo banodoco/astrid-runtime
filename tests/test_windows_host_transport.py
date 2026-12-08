@@ -122,16 +122,25 @@ def test_windows_observer_refuses_native_duplex_pipe():
                                        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
                                        wintypes.DWORD, ctypes.c_void_p]
     kernel.CreateNamedPipeW.restype = wintypes.HANDLE
+    name = r"\\.\pipe\astrid-observer-test-" + uuid.uuid4().hex
     handle = kernel.CreateNamedPipeW(
-        r"\\.\pipe\astrid-observer-test-" + uuid.uuid4().hex,
+        name,
         3 | 0x00080000, 1, 1, 4096, 4096, 0, None,
     )
     assert handle != wintypes.HANDLE(-1).value
     descriptor = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+    client = None
     try:
+        kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                      ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        client = kernel.CreateFileW(name, 0xC0000000, 0, None, 3, 0, None)
+        assert client != wintypes.HANDLE(-1).value
         with pytest.raises(launch.HostLaunchError, match="admitted write pipe"):
             launch._validate_timeline_observer_fd(str(descriptor))
     finally:
+        if client is not None and client != wintypes.HANDLE(-1).value:
+            kernel.CloseHandle(client)
         os.close(descriptor)
 
 
