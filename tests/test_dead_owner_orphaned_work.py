@@ -10,14 +10,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sqlite3
+import tempfile
 import unittest
 from contextlib import closing
+from pathlib import Path
 from unittest.mock import patch
 
 from astrid_runtime.bootstrap import BootstrapError, bootstrap, down, preflight_stop
 from astrid_runtime.task_clear import clear_tasks_offline, offline_clear_owner
 from runtime_protocol.lifecycle import inspect_interruption_state
+from runtime_protocol.service import RuntimeService
 from runtime_protocol.store import RealmStore
 from tests import test_bootstrap
 
@@ -65,6 +69,40 @@ def _orphan_remote_task(realm_root):
             "created_at, updated_at) VALUES ('binding-orphaned', ?, 'run-orphaned', ?, ?, 1, 'astrid-pack-host', "
             "'dead-session', ?, 'vibecomfy.run', 'runpod', 'w2eby8094rguyw', ?, 'claimed', ?, ?)",
             (TASK, ATTEMPT, LEASE, OWNER_EPOCH, json.dumps(resolved), TIMESTAMP, TIMESTAMP))
+
+
+RUNPOD_POLICY = json.dumps({"kind": "runpod", "engine": "comfyui"}, sort_keys=True, separators=(",", ":"))
+
+
+def _orphan_unbound_rented_machine_task(realm_root):
+    """A dead owner's claimed generation whose rented machine was not bound yet.
+
+    The pack host claimed it and was about to acquire a RunPod machine for it
+    (the spec's placement policy), so the Runtime holds no execution binding.
+    """
+    spec = json.dumps({"spec": {"inputs": {"placement_policy": RUNPOD_POLICY}}}, sort_keys=True)
+    digest = hashlib.sha256(spec.encode()).hexdigest()
+    with closing(sqlite3.connect(realm_root / "realm.sqlite3")) as connection, connection:
+        connection.execute(
+            "INSERT INTO projects(id, realm_id, slug, name, metadata_json, created_at, updated_at) "
+            "VALUES ('p', 'configured-realm', 'p', 'P', '{}', ?, ?)", (TIMESTAMP, TIMESTAMP))
+        connection.execute(
+            "INSERT INTO task_specs(digest, body_json, created_at) VALUES (?, ?, ?)", (digest, spec, TIMESTAMP))
+        connection.execute(
+            "INSERT INTO runs(id, project_id, capability, spec_digest, status, created_at, updated_at) "
+            "VALUES ('run-orphaned', 'p', 'vibecomfy.run', ?, 'running', ?, ?)", (digest, TIMESTAMP, TIMESTAMP))
+        connection.execute(
+            "INSERT INTO tasks(id, run_id, capability, spec_digest, status, lease_token, executor_id, attempt, "
+            "created_at, updated_at, lease_expires_at, lease_fence, attempt_id, runtime_epoch) "
+            "VALUES (?, 'run-orphaned', 'vibecomfy.run', ?, 'running', ?, 'astrid-pack-host', 1, ?, ?, ?, 1, ?, ?)",
+            (TASK, digest, LEASE, TIMESTAMP, TIMESTAMP, LEASE_EXPIRED, ATTEMPT, OWNER_EPOCH))
+        connection.execute(
+            "INSERT INTO attempts(id, task_id, lease_id, fence, executor_id, lease_expires_at, settled, runtime_epoch) "
+            "VALUES (?, ?, ?, 1, 'astrid-pack-host', ?, 0, ?)", (ATTEMPT, TASK, LEASE, LEASE_EXPIRED, OWNER_EPOCH))
+        connection.execute(
+            "INSERT INTO reservations(task_id, resource_key, lease_token, created_at, executor_id, fence, "
+            "lease_expires_at, runtime_epoch) VALUES (?, 'gpu', ?, ?, 'astrid-pack-host', 1, ?, ?)",
+            (TASK, LEASE, TIMESTAMP, LEASE_EXPIRED, OWNER_EPOCH))
 
 
 def _blocker_kinds(report):
@@ -150,6 +188,44 @@ class DeadOwnerOrphanedWorkTests(unittest.TestCase):
             self.assertEqual(json.loads(recovered[0])["recovery"], "provider_state_unknown")
         finally:
             store.close()
+
+    def test_boot_holds_dead_owners_unbound_paid_remote_task_instead_of_requeueing(self):
+        root = self._configure()
+        bootstrap(self.paths, self.boundary, self.config)
+        _orphan_unbound_rented_machine_task(root)
+        self.pid = json.loads(self.paths.discovery_path.read_text())["pid"]
+        self.root = root
+        self._kill_owner()
+        down(self.paths, self.boundary)
+        store = RealmStore(self.root, _start_history_verification=False)
+        try:
+            with store._verification_boot_writes():
+                session = store.begin_runtime_session("next-boot")
+            self.assertEqual(session["recovered_task_count"], 1)
+            task = store.get_task(TASK)["task"]
+            # Requeued, the next pack host would rent a new machine with
+            # nobody watching. It is settled visibly and retryable instead.
+            self.assertEqual(task["status"], "failed")
+            self.assertEqual(task["result"]["disposition"], "interrupted")
+            self.assertEqual(task["result"]["error"]["code"], "owner_lost_before_paid_start")
+            self.assertTrue(task["result"]["error"]["retryable"])
+            self.assertIn("tasks retry", task["result"]["error"]["message"])
+            self.assertEqual(task["result"]["paid_remote_start"],
+                             {"signal": "placement_policy", "placement_kind": "runpod"})
+            self.assertEqual(store.conn.execute(
+                "SELECT settled FROM attempts WHERE id=?", (ATTEMPT,)).fetchone()[0], 1)
+            self.assertIsNotNone(store.conn.execute(
+                "SELECT released_at FROM reservations WHERE task_id=?", (TASK,)).fetchone()[0])
+            self.assertEqual(store.conn.execute(
+                "SELECT status FROM runs WHERE id='run-orphaned'").fetchone()[0], "failed")
+            events = [(row[0], json.loads(row[1])) for row in store.conn.execute(
+                "SELECT kind, payload_json FROM events WHERE task_id=? ORDER BY id", (TASK,))]
+            self.assertEqual([kind for kind, _ in events][-2:], ["task.runtime_recovered", "task.failed"])
+            self.assertEqual(events[-2][1]["recovery"], "failed")
+            self.assertEqual(events[-2][1]["recovery_disposition"], "owner_lost_before_paid_start")
+        finally:
+            store.close()
+        self.assertTrue(inspect_interruption_state(self.root)["safe"])
 
     def test_unknown_owner_liveness_keeps_busy_refusal(self):
         self._crash_with_remote_task()
@@ -239,6 +315,124 @@ class DeadOwnerOrphanedWorkTests(unittest.TestCase):
         self.assertEqual(code, 0, printed)
         self.assertEqual(printed[-1]["outcomes"][0]["outcome"], "settled")
         self.assertTrue(inspect_interruption_state(self.root)["safe"])
+
+
+class DeadOwnerPaidRemoteRecoveryTests(unittest.TestCase):
+    """Boot recovery of claimed work whose remote placement was not bound."""
+
+    CAPABILITY = "test.generation"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="paid-remote-recovery-"))
+        self.root = self.tmp / "realm"
+        RealmStore.initialize(self.root).close()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _claimed_by_dying_owner(self, inputs, *, key="paid-remote"):
+        service = RuntimeService(self.root)
+        try:
+            project = service.create_project({"slug": "paid", "name": "Paid"})
+            service.register_executor({"executor_id": "pack-host", "capabilities": [self.CAPABILITY]})
+            admitted = service.create_task({"capability_id": self.CAPABILITY, "project": project["id"],
+                                            "spec": {"inputs": inputs}, "idempotency_key": key})
+            claimed = service.claim_next({"executor_id": "pack-host", "capability_ids": [self.CAPABILITY],
+                                          "runtime_epoch": service.health()["runtime_epoch"]})
+            self.assertEqual(claimed["task_id"], admitted["task"]["id"])
+        finally:
+            service.close()
+        return project["id"], admitted["task"]["id"], claimed
+
+    def _claim(self, service, key):
+        return service.claim_next({"executor_id": "pack-host", "capability_ids": [self.CAPABILITY],
+                                   "runtime_epoch": service.health()["runtime_epoch"]}, idempotency_key=key)
+
+    def test_rented_machine_task_is_held_visible_and_retryable(self):
+        project_id, task_id, old = self._claimed_by_dying_owner({"placement_policy": RUNPOD_POLICY})
+        service = RuntimeService(self.root)
+        try:
+            service.register_executor({"executor_id": "pack-host", "capabilities": [self.CAPABILITY],
+                                       "runtime_epoch": service.health()["runtime_epoch"]})
+            # Nothing is dispatched again on its own.
+            self.assertIsNone(self._claim(service, "after-boot"))
+            task = service.task(task_id)["task"]
+            self.assertEqual(task["status"], "failed")
+            self.assertEqual(task["result"]["error"]["code"], "owner_lost_before_paid_start")
+            self.assertEqual(task["result"]["attempt_id"], old["attempt_id"])
+            # Visible where `tasks show` and `tasks list` read it.
+            shown = service._task_resource(service.task(task_id))
+            self.assertEqual(shown["state"], "failed")
+            self.assertEqual(shown["result"]["error"]["code"], "owner_lost_before_paid_start")
+            listed = {row["task_id"]: row for row in service.list_project_tasks(project_id)["items"]}
+            self.assertEqual(listed[task_id]["result"]["error"]["code"], "owner_lost_before_paid_start")
+            self.assertTrue(inspect_interruption_state(self.root)["safe"])
+
+            # A person can deliberately run it again.
+            retried = service.retry_task(task_id, idempotency_key="retry-paid")
+            self.assertEqual(retried["data"]["state"], "queued")
+            again = self._claim(service, "after-retry")
+            self.assertEqual(again["task_id"], task_id)
+            self.assertNotEqual(again["attempt_id"], old["attempt_id"])
+        finally:
+            service.close()
+
+    def test_free_local_work_is_still_requeued(self):
+        local = json.dumps({"kind": "local", "device": 0}, sort_keys=True, separators=(",", ":"))
+        for key, inputs in (("local-policy", {"placement_policy": local}), ("no-policy", {})):
+            with self.subTest(key):
+                shutil.rmtree(self.root)
+                RealmStore.initialize(self.root).close()
+                _project, task_id, _old = self._claimed_by_dying_owner(inputs, key=key)
+                service = RuntimeService(self.root)
+                try:
+                    task = service.task(task_id)["task"]
+                    self.assertEqual((task["status"], task["waiting_reason"]), ("queued", "runtime_recovery"))
+                    service.register_executor({"executor_id": "pack-host", "capabilities": [self.CAPABILITY],
+                                               "runtime_epoch": service.health()["runtime_epoch"]})
+                    self.assertEqual(self._claim(service, f"{key}-reclaim")["task_id"], task_id)
+                finally:
+                    service.close()
+
+    def test_targeted_remote_task_without_a_bound_machine_is_held(self):
+        target = {"kind": "runpod", "pod_id": "pod-1", "provider_account_ref": "account-1"}
+        service = RuntimeService(self.root)
+        try:
+            task_id = service.create_task({
+                "capability_id": self.CAPABILITY, "spec": {}, "idempotency_key": "targeted",
+                "execution_request": {"schema_version": 1, "target": target, "inputs": []},
+            })["task"]["id"]
+            epoch = service.health()["runtime_epoch"]
+        finally:
+            service.close()
+        # The dead owner's executor held it, but no verified machine was bound
+        # (the binding is still the admitted, prepared selector).
+        with closing(sqlite3.connect(self.root / "realm.sqlite3")) as connection, connection:
+            connection.execute(
+                "UPDATE tasks SET status='running', lease_token='lease-t', executor_id='pack-host', "
+                "attempt=1, lease_fence=1, attempt_id='attempt-t', runtime_epoch=?, lease_expires_at=? WHERE id=?",
+                (epoch + 1, LEASE_EXPIRED, task_id))
+            connection.execute(
+                "INSERT INTO attempts(id, task_id, lease_id, fence, executor_id, lease_expires_at, settled, "
+                "runtime_epoch) VALUES ('attempt-t', ?, 'lease-t', 1, 'pack-host', ?, 0, ?)",
+                (task_id, LEASE_EXPIRED, epoch + 1))
+            self.assertEqual(connection.execute(
+                "SELECT status FROM execution_bindings WHERE task_id=?", (task_id,)).fetchone()[0], "prepared")
+        service = RuntimeService(self.root)
+        try:
+            task = service.task(task_id)["task"]
+            self.assertEqual(task["status"], "failed")
+            self.assertEqual(task["result"]["error"]["code"], "owner_lost_before_paid_start")
+            self.assertEqual(task["result"]["paid_remote_start"],
+                             {"signal": "execution_target", "target_kind": "runpod"})
+            self.assertEqual(service.store.conn.execute(
+                "SELECT settled FROM attempts WHERE id='attempt-t'").fetchone()[0], 1)
+            self.assertEqual(service.store.execution_binding(task_id)["status"], "prepared")
+            retried = service.retry_task(task_id, idempotency_key="retry-targeted")
+            self.assertEqual(retried["data"]["state"], "queued")
+            self.assertEqual(service.store.execution_binding(task_id)["status"], "prepared")
+        finally:
+            service.close()
 
 
 if __name__ == "__main__":

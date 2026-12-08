@@ -50,6 +50,13 @@ settles the task offline as failed (`runtime_owner_lost`, disposition
 `interrupted`), releases its reservations and bindings, and records the
 confirmation in the task's events.
 
+The next boot never requeues a dead owner's claimed task that would start paid
+remote compute before its remote placement was bound: a non-default execution
+target, or a spec `inputs.placement_policy` whose kind is not `local` (a rented
+machine). Such a task fails with `owner_lost_before_paid_start` (disposition
+`interrupted`, retryable) shown in its result, so `tasks show` explains it and
+`tasks retry` runs it again on purpose. Free local work is still requeued.
+
 Local host-only Worker tasks require the owner's retained process handle and
 positive child ACK plus completed wait. Relinquishing a Worker requires naming
 all its outstanding tasks; a refusal reports additional required ids. Interrupted

@@ -474,6 +474,12 @@ MAX_STORAGE_ESTIMATE_BYTES = (1 << 53) - 1
 GENERATION_INTENT_STORAGE_KEY = "__runtime_generation_intent"
 LEGACY_GENERATION_INTENT_STORAGE_KEY = "generation_intent"
 THUMBNAIL_RECIPE_VERSION = 1
+# Boot recovery never re-dispatches a dead owner's claimed work that would
+# start paid remote compute before its remote placement was bound.
+OWNER_LOST_BEFORE_PAID_START = "owner_lost_before_paid_start"
+# Placement-policy kinds the pack host runs on its own machine. Every other
+# kind is a rented machine or a provider target operation.
+LOCAL_PLACEMENT_POLICY_KINDS = frozenset({"local"})
 # Remotion creates a webpack/Chromium workspace in addition to the
 # Runtime-owned materialization and encoded output.
 _REMOTION_RUNTIME_WORKSPACE_BYTES = 128 * 1024 * 1024
@@ -1790,6 +1796,22 @@ class RealmStore:
                     reconciled_attempt_id = self._reconcile_runtime_attempt(
                         task["id"], task["attempt_id"]
                     )
+                    paid_start = (
+                        self._paid_remote_start(task["id"])
+                        if latest["status"] == "running" else None
+                    )
+                    if paid_start is not None:
+                        self._hold_owner_lost_paid_start(
+                            task, paid_start, attempt_id=reconciled_attempt_id,
+                            timestamp=started_at,
+                            recovery={
+                                "previous_runtime_epoch": previous_epoch or None,
+                                "runtime_epoch": epoch,
+                                "previous_boot_id": previous_boot,
+                                "boot_id": boot_id,
+                            },
+                        )
+                        continue
                     if latest["status"] == "cancel_requested":
                         # A cancellation already requested by the owner is
                         # terminal once recovery has safely reconciled its
@@ -1865,6 +1887,88 @@ class RealmStore:
             value["recovered_task_count"] = int(value["recovered_task_count"])
             value["runtime_epoch"] = int(value["runtime_epoch"])
             return value
+
+    def _paid_remote_start(self, task_id):
+        """Name what makes an unbound claimed task start paid remote compute.
+
+        Only facts the Runtime already stores are read: the task's effective
+        execution target (a non-default target is remote custody: a RunPod
+        pod, a machine or a profile), and the immutable spec's
+        ``inputs.placement_policy``, with which the pack host rents a machine
+        for every kind except ``local``. Returns ``None`` for local work.
+        """
+        try:
+            target = self.effective_execution_target(task_id)
+        except (ValidationError, ValueError, TypeError):
+            target = None
+        if isinstance(target, dict) and target.get("kind") not in (None, "default"):
+            return {"signal": "execution_target", "target_kind": str(target["kind"])}
+        row = self.conn.execute("SELECT spec_digest FROM tasks WHERE id=?", (str(task_id),)).fetchone()
+        try:
+            spec = self._spec(row) if row is not None else {}
+        except (ValidationError, ValueError, TypeError):
+            return None
+        inner = spec.get("spec") if isinstance(spec, dict) and isinstance(spec.get("spec"), dict) else spec
+        inputs = inner.get("inputs") if isinstance(inner, dict) else None
+        policy = inputs.get("placement_policy") if isinstance(inputs, dict) else None
+        if isinstance(policy, str):
+            try:
+                policy = json.loads(policy)
+            except ValueError:
+                return None
+        kind = policy.get("kind") if isinstance(policy, dict) else None
+        if isinstance(kind, str) and kind and kind not in LOCAL_PLACEMENT_POLICY_KINDS:
+            return {"signal": "placement_policy", "placement_kind": kind}
+        return None
+
+    def _hold_owner_lost_paid_start(self, task, paid_start, *, attempt_id, timestamp, recovery):
+        """Fail, rather than requeue, a dead owner's unbound paid remote task.
+
+        Requeued, the next executor would claim it and rent remote compute
+        with nobody watching. Its attempt is already reconciled by the caller;
+        reservations are released and the binding returns to its admitted
+        selector, so ``tasks retry`` can run it again deliberately.
+        """
+        kind = paid_start.get("target_kind") or paid_start.get("placement_kind")
+        message = (
+            "The Astrid Runtime stopped before this task's remote placement "
+            f"({kind}) was bound. It was not restarted automatically, so it cannot "
+            "rent paid remote compute with nobody watching. Check for a remote "
+            "machine still running, then run it again with `tasks retry`."
+        )
+        error = {"code": OWNER_LOST_BEFORE_PAID_START, "message": message, "retryable": True}
+        result = {
+            "status": "failed", "outputs": [], "disposition": "interrupted",
+            "attempt_id": attempt_id, "attempted": attempt_id is not None,
+            "error": error, "paid_remote_start": dict(paid_start),
+        }
+        self.conn.execute(
+            "UPDATE tasks SET status='failed', result_json=?, executor_id=NULL, lease_token=NULL, "
+            "lease_expires_at=NULL, attempt_id=NULL, waiting_reason=NULL, updated_at=? "
+            "WHERE id=? AND status='running'",
+            (canonical_json(result), timestamp, task["id"]),
+        )
+        self.conn.execute(
+            "UPDATE runs SET status='failed', updated_at=? WHERE id=? "
+            "AND status NOT IN ('completed', 'failed', 'cancelled')",
+            (timestamp, task["run_id"]),
+        )
+        self._release_reservations(task["id"], task["lease_token"])
+        self.reset_execution_attempt(task["id"], runtime_epoch=recovery["runtime_epoch"])
+        self._append_event(
+            task["run_id"], task["id"], "task.runtime_recovered",
+            {
+                **recovery,
+                "stale_fence": int(task["lease_fence"] or 0),
+                "attempt": int(task["attempt"] or 0),
+                "attempt_id": attempt_id,
+                "recovery": "failed",
+                "recovery_disposition": OWNER_LOST_BEFORE_PAID_START,
+                "paid_remote_start": dict(paid_start),
+            },
+        )
+        self._append_event(task["run_id"], task["id"], "task.failed", {"error": error, "result": result})
+        self._refresh_continuations_for_predecessor(task["id"])
 
     def runtime_lifecycle(self):
         with self._mutex:
