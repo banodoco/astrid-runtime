@@ -3498,6 +3498,7 @@
             "provenance": {
               "$ref": "#/$defs/OpenMap"
             },
+            "role": false,
             "shot_id": {
               "minLength": 1,
               "type": "string"
@@ -3508,6 +3509,9 @@
             },
             "source_offset": {},
             "speed": {},
+            "status": {
+              "$ref": "timeline-config.schema.json#/definitions/TimelineStatus"
+            },
             "track": {
               "minLength": 1,
               "type": "string"
