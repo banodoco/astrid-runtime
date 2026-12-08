@@ -896,13 +896,15 @@ class WorkspaceClient:
                              headers={"Content-Type": "application/json", "Idempotency-Key": key})[2]
         return GrantRecord.from_json(self._json(body))
 
-    def get_user_app_state(self, key: str) -> AppStateResource:
-        return AppStateResource.from_json(self._json(self._request("GET", f"/v1/app-state/user/{_path_part(key)}")[2]), key)
+    def get_user_app_state(self, key: str, *, expected_authority: Mapping[str, str] | None = None) -> AppStateResource:
+        query = (f"?expected_authority={_path_part(json.dumps(dict(expected_authority), separators=(',', ':'), sort_keys=True))}"
+                 if expected_authority is not None else "")
+        return AppStateResource.from_json(self._json(self._request("GET", f"/v1/app-state/user/{_path_part(key)}" + query)[2]), key)
 
     def update_user_app_state(self, key: str, content: Mapping[str, Any], expected_version: int, idempotency_key: str, *,
                               expected_authority: Mapping[str, str] | None = None) -> AppStateResource:
-        if key.startswith("ext.") != (expected_authority is not None):
-            raise ValueError("expected_authority is required for extension app-state and forbidden otherwise")
+        if key.startswith("ext.") and expected_authority is None:
+            raise ValueError("expected_authority is required for extension app-state")
         payload = {"content": content, "expected_version": expected_version}
         if expected_authority is not None:
             payload["expected_authority"] = dict(expected_authority)

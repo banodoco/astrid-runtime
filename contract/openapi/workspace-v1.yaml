@@ -179,13 +179,14 @@ paths:
   /v1/app-state/user/{key}:
     get:
       operationId: getUserAppState
-      description: Read one actor-owned app-state record, a small JSON object an application keeps for its own use (for example a first-run flag). Ownership comes exclusively from bearer identity. Absent state returns null content and version zero without writing.
-      parameters: [ { $ref: '#/components/parameters/AppStateKey' } ]
+      description: Read one actor-owned app-state record, a small JSON object an application keeps for its own use (for example a first-run flag). Ownership comes exclusively from bearer identity. Absent state returns null content and version zero without writing. Optional expected_authority binds the read to the previously verified actor, realm, Runtime instance and boot; a mismatch returns 409 with details.reason app_state_authority_mismatch before lookup. Omission retains ordinary authenticated read semantics.
+      parameters: [ { $ref: '#/components/parameters/AppStateKey' }, { name: expected_authority, in: query, required: false, description: JSON-encoded frozen verified actor/realm/instance/boot identity (same shape as the mutation field)., schema: { type: string } } ]
       responses:
         '200': { description: App-state resource, content: { application/json: { schema: { $ref: '#/components/schemas/AppStateResource' } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
     put:
       operationId: updateUserAppState
-      description: Write one app-state record with compare-and-swap (expected_version 0 creates) and durable idempotency. Content must be a JSON object of at most 16384 bytes once canonicalized. Ownership comes exclusively from bearer identity. Keys beginning with ext. require expected_authority (the previously verified actor, realm, Runtime instance and Runtime boot session); all other keys forbid that field. A mismatched live authority returns 409 with details.reason app_state_authority_mismatch before replay or mutation, distinct from a version conflict.
+      description: Write one app-state record with compare-and-swap (expected_version 0 creates) and durable idempotency. Content must be a JSON object of at most 16384 bytes once canonicalized. Ownership comes exclusively from bearer identity. Keys beginning with ext. require expected_authority (the previously verified actor, realm, Runtime instance and Runtime boot session); the field is optional for other keys. A mismatched live authority returns 409 with details.reason app_state_authority_mismatch before replay or mutation, distinct from a version conflict. Omitting the optional condition retains ordinary authenticated write semantics.
       parameters: [ { $ref: '#/components/parameters/AppStateKey' }, { $ref: '#/components/parameters/IdempotencyKey' } ]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/UpdateAppState' } } } }
       responses:
@@ -1609,7 +1610,7 @@ components:
         content: { type: object }
         expected_version: { type: integer, minimum: 0 }
         expected_authority:
-          description: Required for ext.* keys and forbidden otherwise; exact frozen verified owner and Runtime boot, not a credential or ownership selector.
+          description: Required for ext.* keys and optional otherwise; exact frozen verified owner and Runtime boot, not a credential or ownership selector.
           type: object
           additionalProperties: false
           required: [actor_id, realm_id, runtime_instance_id, runtime_session_id]

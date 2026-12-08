@@ -991,10 +991,27 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             raise NotFoundError("grant route not found")
         if len(path) == 4 and path[:3] == ["v1", "app-state", "user"] and method in ("GET", "PUT"):
             identity = self._identity("projects:read" if method == "GET" else "projects:write")
+            if method == "GET":
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                if set(query) - {"expected_authority"}:
+                    raise ProtocolError("app-state reads accept only expected_authority")
+                expected_authority = None
+                if "expected_authority" in query:
+                    values = query["expected_authority"]
+                    if len(values) != 1:
+                        raise ProtocolError("expected_authority query parameter must occur once")
+                    try:
+                        expected_authority = json.loads(values[0], object_pairs_hook=_reject_duplicate_json_keys,
+                                                        parse_constant=_reject_non_finite_json)
+                    except (ValueError, json.JSONDecodeError) as exc:
+                        raise ProtocolError("expected_authority must be a JSON object") from exc
+                    if not isinstance(expected_authority, dict):
+                        raise ProtocolError("expected_authority must be a JSON object")
+                return self._send(200, self.runtime.get_app_state(
+                    path[3], identity=identity, expected_authority=expected_authority, _listener=self.server,
+                ))
             if urlsplit(self.path).query:
                 raise ProtocolError("app-state accepts no query parameters")
-            if method == "GET":
-                return self._send(200, self.runtime.get_app_state(path[3], identity=identity))
             if path[3].startswith("ext."):
                 body = self._strict_json_body("extension app-state mutation")
                 if set(body) != {"content", "expected_version", "expected_authority"}:
@@ -1003,10 +1020,15 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                     path[3], body["content"], body["expected_version"], self._idempotency_key(),
                     identity=identity, expected_authority=body["expected_authority"], _listener=self.server,
                 ))
-            body = self._project_mutation_body()
-            if set(body) != {"content", "expected_version"}:
-                raise ProtocolError("app-state requires only content and expected_version")
-            return self._send(200, self.runtime.update_app_state(path[3], body["content"], body["expected_version"], self._idempotency_key(), identity=identity))
+            body = self._strict_json_body("app-state mutation")
+            if not {"content", "expected_version"} <= set(body) or set(body) - {"content", "expected_version", "expected_authority"}:
+                raise ProtocolError("app-state requires content and expected_version with optional expected_authority")
+            if "expected_authority" in body and not isinstance(body["expected_authority"], dict):
+                raise ProtocolError("expected_authority must be a JSON object")
+            return self._send(200, self.runtime.update_app_state(
+                path[3], body["content"], body["expected_version"], self._idempotency_key(),
+                identity=identity, expected_authority=body.get("expected_authority"), _listener=self.server,
+            ))
         if path == ["v1", "projects", "selection"] and method in ("GET", "PUT", "DELETE"):
             identity = self._identity("projects:read" if method == "GET" else "projects:write")
             if method == "GET":

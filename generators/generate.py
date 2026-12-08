@@ -280,11 +280,12 @@ def render_typescript_client() -> str:
     if (v.scope !== "user" || typeof v.actor_id !== "string" || !v.actor_id || v.key !== key || !(content === null || (typeof content === "object" && !Array.isArray(content))) || !Number.isInteger(v.version) || (v.version as number) < 0 || (content === null) !== (v.version === 0) || [v.created_at, v.updated_at].some(item => item !== null && typeof item !== "string")) throw new Error("invalid app-state resource ownership, content or version");
     return v as unknown as AppStateResource;
   }
-  async getUserAppState(key: string): Promise<AppStateResource> {
-    return this.appStateResource(this.json((await this.request("GET", `/v1/app-state/user/${encodeURIComponent(key)}`)).body), key);
+  async getUserAppState(key: string, expectedAuthority?: AppStateAuthority): Promise<AppStateResource> {
+    const query = expectedAuthority === undefined ? "" : "?expected_authority=" + encodeURIComponent(JSON.stringify(expectedAuthority));
+    return this.appStateResource(this.json((await this.request("GET", `/v1/app-state/user/${encodeURIComponent(key)}` + query)).body), key);
   }
   async updateUserAppState(key: string, content: Record<string, unknown>, expectedVersion: number, idempotencyKey: string, expectedAuthority?: AppStateAuthority): Promise<AppStateResource> {
-    if (key.startsWith("ext.") !== (expectedAuthority !== undefined)) throw new Error("expected_authority is required for extension app-state and forbidden otherwise");
+    if (key.startsWith("ext.") && expectedAuthority === undefined) throw new Error("expected_authority is required for extension app-state");
     const value = this.json<Record<string, unknown>>((await this.request("PUT", `/v1/app-state/user/${encodeURIComponent(key)}`, new TextEncoder().encode(JSON.stringify({ content, expected_version: expectedVersion, ...(expectedAuthority === undefined ? {} : { expected_authority: expectedAuthority }) })), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey })).body);
     if (!value || typeof value !== "object" || !("data" in value) || value.receipt !== null) throw new Error("invalid app-state mutation: data and null receipt are required");
     return this.appStateResource(value.data, key);
@@ -296,8 +297,13 @@ def render_typescript_client() -> str:
             raise SystemExit("TypeScript client is missing the handshake insertion point")
         source = source.replace(anchor, app_state_methods + anchor, 1)
     else:
-        # Replace just the existing PUT method. Other operations (including
+        # Replace the existing GET and PUT methods. Other operations (including
         # grants projected immediately before app-state) retain their positions.
+        read = app_state_methods[app_state_methods.index("  async getUserAppState("):app_state_methods.index("  async updateUserAppState(")]
+        source, count = re.subn(r"(?ms)^  async getUserAppState\(.*?^  }\n",
+                                lambda _match: read, source)
+        if count != 1:
+            raise SystemExit("TypeScript app-state read projection is missing or ambiguous")
         mutation = app_state_methods[app_state_methods.index("  async updateUserAppState("):]
         source, count = re.subn(r"(?ms)^  async updateUserAppState\(.*?^  }\n",
                                 lambda _match: mutation, source)

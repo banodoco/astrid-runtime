@@ -5088,10 +5088,12 @@ class RuntimeService:
             "updated_at": row["updated_at"] if row else None,
         }
 
-    def get_app_state(self, key, *, identity):
+    def get_app_state(self, key, *, identity, expected_authority=None, _listener=None):
         # Absent state reads as version zero and writes nothing.
         with self.store._mutex:
             actor = self._app_state_target(key, identity)
+            if expected_authority is not None:
+                self._assert_app_state_authority(actor, expected_authority, _listener)
             row = self.store.conn.execute("SELECT * FROM user_app_state WHERE actor_id=? AND key=?", (actor, key)).fetchone()
             return self._app_state_resource(key, actor, row)
 
@@ -5129,10 +5131,8 @@ class RuntimeService:
         actor = self._app_state_target(key, identity)
         if key.startswith(self.GRANT_KEY_PREFIX):
             raise ValidationError("app-state keys starting with 'grants.' belong to the grant ledger")
-        if key.startswith("ext."):
+        if key.startswith("ext.") or expected_authority is not None:
             self._assert_app_state_authority(actor, expected_authority, _listener)
-        elif expected_authority is not None:
-            raise ValidationError("expected_authority is only for extension app-state")
         require_idempotency_key(idempotency_key)
         if not isinstance(content, dict):
             raise ValidationError("app-state content must be a JSON object")
