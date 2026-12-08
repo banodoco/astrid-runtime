@@ -30,11 +30,11 @@ def availability():
 
 
 def test_self_task_info_availability():
-    if sys.platform != "darwin":
-        import pytest
-        pytest.skip("macOS-only diagnostic")
     category = availability()
     print("task_info_availability: " + category)
+    if sys.platform != "darwin":
+        assert category == "not_macos"
+        return
     assert category in ("available", "unavailable"), "macOS probe did not complete"
 
 
