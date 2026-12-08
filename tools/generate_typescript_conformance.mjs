@@ -361,8 +361,8 @@ export class WorkspaceClient {
   async getProjectTimelineRevision(projectId: string, timelineId: string, revision: string): Promise<Record<string, unknown>> {
     return this.json<Record<string, unknown>>((await this.call("getProjectTimelineRevision", "GET", "/v1/projects/" + encodeURIComponent(projectId) + "/timelines/" + encodeURIComponent(timelineId) + "/revisions/" + encodeURIComponent(revision))).body);
   }
-  async listDocuments(projectId: string, cursor?: string, limit = 50, kind?: string): Promise<{ items: Record<string, unknown>[]; next_cursor: string | null }> {
-    const query = "?limit=" + limit + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "") + (kind !== undefined ? "&kind=" + encodeURIComponent(kind) : "");
+  async listDocuments(projectId: string, cursor?: string, limit = 50, kind?: string, expectedAuthority?: Record<string, string>): Promise<{ items: Record<string, unknown>[]; next_cursor: string | null }> {
+    const query = "?limit=" + limit + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "") + (kind !== undefined ? "&kind=" + encodeURIComponent(kind) : "") + (expectedAuthority !== undefined ? "&expected_authority=" + encodeURIComponent(JSON.stringify(expectedAuthority)) : "");
     return this.page<Record<string, unknown>>((await this.call("listDocuments", "GET", "/v1/projects/" + encodeURIComponent(projectId) + "/documents" + query)).body);
   }
   async getProjectTimeline(projectId: string, timelineId: string): Promise<Record<string, unknown>> {

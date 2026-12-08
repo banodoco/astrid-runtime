@@ -345,7 +345,7 @@ def validate_typescript_client(manifest_path: Path = MANIFEST) -> None:
             + (f"; extra={extra}" if extra else "")
         )
     required_fragments = (
-        "async listDocuments(projectId: string, cursor?: string, limit = 50, kind?: string)",
+        "async listDocuments(projectId: string, cursor?: string, limit = 50, kind?: string, expectedAuthority?: AppStateAuthority)",
         "kind=${encodeURIComponent(kind)}",
         'async listEvents(cursor?: string, limit = 50, aggregateId?: string, from?: "latest")',
         "from=${encodeURIComponent(from)}",

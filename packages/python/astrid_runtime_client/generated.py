@@ -17,7 +17,7 @@ from .timeline_commit_types import CommitAcceptedMutation, CommitPreviewResponse
 
 PROTOCOL = "workspace.v1"
 _UNSET = object()
-SCHEMA_DIGEST = "sha256:3daef774bab52607b7df2c999223ba56e2161b6a8f5c9863c963535e434aacfd"
+SCHEMA_DIGEST = "sha256:630310251bd254a1539d0ce9845e3945c346eb212fd3b2f30192f12a935e0f8e"
 OPERATIONS = ('health', 'handshake', 'getRealm', 'doctor', 'createBackup', 'restoreBackup', 'exportRealm', 'tombstoneRealm', 'recoverRealm', 'purgeRealm', 'listProjects', 'createProject', 'getProject', 'updateProject', 'currentProject', 'selectProject', 'clearProjectSelection', 'getPreferences', 'updatePreferences', 'listGrants', 'getGrantStatus', 'approveGrant', 'revokeGrant', 'reapproveGrant', 'getUserAppState', 'updateUserAppState', 'listDocuments', 'createDocument', 'getDocument', 'updateDocument', 'listProjectObjects', 'ingestProjectObject', 'importProjectMedia', 'getProjectMediaImport', 'listProjectTasks', 'listManagedOutputs', 'getManagedOutput', 'adoptManagedOutput', 'getProjectObjectLocation', 'exportManagedOutput', 'updateManagedOutputLifecycle', 'listProjectRuns', 'createTimeline', 'listTimelines', 'getProjectTimeline', 'renameTimeline', 'importTimeline', 'inspectTimeline', 'createTimelineView', 'commitTimeline', 'listTimelineCommits', 'getProjectMediaSelection', 'getProjectVerifiedMedia', 'getProjectVerifiedDocumentObject', 'getProjectVerifiedDocument', 'listProjectParentCompositionRevisions', 'publishParentComposition', 'replaceParentCompositionMedia', 'getProjectParentCompositionRevision', 'restoreProjectParentCompositionRevision', 'createTimelineDocument', 'getProjectShotRevision', 'getProjectTimelineRevision', 'listTimelineHistory', 'replaceTimelineClip', 'diffTimeline', 'archiveTimeline', 'recoverTimeline', 'getShot', 'createProjectShot', 'listProjectShots', 'getProjectShot', 'updateProjectShot', 'archiveProjectShot', 'recoverProjectShot', 'addShotItem', 'removeShotItem', 'promoteProjectShotCandidate', 'reorderShotItems', 'listProjectShotTextBindings', 'setProjectShotTextBinding', 'getProjectShotTextBinding', 'setProjectShotTextBindingById', 'rebindProjectShotTextBinding', 'createProjectReference', 'listProjectReferences', 'getProjectReference', 'updateProjectReference', 'archiveProjectReference', 'recoverProjectReference', 'associateReference', 'setPrimaryReference', 'linkReferences', 'getReference', 'listMediaRelations', 'createMediaRelation', 'getSourceFrameThumbnail', 'ensureSourceFrameThumbnail', 'ingestObject', 'getObject', 'headObject', 'admitTask', 'claimTask', 'claimDelegatedChild', 'admitDelegatedTask', 'getTask', 'cancelTask', 'retryTask', 'recoverTaskPlacement', 'recordRemoteActivation', 'controlRemoteCredential', 'revokeRemoteActivation', 'getRun', 'cancelRun', 'retryRun', 'listRunEvents', 'listEvents', 'registerExecutor', 'getExecutor', 'getTaskSettlement', 'confirmTaskStopped', 'abandonTask', 'getLocalWorkerGeneration', 'startLocalWorker', 'relinquishLocalWorker', 'listCapabilities', 'registerCapability', 'listGenerations', 'createGeneration', 'getGeneration', 'listVariants', 'createVariant', 'markGenerationVariantsViewed', 'getVariant', 'attachVariantThumbnail', 'markVariantViewed', 'settleAttempt', 'publishRecoverableSnapshot', 'issueChildAuthority', 'prepareReboot', 'checkpointAttempt', 'publishTimelineRender', 'failAttempt', 'heartbeatAttempt', 'requestReboot', 'resumeAttempt')
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -910,21 +910,29 @@ class WorkspaceClient:
             raise ApiError(0, "invalid_response", "app-state mutation requires data and null receipt")
         return AppStateResource.from_json(value["data"], key)
 
-    def create_document(self, project_id: str, document_id: str, kind: str, content: Any, *, idempotency_key: str) -> MutationResult:
+    def create_document(self, project_id: str, document_id: str, kind: str, content: Any, *, idempotency_key: str,
+                        expected_authority: Mapping[str, str] | None = None) -> MutationResult:
         payload = {"document_id": document_id, "kind": kind, "content": content}
+        if expected_authority is not None:
+            payload["expected_authority"] = dict(expected_authority)
         return self._mutation_json(self._request("POST", f"/v1/projects/{_path_part(project_id)}/documents", body=json.dumps(payload, separators=(",", ":")).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key}, expected=(200, 201))[2])
 
-    def list_documents(self, project_id: str, *, cursor: str | None = None, limit: int = 50, kind: str | None = None) -> tuple[list[ProjectDocument], str | None]:
-        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "") + (f"&kind={_path_part(kind)}" if kind is not None else "")
+    def list_documents(self, project_id: str, *, cursor: str | None = None, limit: int = 50, kind: str | None = None,
+                       expected_authority: Mapping[str, str] | None = None) -> tuple[list[ProjectDocument], str | None]:
+        query = (f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "") + (f"&kind={_path_part(kind)}" if kind is not None else "")
+                 + (f"&expected_authority={_path_part(json.dumps(dict(expected_authority), separators=(',', ':'), sort_keys=True))}" if expected_authority is not None else ""))
         value = self._json(self._request("GET", f"/v1/projects/{_path_part(project_id)}/documents" + query)[2])
         items, next_cursor = self._page(value)
         return [ProjectDocument.from_json(item) for item in items], next_cursor
 
-    def get_document(self, project_id: str, document_id: str) -> ProjectDocument:
-        return ProjectDocument.from_json(self._json(self._request("GET", f"/v1/projects/{_path_part(project_id)}/documents/{_path_part(document_id)}")[2]))
+    def get_document(self, project_id: str, document_id: str, *, expected_authority: Mapping[str, str] | None = None) -> ProjectDocument:
+        query = (f"?expected_authority={_path_part(json.dumps(dict(expected_authority), separators=(',', ':'), sort_keys=True))}" if expected_authority is not None else "")
+        return ProjectDocument.from_json(self._json(self._request("GET", f"/v1/projects/{_path_part(project_id)}/documents/{_path_part(document_id)}" + query)[2]))
 
-    def update_document(self, project_id: str, document_id: str, *, expected_version: int, idempotency_key: str, content: Any = _UNSET, kind: str | None = None) -> MutationResult:
+    def update_document(self, project_id: str, document_id: str, *, expected_version: int, idempotency_key: str, content: Any = _UNSET, kind: str | None = None,
+                        expected_authority: Mapping[str, str] | None = None) -> MutationResult:
         payload: dict[str, Any] = {"expected_version": expected_version}
+        if expected_authority is not None: payload["expected_authority"] = dict(expected_authority)
         if content is not _UNSET: payload["content"] = content
         if kind is not None: payload["kind"] = kind
         return self._mutation_json(self._request("PATCH", f"/v1/projects/{_path_part(project_id)}/documents/{_path_part(document_id)}", body=json.dumps(payload, separators=(",", ":")).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key})[2])
