@@ -1,4 +1,4 @@
-# Counted Windows run 1; combined Agent revision authorized by ruling 7513958272.
+# Draft after run 1: setup corrections only; await Runtime candidate ruling before dispatch.
 # 38-10W proof overlay only; never land this workflow or its Agent fixture pin.
 name: CI
 on:
@@ -46,23 +46,20 @@ jobs:
           revision="$(python "$GITHUB_WORKSPACE/../astrid-agent/scripts/vibecomfy_pin.py")"
           [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
-      - name: Check out VibeComfy at the pinned engine revision
-        if: runner.os == 'Linux' || runner.os == 'Windows'
-        uses: actions/checkout@v4
-        with:
-          repository: banodoco/VibeComfy
-          ref: ${{ steps.host-spawn-vibecomfy-pin.outputs.revision }}
-          path: vibecomfy-checkout
-          persist-credentials: false
-      - name: Install VibeComfy into the measured Python environment
+      - name: Install pinned VibeComfy from outside the source worktrees
         if: runner.os == 'Linux' || runner.os == 'Windows'
         shell: bash
         env:
           VIBECOMFY_REVISION: ${{ steps.host-spawn-vibecomfy-pin.outputs.revision }}
         run: |
-          test "$(git -C vibecomfy-checkout rev-parse HEAD)" = "$VIBECOMFY_REVISION"
+          engine_dir="$RUNNER_TEMP/38-10W-vibecomfy-checkout"
+          git init --quiet "$engine_dir"
+          git -C "$engine_dir" remote add origin https://github.com/banodoco/VibeComfy
+          git -C "$engine_dir" fetch --depth=1 origin "$VIBECOMFY_REVISION"
+          git -C "$engine_dir" checkout --detach --quiet FETCH_HEAD
+          test "$(git -C "$engine_dir" rev-parse HEAD)" = "$VIBECOMFY_REVISION"
           echo "VibeComfy: $VIBECOMFY_REVISION"
-          python -m pip install --disable-pip-version-check --no-input --no-deps ./vibecomfy-checkout
+          python -m pip install --disable-pip-version-check --no-input --no-deps "$engine_dir"
       - name: Record exact installed pair
         id: installed-pair
         shell: bash
@@ -73,9 +70,13 @@ jobs:
           echo "Agent installed: $(git -C "$GITHUB_WORKSPACE/../astrid-agent" rev-parse HEAD)"
           python -I -c "import sys,runtime_protocol,astrid,astrid.core.execution.generic_host as host; print('Installed interpreter:', sys.executable); print('Installed Runtime:', runtime_protocol.__file__); print('Installed Agent:', host.__file__)"
       - name: Native Windows provider, transport and original installed host controls
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+          PYTEST_ADDOPTS: ''
+          PYTEST_PLUGINS: ''
         shell: bash
         run: |
-          python -m pytest -q -rA -m "" --junitxml="$RUNNER_TEMP/38-10W-runtime.xml" \
+          python -m pytest -p pytest_timeout -o timeout=600 -vv -rA -m "" --junitxml="$RUNNER_TEMP/38-10W-runtime.xml" \
             tests/test_process_binding_provider.py \
             tests/test_platform_signaling.py \
             tests/test_windows_runtime_launch.py \
