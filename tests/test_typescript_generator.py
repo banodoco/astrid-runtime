@@ -174,3 +174,11 @@ async function check(path) {
 """
     subprocess.run(["node", "-e", script, str(output / "packages/typescript/src/generated.js"),
                     str(output / "conformance/typescript/generated.js")], check=True)
+
+
+def test_typescript_list_generations_forwards_expected_authority():
+    """S35-2dB: listGenerations keeps its filters and carries the receiving authority."""
+    source = (Path(__file__).parents[1] / "packages/typescript/src/generated.ts").read_text(encoding="utf-8")
+    line = next(item for item in source.splitlines() if item.startswith("  async listGenerations("))
+    assert 'filters: { kind?: string; model?: string; target?: string; tag?: string } = {}, expectedAuthority?: AppStateAuthority' in line
+    assert 'query.set("expected_authority", JSON.stringify(expectedAuthority))' in line
