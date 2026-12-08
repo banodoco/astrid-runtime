@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from . import platform, store as runtime_store
 
-from .cas import ContentAddressedStore, StagedObject, DEFAULT_MAX_OBJECT_BYTES, file_identity
+from .cas import ContentAddressedStore, StagedObject, DEFAULT_MAX_OBJECT_BYTES, MEDIA_DEMUXERS, MEDIA_PROBE_ARGS, file_identity
 from .canonical_schema import generation_tag_expression
 from .backup import create_backup, restore_backup, structured_export
 from .store import (
@@ -6139,21 +6139,11 @@ class RuntimeService:
     @staticmethod
     def _validate_media_file(staged, media_type):
         """Bounded local decode check; forced demuxers cannot open playlists/URLs."""
-        demuxers = {
-            "image/png": "png_pipe", "image/jpeg": "jpeg_pipe", "image/webp": "webp_pipe",
-            "image/gif": "gif", "image/bmp": "bmp_pipe", "image/tiff": "tiff_pipe",
-            "image/avif": "mov", "video/mp4": "mov", "video/quicktime": "mov",
-            "video/webm": "matroska", "video/x-matroska": "matroska", "video/x-msvideo": "avi",
-            "video/mpeg": "mpeg", "video/mp2t": "mpegts", "audio/wav": "wav",
-            "audio/x-wav": "wav", "audio/mpeg": "mp3", "audio/ogg": "ogg",
-            "audio/flac": "flac", "audio/aac": "aac", "audio/mp4": "mov", "audio/webm": "matroska",
-        }
         normalized = media_type.lower().split(";", 1)[0].strip()
-        demuxer = demuxers.get(normalized)
+        demuxer = MEDIA_DEMUXERS.get(normalized)
         if demuxer is None:
             raise ValidationError("media import type has no supported local decoder")
-        common = ["-v", "error", "-max_alloc", "67108864", "-protocol_whitelist", "file,pipe",
-                  "-probesize", "8388608", "-analyzeduration", "5000000", "-f", demuxer]
+        common = [*MEDIA_PROBE_ARGS, "-f", demuxer]
         try:
             kind = "audio" if normalized.startswith("audio/") else "video"
             probe = subprocess.run(["ffprobe", *common, "-select_streams", "a:0" if kind == "audio" else "v:0", "-show_entries",

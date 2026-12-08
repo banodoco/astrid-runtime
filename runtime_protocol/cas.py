@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 from .dirfd import filesystem as os
 import stat
+import subprocess
 import uuid
 import wave
 from dataclasses import dataclass
@@ -14,6 +16,27 @@ from .errors import ConflictError, NotFoundError, ValidationError
 
 IO_CHUNK_BYTES = 1024 * 1024
 DEFAULT_MAX_OBJECT_BYTES = 5 * 1024 ** 3
+MEDIA_PROBE_TIMEOUT_SECONDS = 30
+# Forced local demuxers: a probe can never open a playlist or a URL named inside the bytes.
+MEDIA_DEMUXERS = {
+    "image/png": "png_pipe", "image/jpeg": "jpeg_pipe", "image/webp": "webp_pipe",
+    "image/gif": "gif", "image/bmp": "bmp_pipe", "image/tiff": "tiff_pipe",
+    "image/avif": "mov", "video/mp4": "mov", "video/quicktime": "mov",
+    "video/webm": "matroska", "video/x-matroska": "matroska", "video/x-msvideo": "avi",
+    "video/mpeg": "mpeg", "video/mp2t": "mpegts", "audio/wav": "wav",
+    "audio/x-wav": "wav", "audio/mpeg": "mp3", "audio/ogg": "ogg",
+    "audio/flac": "flac", "audio/aac": "aac", "audio/mp4": "mov", "audio/webm": "matroska",
+}
+MEDIA_PROBE_ARGS = ("-v", "error", "-max_alloc", "67108864", "-protocol_whitelist", "file,pipe",
+                    "-probesize", "8388608", "-analyzeduration", "5000000")
+
+
+def _positive_seconds(value):
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
 
 
 def file_identity(value):
@@ -155,6 +178,44 @@ class ContentAddressedStore:
             if duration is None or not math.isfinite(duration) or duration <= 0:
                 return None
             return duration
+
+    def media_duration(self, digest, size, media_type):
+        """The intrinsic duration of a verified audio/video object, or ``None`` when unreadable.
+
+        WAV is read from its header (as speech settlement does); other containers are
+        probed with a forced local demuxer. The container's duration is preferred, then
+        the first audio/video stream's, as a client probe of the same file reports it.
+        """
+        normalized = str(media_type or "").lower().split(";", 1)[0].strip()
+        if normalized in {"audio/wav", "audio/x-wav"}:
+            return self.wav_duration(digest, size)
+        demuxer = MEDIA_DEMUXERS.get(normalized)
+        if demuxer is None or not normalized.startswith(("video/", "audio/")):
+            return None
+        path = self.path_for(digest)
+        with self.open(digest) as stream:
+            initial = self._verify_open_stream(stream, digest, size)
+            try:
+                probe = subprocess.run(
+                    ["ffprobe", *MEDIA_PROBE_ARGS, "-f", demuxer, "-show_entries",
+                     "stream=codec_type,duration:format=duration", "-of", "json", str(path)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    timeout=MEDIA_PROBE_TIMEOUT_SECONDS, check=True,
+                )
+                info = json.loads(probe.stdout)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                info = None
+            final = os.fstat(stream.fileno())
+            if file_identity(initial) != file_identity(final) or file_identity(path.stat()) != file_identity(final):
+                raise ConflictError("CAS object changed during media inspection")
+        if not isinstance(info, dict):
+            return None
+        duration = _positive_seconds((info.get("format") or {}).get("duration"))
+        if duration is None:
+            duration = next((seconds for item in info.get("streams") or [] if isinstance(item, dict)
+                             and item.get("codec_type") in {"video", "audio"}
+                             and (seconds := _positive_seconds(item.get("duration"))) is not None), None)
+        return duration
 
     def publish(self, staged, *, existing_identity=None):
         """No-replace, same-filesystem publication. Caller owns publication journal."""

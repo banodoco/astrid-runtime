@@ -914,3 +914,89 @@ def test_speech_settlement_verified_media_is_exact_over_authenticated_http(tmp_p
             daemon.stop()
         elif service is not None:
             service.close()
+
+
+def _video_effect(project_id):
+    effect = _effect(
+        project_id,
+        groups=[{
+            "group_key": "main",
+            "selectors": [{
+                "selector": "main-0", "ordinal": 0,
+                "variant_key": "original", "output_port": "video",
+            }],
+        }],
+    )
+    effect["payload"].update({"modality": "video", "generation_type": "vibecomfy.run", "metadata": {}})
+    return effect
+
+
+def _generated_take_mkv(tmp_path):
+    """A 3 s, 24 fps lossless take with audio, muxed like a workflow's mkv output."""
+    import shutil
+    import subprocess
+
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        pytest.skip("ffmpeg and ffprobe are required to make and read the generated take")
+    path = tmp_path / "generated_00001-audio.mkv"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=24",
+         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+         "-frames:v", "72", "-t", "3", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(path)],
+        check=True,
+    )
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize("selector_form", ["association", "catalog"])
+def test_generated_video_without_declared_duration_is_selectable_by_its_verified_bytes(tmp_path, selector_form):
+    """#3471: a producer that declares no duration (a workflow's mkv take) must still give an
+    exact media selection; Runtime reads the intrinsic duration from the verified CAS bytes."""
+    service, project, task, attempt, effect = _fixture(
+        tmp_path, effect_factory=_video_effect, slug="generated-take", capability="vibecomfy.run",
+    )
+    try:
+        take = _generated_take_mkv(tmp_path)
+        _settle(service, attempt, [_output(
+            take, output_port="video", group_key="main", variant_key="original", ordinal=0,
+            filename="generated_00001-audio.mkv", media_type="video/x-matroska",
+        )], effect=effect, key="generated-take-settle")
+        association = service.managed_outputs(task["task"]["id"])[0]
+        variant = service.list_variants(association["generation_id"])["items"][0]
+        assert "duration_seconds" not in variant["metadata"]
+        if selector_form == "association":
+            selectors = {"association_id": association["association_id"],
+                         "object_id": association["object_id"],
+                         "version": association["lifecycle"]["version"]}
+        else:
+            selectors = {"asset": variant["variant_id"], "generation_id": association["generation_id"],
+                         "variant_id": variant["variant_id"]}
+        selection = service.get_project_media_selection(project["id"], selectors, authorize=lambda: None)
+        verified = service.get_project_verified_media(project["id"], selection, authorize=lambda: None)
+        assert verified["selection"] == selection
+        assert verified["media_type"] == "video/x-matroska"
+        assert verified["duration_seconds"] == 3.0
+        # The derived fact is stable: the same selection verifies again (as commit acceptance does).
+        assert service.get_project_media_selection(project["id"], selectors, authorize=lambda: None) == selection
+    finally:
+        service.close()
+
+
+def test_generated_video_whose_bytes_have_no_readable_duration_stays_refused(tmp_path):
+    service, project, task, attempt, effect = _fixture(
+        tmp_path, effect_factory=_video_effect, slug="generated-take-unreadable", capability="vibecomfy.run",
+    )
+    try:
+        _settle(service, attempt, [_output(
+            b"not a matroska take", output_port="video", group_key="main", variant_key="original",
+            ordinal=0, filename="generated_00001-audio.mkv", media_type="video/x-matroska",
+        )], effect=effect, key="generated-take-unreadable-settle")
+        association = service.managed_outputs(task["task"]["id"])[0]
+        with pytest.raises(ValidationError, match="invalid selected media metadata"):
+            service.get_project_media_selection(project["id"], {
+                "association_id": association["association_id"],
+                "object_id": association["object_id"],
+                "version": association["lifecycle"]["version"],
+            }, authorize=lambda: None)
+    finally:
+        service.close()

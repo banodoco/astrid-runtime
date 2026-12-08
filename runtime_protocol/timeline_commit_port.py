@@ -968,6 +968,30 @@ class MediaReads:
             raise ConflictError("selected output historical attempt identity changed")
         return association, variant
 
+    def _settlement_declared_duration(self, source_task_id, object_id):
+        """Whether the settlement that made this media declared a duration, or cannot be read.
+
+        Only a completed settlement whose admitted effect metadata and output row both
+        omit ``duration_seconds`` lets selection read the duration from the bytes.
+        """
+        task = (self.store.conn.execute(
+            "SELECT expected_effect_json, result_json FROM tasks WHERE id=?", (source_task_id,),
+        ).fetchone() if isinstance(source_task_id, str) and source_task_id else None)
+        if task is None:
+            return True
+        try:
+            effect = json.loads(task["expected_effect_json"] or "null")
+            outputs = json.loads(task["result_json"] or "{}").get("outputs", [])
+            metadata = effect["payload"].get("metadata", {})
+            params = metadata.get("params", {}) if isinstance(metadata, dict) else None
+            if not isinstance(metadata, dict) or not isinstance(params, dict) or not isinstance(outputs, list):
+                return True
+        except (TypeError, ValueError, KeyError, AttributeError):
+            return True
+        return ("duration_seconds" in metadata or "duration_seconds" in params
+                or any(isinstance(output, dict) and output.get("digest") == object_id
+                       and "duration_seconds" in output for output in outputs))
+
     def _selected_project_media(self, project_id, selection, *, retained=False):
         """Reconstruct one record from managed authority; caller owns the mutex.
 
@@ -1055,8 +1079,6 @@ class MediaReads:
                     "output_port", "group_key", "variant_key", "ordinal", "role", "size", "media_type",
                     "filename", "durability", "lifecycle", "provenance",
                 )}
-            if entry["media_type"].startswith(("video/", "audio/")) and "duration_seconds" not in entry:
-                raise ValueError("selected audio/video requires intrinsic duration")
             # A selected command input is authoritative only while its exact
             # managed object bytes still match the catalog size and digest.
             # Keep this scoped to consumed selections; the acceptance closure
@@ -1064,6 +1086,19 @@ class MediaReads:
             self.service._verify_child_object_bytes(
                 row["object_digest"], row["size"], label="selected media CAS object",
             )
+            if entry["media_type"].startswith(("video/", "audio/")) and "duration_seconds" not in entry:
+                # A producer that declared no duration (a workflow's video take, any
+                # generated audio) still made bytes with one: read it from the verified
+                # CAS object. A declared unknown (an explicit null) stays unknown, and a
+                # duration the settlement declared but the catalog lost stays refused.
+                declared = (any("duration_seconds" in metadata
+                                for metadata in (generation_metadata, params, variant_metadata))
+                            or self._settlement_declared_duration(row["source_task_id"], object_id))
+                duration = None if declared else self.service.cas.media_duration(
+                    row["object_digest"], row["size"], entry["media_type"])
+                if duration is None:
+                    raise ValueError("selected audio/video requires intrinsic duration")
+                entry["duration_seconds"] = duration
             # The pin protects what a command depends on: the object's identity and bytes, its
             # generation/variant and its media facts. Mutable lifecycle and authoring metadata
             # (managed-output lifecycle/durability/provenance/task/attempt, generation and variant
