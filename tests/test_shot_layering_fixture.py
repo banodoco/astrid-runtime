@@ -10,8 +10,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "conformance/fixtures/shot-layering-v1.json"
-FIXTURE_SHA256 = "b290801845c85b0d3553f2881d1d2f247115ce604aae785b0bf973f2cd2c88f3"
+FIXTURE_SHA256 = "60fda3c26cedc5319a0e80d07348594d33eda0e79675c7c3523658fdf686ba03"
 REQUIRED_CASES = {
+    "audio-status-inheritance",
     "child-audio-parent-visual",
     "child-visual-parent-audio",
     "film-picture-over-type",

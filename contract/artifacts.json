@@ -12,7 +12,7 @@
     "conformance/fixtures/project.json": "sha256:b526be614ff35276608630c602213078edc8a291eb5241dd14b82bcffad71e29",
     "conformance/fixtures/settlement.json": "sha256:f9cd0958061a2a2a25def05966b5c9ffd5837a1f7197eec2b1f1cd482ac09086",
     "conformance/fixtures/shot-composition-compatibility.json": "sha256:2a782cb4c750c4d7aee714530f09a6c79a7aaad9d7268e91a162093daace8390",
-    "conformance/fixtures/shot-layering-v1.json": "sha256:b290801845c85b0d3553f2881d1d2f247115ce604aae785b0bf973f2cd2c88f3",
+    "conformance/fixtures/shot-layering-v1.json": "sha256:60fda3c26cedc5319a0e80d07348594d33eda0e79675c7c3523658fdf686ba03",
     "conformance/fixtures/task.json": "sha256:7dc2f5d3f82219b439f1c1147aa230f39e706a3c3b24a7d177efc1b975f543b9",
     "conformance/fixtures/visual-boundary-v1.json": "sha256:1fc778b42f7a5ef91a1fd8620fd92417131e44f97dd5c6a238c78f13bcabfc55",
     "conformance/fixtures/visual-seam-cases-v1.json": "sha256:919b88efa03687d1e8fb3ded3a2994b13e9e09b0dc49b83f3f3d739a92e9eca8",
@@ -88,5 +88,5 @@
     "runtime_protocol/schemas/timeline-commit-bundle.json": "sha256:ae93eb713e8989e708e1d9079688135625453570f067ac8846d46d45b84a5039"
   },
   "producer": "astrid-runtime",
-  "version": "sha256:c2830c14fd7a5e1a18248cad455e2446f000b9a91d7ea24425b816869f81b8ee"
+  "version": "sha256:9ac8871d5cbd127c72b122616de18269e5b7b40c2975a049d23fcaa7a89fae59"
 }
