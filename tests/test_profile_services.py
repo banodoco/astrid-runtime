@@ -988,3 +988,19 @@ def test_installed_run_and_up_supervise_declared_service_and_report_status(tmp_p
             assert stopped.returncode == 0, stopped.stdout + stopped.stderr
     assert service_pid is not None
     _wait(lambda: platform.process_identity(service_pid) is None)
+
+
+def test_supervisor_refuses_services_declared_for_another_data_root(tmp_path):
+    foreign = parse_services(_document(env={"ASTRID_SUPPORT_ROOT": str(tmp_path / "other-data")}))
+    with pytest.raises(ValidationError, match="another workspace"):
+        _supervisor(tmp_path, foreign)
+    argv = parse_services(_document(argv=["{python}", "--support-root", str(tmp_path / "other-data" / "runtime")]))
+    with pytest.raises(ValidationError, match="another workspace"):
+        _supervisor(tmp_path, argv)
+
+
+def test_supervisor_accepts_services_declared_for_its_own_data_root(tmp_path):
+    own = parse_services(_document(
+        argv=["{python}", "--support-root", "{support_root}"],
+        env={"ASTRID_SUPPORT_ROOT": str(tmp_path), "ASTRID_RUNTIME_DATA_ROOT": str(tmp_path)}))
+    _supervisor(tmp_path, own)

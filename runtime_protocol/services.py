@@ -163,11 +163,40 @@ class ServiceSupervisor:
         self.values = {"{python}": config.python, "{source_checkout}": str(config.source_checkout),
             "{support_root}": str(support_root), "{realm_root}": str(realm_root),
             "{realm_id}": str(realm_id), "{runtime_endpoint}": str(runtime_endpoint)}
+        self._refuse_foreign_support_root()
         self.initial_backoff, self.max_backoff, self.stable_seconds = initial_backoff, max_backoff, stable_seconds
         self.grace = grace
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._services = [_Service(spec) for spec in config.services]
+
+    def _refuse_foreign_support_root(self):
+        """Never start services that are bound to another workspace's data.
+
+        A declaration may hard-code its install's data root. Started by a Runtime
+        with a different ``--data-root`` it would run that install's services (and
+        replace the ones the other Runtime supervises), so refuse it.
+        """
+        def same(value, expected):
+            return os.path.normpath(os.path.expanduser(self._expand(value))) == os.path.normpath(str(expected))
+
+        for spec in self.config.services:
+            for key in ("ASTRID_RUNTIME_DATA_ROOT", "ASTRID_SUPPORT_ROOT"):
+                if key in spec.env and not same(spec.env[key], self.support.parent):
+                    raise ValidationError(
+                        f"Service {spec.name!r} is declared for another workspace ({key}={spec.env[key]}); "
+                        f"this Runtime's data root is {self.support.parent}. Declare services with placeholders "
+                        "or generate the declaration for this data root.")
+            for index, arg in enumerate(spec.argv[:-1]):
+                if arg == "--support-root" and not same(spec.argv[index + 1], self.support):
+                    raise ValidationError(
+                        f"Service {spec.name!r} is declared for another workspace (--support-root "
+                        f"{spec.argv[index + 1]}); this Runtime's support root is {self.support}.")
+
+    def _expand(self, value):
+        for placeholder, replacement in self.values.items():
+            value = value.replace(placeholder, replacement)
+        return value
 
     def snapshot(self):
         with self._lock:
