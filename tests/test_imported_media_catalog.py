@@ -329,5 +329,9 @@ def test_http_generated_client_imports_image_video_and_enforces_scopes(service: 
         },
         b"",
     )
-    assert status == 400
-    assert "byte limit" in json.loads(body)["message"]
+    # An oversized body is a structured, non-retryable 413 (banodoco/astrid-dev#3268).
+    assert status == 413
+    refused = json.loads(body)
+    assert refused["code"] == "payload_too_large"
+    assert "byte limit" in refused["message"]
+    assert refused["details"]["limit_bytes"] == OBJECT_MAX_BYTES
