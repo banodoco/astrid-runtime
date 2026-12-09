@@ -709,7 +709,9 @@ def test_legacy_historical_reuse_keeps_newer_global_shot_head(tmp_path, occupanc
         )
         assert inverse_result["data"]["status"] == "accepted"
         assert inverse_result["receipt"]["result"] == inverse_result["data"]
-        assert _conn(service).execute("SELECT revision_id FROM shot_revision_heads WHERE shot_id='shot-1'").fetchone()[0] == newer_head
+        # The undo re-pins the older revision on the timeline that held the head, so the head follows it
+        # (left on the undone revision, every later edit of the shot would refuse as destination_occupied).
+        assert _conn(service).execute("SELECT revision_id FROM shot_revision_heads WHERE shot_id='shot-1'").fetchone()[0] == source_shots[0]["revision_id"]
         assert inverse_result["data"]["canonical_document"]["shot_revisions"] == source_shots
         assert inverse_result["data"]["canonical_document"]["internal_timeline_revisions"] == source_internals
         assert inverse_result["data"]["canonical_document"]["shot_revisions"][0]["shot_id"] == "shot-1"

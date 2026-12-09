@@ -435,3 +435,24 @@ def test_actual_provider_historical_slot_rematerializes_after_verified_restore(s
     assert {s["shot_id"] for s in rematerialized["data"]["canonical_document"]["shot_revisions"]} == {
         s["shot_id"] for s in first["data"]["canonical_document"]["shot_revisions"]}
 
+
+
+def test_edit_after_undo_to_existing_shot_revision_is_accepted(realm):
+    """Re-pinning an existing older shot revision moves the catalog head with the pin.
+
+    Otherwise the head stays on the undone revision and every later edit of the
+    shot is refused as destination_occupied.
+    """
+    service, commits, project, _, _ = realm
+    accept(commits, proposal(service, commits, project, "main", "undo-first", shots=[image("own", "undo-v1")]))
+    edit = accept(commits, proposal(service, commits, project, "main", "undo-edit", shots=[image("own", "undo-v2")]))
+    heads = "SELECT revision_id FROM shot_revision_heads WHERE shot_id='own'"
+    assert service.store.conn.execute(heads).fetchone()[0] == "undo-v2"
+    undone = inverse_request(proposal(service, commits, project, "main", "undo-undo", shots=[image("own", "undo-v1")]),
+                             [edit["receipt"]["receipt_id"]])
+    assert accept(commits, undone)["data"]["status"] == "accepted"
+    assert service.store.conn.execute(heads).fetchone()[0] == "undo-v1"
+    later = accept(commits, proposal(service, commits, project, "main", "undo-later", shots=[image("own", "undo-v3")]))
+    assert later["data"]["status"] == "accepted"
+    assert service.store.conn.execute(heads).fetchone()[0] == "undo-v3"
+    assert service.store.integrity_report()["ok"]
