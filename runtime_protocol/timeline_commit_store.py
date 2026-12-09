@@ -1984,7 +1984,10 @@ class TimelineCommitStore:
                 if len(ledger) != 1 or ledger[0]["first_project_seq"] != edge["project_seq"]:
                     raise ValueError("history receipt missing or ambiguous")
                 if edge["intent"] == "recorded":
-                    self._verify_accepted(ledger[0], edge)
+                    # An archived timeline's accepted history is still part of
+                    # the realm and must still verify; archiving it must not
+                    # turn its commits into "corrupt" records at startup.
+                    self._verify_accepted(ledger[0], edge, allow_archived=True)
                     self._verify_inputs(json.loads(ledger[0]["result_json"])["canonical_document"])
                 elif edge["records_json"] is not None or ledger[0]["command_kind"] != "parent_composition.publish":
                     raise ValueError("invented legacy provenance")

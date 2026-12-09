@@ -1,5 +1,6 @@
 from __future__ import annotations
-from astrid_runtime.identity import identity_refusal_message
+from astrid_runtime.identity import StartupIdentityError, identity_refusal_message, normalize_startup_identity
+
 
 import json
 import gc
@@ -79,6 +80,7 @@ class FakeBoundary:
         self.next_pid = 41001
         self.restart_calls = 0
         self.live_identity = dict(NATIVE_IDENTITY)
+        self.live_manifest = None
         self.live_instance_id = None
         self.identity_observations = []
         self.healthy = True
@@ -124,7 +126,7 @@ class FakeBoundary:
 
     def owner_startup_identity(self, *, endpoint, instance_id):
         self.identity_observations.append("identity")
-        return {
+        health = {
             "runtime_instance_id": self.live_instance_id or instance_id,
             "identity": (
                 dict(self.live_identity)
@@ -132,6 +134,9 @@ class FakeBoundary:
                 else self.live_identity
             ),
         }
+        if self.live_manifest is not None:
+            health["loaded_manifest"] = dict(self.live_manifest)
+        return health
 
     def validate_owner(self, **kwargs):
         return self.valid_owner
@@ -962,12 +967,13 @@ class BootstrapTests(unittest.TestCase):
 
     def _assert_identity_refusal_preserves_state(
         self, *, case_name, path, source_profile, expected_identity, observed_identity,
-        bad_instance_id=None,
+        bad_instance_id=None, live_manifest=None, observed_manifest=None,
     ):
         case_root = Path(self.temp.name) / case_name
         self.paths = RuntimePaths.sandbox(case_root)
         self.boundary = FakeBoundary()
         self.boundary.live_identity = dict(expected_identity)
+        self.boundary.live_manifest = live_manifest
         self.config = BootstrapConfig(source_profile=source_profile)
         self._configure()
         bootstrap(self.paths, self.boundary, self.config)
@@ -985,6 +991,7 @@ class BootstrapTests(unittest.TestCase):
             self.boundary.restart_calls,
         )
         self.boundary.live_identity = observed_identity
+        self.boundary.live_manifest = observed_manifest
         if bad_instance_id is not None:
             self.boundary.live_instance_id = bad_instance_id
         with self.assertRaises(BootstrapError) as caught:
@@ -992,11 +999,20 @@ class BootstrapTests(unittest.TestCase):
                 connect(self.paths, self.boundary, self.config)
             else:
                 bootstrap(self.paths, self.boundary, self.config)
+        def known(value):
+            try:
+                return normalize_startup_identity(value)
+            except (StartupIdentityError, TypeError, ValueError):
+                return None
         self.assertEqual(
             str(caught.exception),
-            identity_refusal_message(self.paths.app_support),
+            identity_refusal_message(self.paths.app_support, known(expected_identity),
+                                     known(observed_identity),
+                                     caught.exception.details.get("changed_files")),
         )
-        self.assertEqual(caught.exception.details, {"code": "identity_mismatch"})
+        self.assertEqual(
+            {key: value for key, value in caught.exception.details.items() if key != "changed_files"},
+            {"code": "identity_mismatch"})
         self.assertEqual(before, {file: file.read_bytes() for file in files})
         self.assertEqual(
             side_effect_counts,
@@ -1079,7 +1095,8 @@ class BootstrapTests(unittest.TestCase):
                                          len(self.boundary.provisions), len(self.boundary.handshakes),
                                          self.boundary.restart_calls))
 
-    def test_source_identity_fields_are_compared_for_up_and_connect(self):
+    def test_source_identity_is_the_loaded_file_manifest_for_up_and_connect(self):
+        import hashlib
         with patch.dict(os.environ):
             os.environ.pop("ASTRID_INSTALL_RELEASE", None)
             os.environ.pop("ASTRID_INSTALL_MANAGED_BY", None)
@@ -1095,23 +1112,39 @@ class BootstrapTests(unittest.TestCase):
             from astrid_runtime.identity import requested_startup_identity
 
             expected = requested_startup_identity(source_profile)
-            changed_runtime_head = {**expected, "runtime_head": "f" * 40}
-            changed_agent_head = {**expected, "agent_head": "e" * 40}
-            changed_dirty = {**expected, "dirty": False}
-            changed_hash = {**expected, "dirty_hash": "a" * 64}
-            cases = (
-                ("runtime_head", changed_runtime_head),
-                ("agent_head", changed_agent_head),
-                ("dirty", changed_dirty),
-                ("dirty_hash", changed_hash),
+            digest = hashlib.sha256(b"baseline").hexdigest()
+            manifest = {"runtime:tracked.txt": digest, "agent:tracked.txt": digest}
+            # Whole-tree fields are no longer part of the source match.
+            drifted = (
+                {**expected, "runtime_head": "f" * 40}, {**expected, "agent_head": "e" * 40},
+                {**expected, "dirty": False}, {**expected, "dirty_hash": "a" * 64},
             )
             for path in ("up", "connect"):
-                for name, observed in cases:
-                    with self.subTest(path=path, field=name):
+                for index, observed in enumerate(drifted):
+                    with self.subTest(path=path, drift=index):
+                        self.paths = RuntimePaths.sandbox(Path(self.temp.name) / f"drift-{path}-{index}")
+                        self.boundary = FakeBoundary()
+                        self.boundary.live_identity = dict(expected)
+                        self.boundary.live_manifest = manifest
+                        self.config = BootstrapConfig(source_profile=source_profile)
+                        self._configure()
+                        bootstrap(self.paths, self.boundary, self.config)
+                        self.boundary.live_identity = observed
+                        {"up": bootstrap, "connect": connect}[path](self.paths, self.boundary, self.config)
+            cases = (
+                ("no-manifest", None),
+                ("empty-manifest", {}),
+                ("changed-loaded-file", {**manifest, "runtime:tracked.txt": "0" * 64}),
+                ("missing-loaded-file", {**manifest, "agent:gone.txt": digest}),
+            )
+            for path in ("up", "connect"):
+                for name, observed_manifest in cases:
+                    with self.subTest(path=path, manifest=name):
                         self._assert_identity_refusal_preserves_state(
                             case_name=f"source-{path}-{name}", path=path,
                             source_profile=source_profile, expected_identity=expected,
-                            observed_identity=observed,
+                            observed_identity=expected, live_manifest=manifest,
+                            observed_manifest=observed_manifest,
                         )
 
     def test_first_launch_writes_catalog_discovery_without_synthesizing_activation(self):
@@ -3218,3 +3251,11 @@ def test_discovery_recovery_refuses_changed_owner_without_publication(changed):
     finally:
         case.tearDown()
         case.doCleanups()
+
+def test_identity_refusal_explains_launcher_for_unmanaged_sdk_caller():
+    message = identity_refusal_message("/data", {"release": 0, "managed_by": None},
+                                       {"release": 15, "managed_by": "pinokio"})
+    assert "Caller identity release 0, managed_by None" in message
+    assert "running owner identity release 15, managed_by pinokio" in message
+    assert "run-astrid python <script>" in message
+    assert "Restart" not in message
