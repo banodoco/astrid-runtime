@@ -2772,6 +2772,19 @@ class TimelineCommitStore:
         for image in document["shot_revisions"]:
             existing = self.conn.execute("SELECT 1 FROM shot_revisions WHERE id=?", (image["revision_id"],)).fetchone()
             if existing:
+                # Reusing an immutable revision (an undo re-pinning an older one) writes no
+                # projection, but the catalog head must follow this timeline's pin when the head
+                # is the revision the timeline pinned until now: left on the undone revision it
+                # makes every later edit of the shot refuse as destination_occupied. A head that
+                # is some other timeline's newer state is not this timeline's to move.
+                held = self.conn.execute(
+                    "SELECT 1 FROM shot_revision_heads h JOIN parent_composition_heads p ON p.timeline_id=? AND p.project_id=h.project_id "
+                    "JOIN composition_revision_occurrences o ON o.parent_revision_id=p.revision_id AND o.shot_id=h.shot_id "
+                    "AND o.shot_revision_id=h.revision_id WHERE h.shot_id=? AND h.project_id=?",
+                    (document["timeline_id"], image["shot_id"], project_id)).fetchone()
+                if held:
+                    self.conn.execute("UPDATE shot_revision_heads SET revision_id=?, updated_at=? WHERE shot_id=? AND project_id=?",
+                                      (image["revision_id"], timestamp, image["shot_id"], project_id))
                 continue
             payload, shot_id = image["payload"], image["shot_id"]
             self.conn.execute("INSERT INTO project_shots(id, project_id, name, metadata_json, version, created_at, updated_at, archived_at) "
