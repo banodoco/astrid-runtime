@@ -47,7 +47,7 @@ def test_http_health_allows_bounded_startup_latency(monkeypatch):
 
 def test_startup_admission_budget_is_validated_and_forwarded(tmp_path, monkeypatch):
     monkeypatch.delenv(ADMISSION_TIMEOUT_ENV, raising=False)
-    assert LocalRuntimeBoundary().admission_timeout_seconds == 120.0
+    assert LocalRuntimeBoundary().admission_timeout_seconds == 600.0
     monkeypatch.setenv(ADMISSION_TIMEOUT_ENV, "120")
     boundary = LocalRuntimeBoundary()
     assert boundary.admission_timeout_seconds == 120.0
@@ -660,7 +660,7 @@ def test_boundary_birth_uses_shared_platform_identity(monkeypatch, outcome):
     assert calls == [(123, 1.0)]
 
 
-@pytest.mark.parametrize("configured, expected", [(None, "120.0"), ("37.5", "37.5")])
+@pytest.mark.parametrize("configured, expected", [(None, "600.0"), ("37.5", "37.5")])
 @pytest.mark.parametrize("healthy", [True, False])
 def test_workspace_inspection_forwards_selected_admission_budget_without_changing_report(
     tmp_path, monkeypatch, configured, expected, healthy,
