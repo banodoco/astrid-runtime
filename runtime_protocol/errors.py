@@ -104,7 +104,23 @@ class HeadBusyError(ProtocolError):
 
 
 class BodyTooLargeError(ProtocolError):
-    """A request body over its byte limit; the browser door answers it as 413."""
+    """A request body over its byte limit, refused before anything is read.
+
+    Nothing was applied. The JSON server answers it as ``413 payload_too_large``
+    with ``details.limit_bytes`` (and ``details.size_bytes`` when the declared
+    length is known) so clients can report a definite, non-retryable refusal;
+    the browser door answers it as a bare 413.
+    """
+    code = "payload_too_large"
+    status = 413
+
+    def __init__(self, message: str, *, limit=None, size=None):
+        details = {}
+        if limit is not None:
+            details["limit_bytes"] = limit
+        if size is not None:
+            details["size_bytes"] = size
+        super().__init__(message, details=details or None)
 
 
 class InvalidRequestError(RuntimeErrorBase):
