@@ -286,7 +286,11 @@ class _HistoryReadCursor:
     def __init__(self, inputs, query, parameters, *, prefix=None):
         self.inputs, self.query, self.parameters = inputs, query, parameters
         self.prefix = prefix if inputs.snapshot_prefix_watch is not None else None
-        self.prefix_check = inputs.snapshot_prefix_watch() if self.prefix is not None else None
+        # The guard and the counter label are separate. Any cursor opened
+        # while the pinned snapshot's prefix is watched may reuse its rows on a
+        # later pass; only the two range reads report prefix work.
+        self.prefix_check = (inputs.snapshot_prefix_watch() if inputs.snapshot_prefix_watch is not None
+                             else None)
         if self.prefix_check is not None and not self.prefix_check():
             self.prefix_check = None
         self.cursor = inputs.connection.execute(query, parameters)
@@ -298,6 +302,7 @@ class _HistoryReadCursor:
         key = (self.query, self.parameters, method)
         if self.prefix is not None:
             count_prefix_materialization(self.prefix, rows)
+        if self.prefix_check is not None:
             self.inputs.snapshot_prefix_rows[key] = (self.prefix, self.prefix_check)
         if key in self.inputs.rows and self.inputs.rows[key] != snapshot:
             raise _head_busy("row-read", f"rows of {self.query[:80]!r}")
@@ -780,10 +785,18 @@ class TimelineCommitStore:
         try:
             self._sync_replay_memo()
             self._check_history_objects()
-            yield
-            inputs.check()
-            self._check_history_objects()
-            self._check_history_version()
+            # Each entry of an isolated history read adds its consumed rows to
+            # the same inputs, so every later pass reissued every earlier
+            # entry's rows: quadratic in the entry count, on a snapshot that
+            # cannot change. While the pinned snapshot's transaction is
+            # continuous, a row confirmed once is reused on later passes by
+            # the same fixed() guard as the prefix ranges. A fallback, and the
+            # live final fence after the snapshot closes, recheck as before.
+            with (inputs.snapshot_prefixes() if self._snapshot_version is not None else nullcontext()):
+                yield
+                inputs.check()
+                self._check_history_objects()
+                self._check_history_version()
         except BaseException:
             self.clear_replay_memo()
             raise
