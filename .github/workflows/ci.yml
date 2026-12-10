@@ -339,7 +339,7 @@ jobs:
               return _error(self, message, *args, **kwargs)
           logging.Logger.error = _error_with_trace
           with open(_TRACE, "a") as trace:
-              trace.write(f"loaded pid={os.getpid()} argv={sys.argv[:4]}\n")
+              trace.write(f"loaded pid={os.getpid()} argv={sys.argv[:4]} error={logging.Logger.error.__name__} file={logging.__file__} path0={sys.path[0]!r}\n")
           PY
           echo "L6_IMPORT_TRACE=$RUNNER_TEMP/l6-import-trace.log" >> "$GITHUB_ENV"
       - name: Installed host spawn and source custody controls
