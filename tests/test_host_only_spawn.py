@@ -2,18 +2,15 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.request
 import uuid
-from pathlib import Path
 
 import pytest
 
-from tests.test_installed_pack_custody_spawn import _capability_catalog, _create_spawn_realm, _isolated_environment, _worker_profile
+from tests.test_installed_pack_custody_spawn import _capability_catalog, _create_spawn_realm, _isolated_environment, _spawn_python, _worker_profile
 
 
 @pytest.mark.host_spawn
@@ -21,7 +18,7 @@ def test_real_host_spawn_runs_builtin_task(tmp_path, owned_process_groups):
     base = tmp_path.resolve()
     home, realm, support = base / "home", base / "realm", base / "support"
     home.mkdir()
-    python = Path(os.path.abspath(sys.executable))
+    python = _spawn_python()
     environment = _isolated_environment(home)
     profile = _worker_profile(base, support, python)
 

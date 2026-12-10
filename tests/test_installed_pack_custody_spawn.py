@@ -72,6 +72,20 @@ def _installed_record(name, site):
     raise AssertionError(f"{name} has no installed RECORD beneath {site}")
 
 
+def _spawn_python():
+    """Select the real installed interpreter, not a second-exec framework stub."""
+    python = Path(os.path.abspath(sys.executable))
+    if sys.platform == "darwin" and sysconfig.get_config_var("PYTHONFRAMEWORK"):
+        from runtime_protocol import platform as runtime_platform
+
+        framework = sysconfig.get_config_var("PYTHONFRAMEWORK")
+        image = Path(sys.base_prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / framework
+        assert image.is_file(), "framework interpreter is unavailable"
+        assert image.resolve(strict=True) == Path(runtime_platform.process_executable(os.getpid())).resolve(strict=True)
+        return image
+    return python
+
+
 def _selected_interpreter_identity(python):
     """Pin the selected launcher and its live kernel image before host spawn.
 
@@ -81,7 +95,7 @@ def _selected_interpreter_identity(python):
     """
     from runtime_protocol import platform as runtime_platform
 
-    assert python == Path(os.path.abspath(sys.executable)), "fixture must select its installed interpreter"
+    assert python == _spawn_python(), "fixture must select its installed interpreter"
     observed = Path(runtime_platform.process_executable(os.getpid()))
     assert observed.is_absolute(), "selected interpreter kernel image is not absolute"
     kernel = observed.resolve(strict=True)
@@ -265,7 +279,7 @@ def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungrante
     base = tmp_path.resolve()
     home, realm, support = base / "home", base / "realm", base / "support"
     home.mkdir()
-    python = Path(os.path.abspath(sys.executable))
+    python = _spawn_python()
     environment = _isolated_environment(home)
     source = _source_repository(base / "source")
     for pack in ("granted", "ungranted"):
