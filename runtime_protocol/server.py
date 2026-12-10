@@ -873,6 +873,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 result = invoke_host_clip_render(
                     client, snapshot=snapshot, authority=authority, clip=body["clip"], submit=submit,
                     idempotency_key=stage_key, lookup_only=lookup_only,
+                    **({"quality": body["quality"]} if "quality" in body else {}),
                 )
             except AstridSDKError as exc:
                 raise ValidationError(str(exc)) from exc
