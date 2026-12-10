@@ -513,6 +513,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             raise ProtocolError("timeline commit does not accept a query string")
         identity = self._identity("projects:write")
         body = self._commit_body()
+        _uspi_request = getattr(self, "_uspi_request", None)
+        if _uspi_request is not None:
+            from .timeline_commit_store import _uspi_route_note
+            _uspi_route_note("route_handler_body_read", _uspi_request)
         from .timeline_commit_execution import current_commit_timing
         timing = current_commit_timing()
         if timing is not None:
@@ -545,16 +549,23 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             idempotency_key_scope,
             public_request_id_scope,
         )
-        with public_request_id_scope(self._request_id()), idempotency_key_scope(key):
-            return self._send(200, commit(
-                project_id,
-                timeline_id,
-                body,
-                idempotency_key=key,
-                publisher=publisher,
-                invocation_path=self._timeline_path(project_id, timeline_id, "commit"),
-                authorize=authorize,
-            ))
+        from .timeline_commit_store import _ROUTE_REQUEST_SCOPE, _uspi_route_note
+        if _uspi_request is not None:
+            _uspi_route_note("service_call_begin", _uspi_request)
+        try:
+            with public_request_id_scope(self._request_id()), idempotency_key_scope(key), _ROUTE_REQUEST_SCOPE(_uspi_request):
+                return self._send(200, commit(
+                    project_id,
+                    timeline_id,
+                    body,
+                    idempotency_key=key,
+                    publisher=publisher,
+                    invocation_path=self._timeline_path(project_id, timeline_id, "commit"),
+                    authorize=authorize,
+                ))
+        finally:
+            if _uspi_request is not None:
+                _uspi_route_note("service_call_end", _uspi_request)
 
     def _send(self, status, payload=None, *, headers=None, body=None, error=None, receipt=None, idempotency_key=None):
         if getattr(self, "_defer_response", False):
@@ -1665,6 +1676,11 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             from .timeline_commit_execution import start_commit_timing
             timing, token = start_commit_timing()
             timing.begin("handler")
+        from .timeline_commit_store import _uspi_route_note
+        _uspi_request = getattr(self, "_uspi_request", None)
+        if _uspi_request is not None:
+            # Proof-only observation of the seams one POST passes on this thread.
+            _uspi_route_note("dispatch_enter", _uspi_request)
         try:
             self._pending_response = None
             self._pending_file_response = None
@@ -1699,7 +1715,11 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                     # Both routes own short store sections. Transfer, hashing,
                     # and daemon actor ownership must stay outside this lock.
                     if self._is_timeline_commit():
+                        if _uspi_request is not None:
+                            _uspi_route_note("body_prefetch_begin", _uspi_request)
                         self._prefetch_body(self.TIMELINE_BODY_BYTES)
+                        if _uspi_request is not None:
+                            _uspi_route_note("body_prefetch_end", _uspi_request)
                     self._route()
                 elif getattr(self, "command", None) == "POST" and urlsplit(getattr(self, "path", "")).path == "/v1/replace":
                     # Replacement owns its admission fences and stops this
@@ -1715,6 +1735,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                         self._route()
             finally:
                 self._defer_response = False
+            if _uspi_request is not None:
+                _uspi_route_note("route_returned", _uspi_request,
+                                 response_queued=self._pending_response is not None,
+                                 status=None if self._pending_response is None else self._pending_response[0])
             if self._pending_response is not None:
                 status, payload, kwargs = self._pending_response
                 self._pending_response = None
@@ -1722,6 +1746,8 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                     timing.begin("wire_response")
                     wire_started = True
                 try:
+                    if _uspi_request is not None:
+                        _uspi_route_note("wire_begin", _uspi_request, status=status)
                     self._send(status, payload, **kwargs)
                 finally:
                     if timing is not None:

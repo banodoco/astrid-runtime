@@ -16,6 +16,7 @@ import re
 import sqlite3
 import sys
 import threading
+import contextvars
 import time
 from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -262,6 +263,51 @@ def _uspi_write_watch(connection):
         yield
     finally:
         connection.set_trace_callback(None)
+
+
+def _uspi_route_note(stage, request, **fields):
+    """One line per seam a timeline commit POST passes, on the request's own thread.
+
+    `request` is a per-process identity minted at the door, never the request
+    body, headers or idempotency key. Inert when observation is off.
+    """
+    if _USPI_TIMING_PATH is None or request is None:
+        return
+    try:
+        line = json.dumps({"mono": round(time.monotonic(), 6), "wall": round(time.time(), 6),
+                           "pid": os.getpid(), "thread": threading.get_native_id(),
+                           "stage": stage, "route_request": request, **fields})
+        with _USPI_TIMING_LOCK:
+            global _USPI_TIMING_HANDLE
+            if _USPI_TIMING_HANDLE is None:
+                _USPI_TIMING_HANDLE = open(_USPI_TIMING_PATH, "a", encoding="utf-8", buffering=1)
+            _USPI_TIMING_HANDLE.write(line + "\n")
+    except Exception:
+        # Observation must never change a request's result.
+        pass
+
+
+_USPI_ROUTE_REQUESTS = itertools.count(1)
+
+
+def _uspi_route_request():
+    """A fresh identity for one POST admitted at the door, or None while unobserved."""
+    if _USPI_TIMING_PATH is None:
+        return None
+    return "c%d" % next(_USPI_ROUTE_REQUESTS)
+
+
+_ROUTE_REQUEST = contextvars.ContextVar("uspi_route_request", default=None)
+
+
+@contextmanager
+def _ROUTE_REQUEST_SCOPE(request):
+    """Carry one POST's observation identity into the service and coordinator on this thread."""
+    token = _ROUTE_REQUEST.set(request)
+    try:
+        yield
+    finally:
+        _ROUTE_REQUEST.reset(token)
 
 
 def _uspi_pass_begin(memo):

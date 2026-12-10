@@ -880,7 +880,14 @@ class DoorHandler(RuntimeHandler):
         self._door()
 
     def do_POST(self):
-        self._door()
+        # Proof-only observation: a per-process identity for one POST, never its path, headers or body.
+        from .timeline_commit_store import _uspi_route_note, _uspi_route_request
+        self._uspi_request = _uspi_route_request()
+        _uspi_route_note("door_arrival", self._uspi_request)
+        try:
+            self._door()
+        finally:
+            _uspi_route_note("door_exit", self._uspi_request, status=self._door_status)
 
     def do_PATCH(self):
         self._door()

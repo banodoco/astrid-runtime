@@ -595,15 +595,21 @@ class CommitExecutionCoordinator:
             reject("invocation_mismatch", status=422)
         # There is intentionally no optimistic dependency/head read here. Even
         # callers with an earlier cache miss repeat this lookup after waiting.
+        from .timeline_commit_store import _ROUTE_REQUEST, _uspi_route_note
+        _uspi_request = _ROUTE_REQUEST.get()
+        _uspi_route_note("coordinator_before_execution_lock", _uspi_request)
         with self._execution(context) as acquired:
+            _uspi_route_note("coordinator_execution_lock_acquired", _uspi_request)
             timing = current_commit_timing()
             if timing is not None:
                 timing.begin("initial_replay_lookup")
             try:
+                _uspi_route_note("replay_lookup_begin", _uspi_request)
                 replay = self._lookup(context, authorize, diagnostic_request_id=diagnostic_request_id,
                                       public_request_id=public_request_id,
                                       idempotency_key=idempotency_key)
             finally:
+                _uspi_route_note("replay_lookup_end", _uspi_request)
                 if timing is not None:
                     timing.end("initial_replay_lookup")
             if replay is not None:
@@ -617,7 +623,9 @@ class CommitExecutionCoordinator:
                 if timing is not None:
                     timing.begin("provider_commit")
                 try:
+                    _uspi_route_note("port_factory_begin", _uspi_request)
                     port = port_factory(detached(context))
+                    _uspi_route_note("provider_commit_begin", _uspi_request)
                     provider_context = detached(port._provider_context()) if hasattr(port, "_provider_context") else detached(context)
                     if any(provider_context[k] != context[k] for k in ("invocation", "idempotency_key", "request_hash", "realm_id", "publisher")):
                         raise ProtocolError("request port changed invocation identity")
