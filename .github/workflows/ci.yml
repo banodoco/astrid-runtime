@@ -324,32 +324,23 @@ jobs:
           site="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
           test ! -e "$site/sitecustomize.py"
           cat > "$site/sitecustomize.py" <<'PY'
-          import builtins, os, sys, traceback
-          _original = builtins.__import__
-          def _traced(name, *args, **kwargs):
-              try:
-                  return _original(name, *args, **kwargs)
-              finally:
-                  # The host logs only the exception type; record the exception itself.
-                  module = sys.modules.get("astrid.core.execution.generic_host")
-                  logger = getattr(module, "_log_cli_exit_failure", None)
-                  if module is not None and logger is not None and not getattr(logger, "_l6_wrapped", False):
-                      def _wrapped(error, _logger=logger):
-                          try:
-                              # The Runtime hands the host an allowlisted environment only.
-                              with open("/Users/runner/work/_temp/l6-import-trace.log", "a") as trace:
-                                  traceback.print_exception(error, file=trace)
-                          except Exception:
-                              pass
-                          return _logger(error)
-                      _wrapped._l6_wrapped = True
-                      module._log_cli_exit_failure = _wrapped
-                      with open("/Users/runner/work/_temp/l6-import-trace.log", "a") as trace:
-                          trace.write(f"wrapped pid={os.getpid()} argv={sys.argv[:4]}\n")
-          builtins.__import__ = _traced
-          with open("/Users/runner/work/_temp/l6-import-trace.log", "a") as trace:
+          import logging, os, sys, traceback
+          # The host logs only the exception type. ``python -m`` runs its module as
+          # __main__, so the record call itself is the reliable place: write the
+          # exception being handled whenever that one line is logged.
+          _TRACE = "/Users/runner/work/_temp/l6-import-trace.log"
+          _error = logging.Logger.error
+          def _error_with_trace(self, message, *args, **kwargs):
+              if "generic host CLI exiting after failure" in str(message):
+                  try:
+                      with open(_TRACE, "a") as trace:
+                          traceback.print_exception(*sys.exc_info(), file=trace)
+                  except Exception:
+                      pass
+              return _error(self, message, *args, **kwargs)
+          logging.Logger.error = _error_with_trace
+          with open(_TRACE, "a") as trace:
               trace.write(f"loaded pid={os.getpid()} argv={sys.argv[:4]}\n")
-          builtins.__import__ = _traced
           PY
           echo "L6_IMPORT_TRACE=$RUNNER_TEMP/l6-import-trace.log" >> "$GITHUB_ENV"
       - name: Installed host spawn and source custody controls
