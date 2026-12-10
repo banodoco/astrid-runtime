@@ -114,6 +114,11 @@ def _uspi_admit():
         state.label = "h%d" % next(_USPI_TIMING_COUNTER)
         state.admitted = time.monotonic()
         state.reissues = 0
+        # Open stage frames, per-read totals and the stages timed outside any pass.
+        state.stack, state.totals, state.outside = [], {}, {}
+        state.bucket, state.bucket_top = state.outside, 0.0
+        state.saved, state.entries = [], 0
+        _uspi_observe_helpers()
     _uspi_note("admit")
 
 
@@ -124,6 +129,8 @@ def _uspi_pass_begin(memo):
     state = _USPI_TIMING_STATE
     state.passes = getattr(state, "passes", 0) + 1
     started = time.monotonic()
+    state.saved.append((state.stack, state.bucket, state.bucket_top))
+    state.stack, state.bucket, state.bucket_top = [], {}, 0.0
     _uspi_note("verify_begin", n=state.passes, memo=memo)
     return state.passes, started
 
@@ -166,6 +173,156 @@ def _uspi_check_end(final, keys, objects, started):
     _uspi_note("check_end", final=final, keys=keys, objects=objects, reissued=state.check_reissued,
                skipped=state.check_skipped, running=state.reissues, ms=_uspi_ms(started))
 
+
+
+_USPI_TABLES = re.compile(r"\b(?:FROM|JOIN)\s+([A-Za-z_]+)")
+
+
+def _uspi_tables(query):
+    """The tables one statement names; the statement itself is never recorded."""
+    return ",".join(sorted(set(_USPI_TABLES.findall(query)))) or "none"
+
+
+def _uspi_enter(name, *, by_parent=False):
+    """Open one timed stage and return its frame, or None unobserved."""
+    if not _uspi_active():
+        return None
+    state = _USPI_TIMING_STATE
+    stack = state.stack
+    parent = stack[-1][0] if stack else None
+    if by_parent and parent is not None:
+        name = name + "<" + parent + ">"
+    frame = [name, parent, time.monotonic(), 0.0, 0]
+    stack.append(frame)
+    return frame
+
+
+def _uspi_leave(frame):
+    """Close a frame and any frame opened inside it that is still open."""
+    if frame is None:
+        return
+    state = _USPI_TIMING_STATE
+    stack = state.stack
+    if not any(opened is frame for opened in stack):
+        return
+    while stack[-1] is not frame:
+        _uspi_leave(stack[-1])
+    stack.pop()
+    ms = (time.monotonic() - frame[2]) * 1000
+    for bucket in (state.bucket, state.totals):
+        row = bucket.get(frame[0])
+        if row is None:
+            bucket[frame[0]] = [1, ms, frame[3], frame[4]]
+        else:
+            row[0] += 1
+            row[1] += ms
+            row[2] += frame[3]
+            row[3] += frame[4]
+    if frame[1] is None:
+        state.bucket_top += ms - frame[3]
+    elif stack:
+        stack[-1][3] += ms
+
+
+def _uspi_sql(query, kind):
+    """Frame for one statement of a cursor; named by its kind and tables."""
+    if not _uspi_active():
+        return None
+    return _uspi_enter("sql_" + kind + ":" + _uspi_tables(query))
+
+
+def _uspi_sql_end(frame, rows=0):
+    if frame is not None:
+        frame[4] = rows
+    _uspi_leave(frame)
+
+
+def _uspi_timed(method):
+    """Time a method's own body as one stage named after it."""
+    if _USPI_TIMING_PATH is None:
+        return method
+
+    @wraps(method)
+    def timed(self, *args, **kwargs):
+        frame = _uspi_enter(method.__name__)
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            _uspi_leave(frame)
+    return timed
+
+
+def _uspi_timed_function(function, name):
+    """Time a pure helper, named by the stage that calls it."""
+
+    @wraps(function)
+    def timed(*args, **kwargs):
+        frame = _uspi_enter(name, by_parent=True)
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _uspi_leave(frame)
+    return timed
+
+
+def _uspi_observe_helpers():
+    """Once per process: time the hashing and replay helpers the read calls."""
+    global digest, canonical_json, detached
+    if globals().get("_USPI_HELPERS_OBSERVED"):
+        return
+    globals()["_USPI_HELPERS_OBSERVED"] = True
+    for name in ("digest", "canonical_json", "detached"):
+        globals()[name] = _uspi_timed_function(globals()[name], name)
+    from . import timeline_commit_auth
+
+    for name in ("images", "validate_read", "validate_claims", "command_output", "step_output", "validate_step",
+                 "validate_bindings", "_inverse_stage_boundaries", "_capture_projection_equal", "_command_manifest",
+                 "native_site", "site", "digest", "canonical_json", "validate_commit_value"):
+        function = getattr(timeline_commit_auth, name, None)
+        if function is not None:
+            setattr(timeline_commit_auth, name, _uspi_timed_function(function, name))
+
+
+def _uspi_round(bucket):
+    """count, inclusive ms, ms of nested stages, rows fetched."""
+    return {name: [row[0], round(row[1], 3), round(row[2], 3), row[3]] for name, row in bucket.items()}
+
+
+def _uspi_summary(stage):
+    """One line holding the stages of the current bucket and of the whole read."""
+    if not _uspi_active():
+        return
+    state = _USPI_TIMING_STATE
+    _uspi_note(stage, entries=state.entries, top=round(state.bucket_top, 3),
+               stages=_uspi_round(state.bucket), since=_uspi_round(state.totals))
+
+
+def _uspi_pass_end(number, started):
+    """Write the pass's stages, then hand timing back to the frames around it."""
+    if started is None:
+        return
+    state = _USPI_TIMING_STATE
+    while state.stack:
+        _uspi_leave(state.stack[-1])
+    _uspi_summary("verify_summary")
+    ms = _uspi_ms(started)
+    state.stack, state.bucket, state.bucket_top = state.saved.pop()
+    if state.stack:
+        state.stack[-1][3] += ms
+
+
+def _uspi_entry_begin():
+    if not _uspi_active():
+        return None
+    return time.monotonic()
+
+
+def _uspi_entry_end(started, number):
+    """One entry's live-predicate verification has completed."""
+    if started is not None:
+        state = _USPI_TIMING_STATE
+        state.entries += 1
+        _uspi_note("entry_end", n=state.entries, p=number, ms=_uspi_ms(started))
 
 
 def reject(reason, message=None, *, status=409, diagnostic_reason=None, safe_details=None):
@@ -421,19 +578,26 @@ class _HistoryReadCursor:
                              else None)
         if self.prefix_check is not None and not self.prefix_check():
             self.prefix_check = None
+        uspi_sql = _uspi_sql(query, "exec")
         self.cursor = inputs.connection.execute(query, parameters)
+        _uspi_sql_end(uspi_sql)
 
     def _read(self, method):
+        uspi_sql = _uspi_sql(self.query, "fetch")
         value = getattr(self.cursor, method)()
+        _uspi_sql_end(uspi_sql, 0 if value is None else 1) if method == "fetchone" else None
+        _uspi_sql_end(uspi_sql, len(value)) if method != "fetchone" else None
         rows = [value] if method == "fetchone" else value
         snapshot = tuple(None if row is None else tuple(row) for row in rows)
         key = (self.query, self.parameters, method)
+        uspi_snapshot = _uspi_enter("cursor_snapshot")
         if self.prefix is not None:
             count_prefix_materialization(self.prefix, rows)
         if self.prefix_check is not None:
             self.inputs.snapshot_prefix_rows[key] = (self.prefix, self.prefix_check)
         if key in self.inputs.rows and self.inputs.rows[key] != snapshot:
             raise _head_busy("row-read", f"rows of {self.query[:80]!r}")
+        _uspi_leave(uspi_snapshot)
         self.inputs.rows[key] = snapshot
         return value
 
@@ -470,26 +634,40 @@ class _HistoryReadInputs:
 
     def check(self, *, final=True):
         uspi_started = _uspi_check_begin(final, len(self.rows))
+        uspi_frame = _uspi_enter("inputs_check")
         for object_id, expected in self.objects.items():
+            uspi_cas = _uspi_enter("check_cas_confirm")
             if self.confirm_object is not None:
                 self.confirm_object(object_id, expected, final=final)
+                _uspi_leave(uspi_cas)
                 continue
+            _uspi_leave(uspi_cas)
+            uspi_cas = _uspi_enter("check_cas_read_hash")
             data = self.read_object(object_id)
             if (len(data), hashlib.sha256(data).digest()) != expected:
                 raise ProtocolError("accepted commit object changed during verification")
+            _uspi_leave(uspi_cas)
         for key, expected in self.rows.items():
             query, parameters, method = key
             prefix, fixed = self.snapshot_prefix_rows.get(key, (None, None))
+            uspi_fixed = _uspi_enter("check_row_fixed")
             if fixed is not None and fixed():
+                _uspi_leave(uspi_fixed)
                 _uspi_check_skip()
                 continue
+            _uspi_leave(uspi_fixed)
+            uspi_sql = _uspi_sql(query, "reissue")
             value = getattr(self.connection.execute(query, parameters), method)()
+            _uspi_sql_end(uspi_sql)
             _uspi_check_reissue(uspi_started)
             rows = [value] if method == "fetchone" else value
             if prefix is not None:
                 count_prefix_materialization(prefix, rows)
+            uspi_compare = _uspi_enter("check_row_compare")
             if tuple(None if row is None else tuple(row) for row in rows) != expected:
                 raise _head_busy("row-recheck", f"rows of {query[:80]!r}")
+            _uspi_leave(uspi_compare)
+        _uspi_leave(uspi_frame)
         _uspi_check_end(final, len(self.rows), len(self.objects), uspi_started)
 
 
@@ -698,6 +876,7 @@ class TimelineCommitStore:
         current["verified"].clear()
         current["physical"].clear()
 
+    @_uspi_timed
     def _check_history_version(self, *, version=None, after_read=False):
         before = self._read_version_pin or self._replay_store_version
         after = self._store_version() if version is None else version
@@ -715,12 +894,14 @@ class TimelineCommitStore:
         if after_read:
             self._replay_store_version = after
 
+    @_uspi_timed
     def _check_history_objects(self, *, final=True):
         # CAS is outside SQLite's change boundary. Keep the existing physical
         # byte verification, including for objects consumed by cached ancestry.
         for object_id, expected in self._history_state["objects"].items():
             self._confirm_object(object_id, expected, final=final)
 
+    @_uspi_timed
     def _confirm_object(self, object_id, expected, *, final=True):
         """Require the physical CAS bytes of ``object_id`` to still be ``expected``.
 
@@ -757,6 +938,7 @@ class TimelineCommitStore:
             return None
         return getattr(self.store, "verified_cas", None)
 
+    @_uspi_timed
     def _file_unchanged(self, object_id, expected):
         from .cas import ContentAddressedStore
 
@@ -783,6 +965,7 @@ class TimelineCommitStore:
         # ``_read_object`` only returns bytes whose SHA-256 is ``object_id``.
         return len(data), bytes.fromhex(object_id)
 
+    @_uspi_timed
     def _history_object_value(self, object_id):
         """(size, sha256) of one consumed CAS object, read physically once per scope.
 
@@ -810,6 +993,7 @@ class TimelineCommitStore:
         data = self._read_history_object(object_id)
         return self._object_value(object_id, data)
 
+    @_uspi_timed
     def _sync_replay_memo(self):
         version = self._store_version()
         current = self._verification.current
@@ -953,6 +1137,7 @@ class TimelineCommitStore:
         inputs = self._history_inputs
         return inputs if inputs is not None else self.store.conn
 
+    @_uspi_timed
     def _read_object(self, object_id):
         # Consolidated backup inspection supplies a descriptor-pinned reader;
         # live realms retain their ordinary CAS implementation.
@@ -963,6 +1148,7 @@ class TimelineCommitStore:
 
         return self._cas().read(object_id, verified=self._verified_cas())
 
+    @_uspi_timed
     def _read_history_object(self, object_id):
         data = self._read_object(object_id)
         value = self._object_value(object_id, data)
@@ -984,6 +1170,7 @@ class TimelineCommitStore:
                 raise ProtocolError("accepted commit object changed during verification")
             objects[object_id] = value
 
+    @_uspi_timed
     def _membership(self, project_id, timeline_id):
         row = self.conn.execute("SELECT p.realm_id FROM timelines t JOIN projects p ON p.id=t.project_id "
                                 "WHERE t.id=? AND t.project_id=? AND t.archived_at IS NULL",
@@ -1067,9 +1254,12 @@ class TimelineCommitStore:
             while traversal["pending"]:
                 node = traversal["pending"].popleft()
                 traversal["current"] = node
+                uspi_entry = _uspi_entry_begin()
                 ledger, history, archived = traversal["nodes"][node]
+                uspi_live = _uspi_enter("entry_live_rows")
                 live_ledger = self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=?", (node[2],)).fetchone()
                 live_history = self.conn.execute("SELECT * FROM timeline_commit_history WHERE publication_id=?", (node[2],)).fetchone()
+                _uspi_leave(uspi_live)
                 if (live_ledger is None or live_history is None
                         or dict(live_ledger) != dict(ledger) or dict(live_history) != dict(history)):
                     raise ProtocolError("accepted commit history changed during verification")
@@ -1080,6 +1270,7 @@ class TimelineCommitStore:
                     self._verify_accepted_record(ledger, history, allow_archived=archived)
                 finally:
                     active.remove(node)
+                _uspi_entry_end(uspi_entry, uspi_pass)
             # Authenticate dependencies before their consumers; reject indirect
             # cycles as well as the direct recursion caught by active above.
             remaining = {node: len(deps) for node, deps in traversal["dependencies"].items()}
@@ -1136,10 +1327,13 @@ class TimelineCommitStore:
         finally:
             current["traversal"] = None
             _uspi_pass_note("verify_end", uspi_pass, uspi_started)
+            _uspi_pass_end(uspi_pass, uspi_started)
 
+    @_uspi_timed
     def _verify_accepted_record(self, row, edge, *, allow_archived=False):
         from .timeline_commit import CommitRejected
         try:
+            uspi_frame = _uspi_enter("record_parse_valid")
             data, records = json.loads(row["result_json"]), json.loads(edge["records_json"])
             metadata = json.loads(edge["metadata_json"])
             previous = {"revision_id": edge["previous_revision_id"], "publication_id": edge["previous_publication_id"]}
@@ -1208,6 +1402,8 @@ class TimelineCommitStore:
                 valid = valid and payload == expected
             if not valid:
                 raise ValueError()
+            _uspi_leave(uspi_frame)
+            uspi_frame = _uspi_enter("record_closure_checks")
             prepared = {**data, "records": records, "expected_head": previous}
             if has_materialization(prepared):
                 project, timeline = edge["project_id"], edge["timeline_id"]
@@ -1219,12 +1415,14 @@ class TimelineCommitStore:
                     raise ValueError()
                 self._check_inherited_allocations(project, timeline, records, allocations, edge["project_seq"],
                                                    allow_archived=allow_archived)
+            _uspi_leave(uspi_frame)
             if "steps" in records:
                 self._accepted_replay(row, edge, data, metadata, records, previous, prefix[seq - 1]["event_hash"],
                                       allow_archived=allow_archived)
         except (KeyError, TypeError, ValueError, IndexError, ValidationError, ConflictError, CommitRejected) as exc:
             raise ProtocolError("accepted commit record is corrupt") from exc
 
+    @_uspi_timed
     def _event_prefix(self, project_id, timeline_id, *, through=None):
         from .timeline_commit_baseline import _json, _require
 
@@ -1248,25 +1446,35 @@ class TimelineCommitStore:
         prefix.extend(dict(event) for event in events)
         return prefix
 
+    @_uspi_timed
     def _accepted_replay(self, row, edge, data, metadata, records, previous, events, *, allow_archived):
         base = {"revision_id": data["base_revision_id"], "publication_id": data["base_publication_id"]}
         replay_request = {**metadata, "commands": data["commands"],
                           "base_revision_id": base["revision_id"], "base_publication_id": base["publication_id"]}
+        uspi_frame = _uspi_enter("replay_source_closure")
         source = self.revision_closure(edge["project_id"], edge["timeline_id"], previous["revision_id"],
                                        allow_archived=allow_archived)
+        _uspi_leave(uspi_frame)
+        uspi_frame = _uspi_enter("replay_continuations")
         continuations = self._binding_continuations(
             edge["project_id"], edge["timeline_id"], base["publication_id"], previous,
             allow_archived=allow_archived,
         )
+        _uspi_leave(uspi_frame)
+        uspi_frame = _uspi_enter("replay_inverse_history")
         history = self._inverse_stage_history(edge["project_id"], edge["timeline_id"], records,
                                               allow_archived=allow_archived)
+        _uspi_leave(uspi_frame)
         prepared = {"records": records, "expected_head": previous, "canonical_document": data["canonical_document"]}
+        uspi_frame = _uspi_enter("replay_base_closure")
         # An accepted commit's base is usually its previous publication, so one
         # authenticated read of that revision serves both closures. A rebased
         # commit names another base, which is read as before.
         original = (source if base["revision_id"] == previous["revision_id"] else
                     self.revision_closure(edge["project_id"], edge["timeline_id"], base["revision_id"],
                                          allow_archived=allow_archived))
+        _uspi_leave(uspi_frame)
+        uspi_frame = _uspi_enter("replay_key")
         realm = self.conn.execute("SELECT realm_id FROM projects WHERE id=?", (edge["project_id"],)).fetchone()
         # Entry bytes alone do not cover mutable source rows or event prefixes.
         # Resolve those afresh before reusing the pure recorder/capture checks.
@@ -1275,6 +1483,7 @@ class TimelineCommitStore:
                "source": source, "base": original, "continuations": {key: sorted(value) for key, value in continuations.items()}, "history": history,
                "events": events, "realm": list(realm) if realm else None}),
                self._history_chain(edge))
+        _uspi_leave(uspi_frame)
         verified = self._verification.current["verified"]
         arguments = (row, edge, data, metadata, replay_request, prepared,
                      original, source, continuations, history)
@@ -1291,6 +1500,7 @@ class TimelineCommitStore:
             return connection.execute(query, parameters, prefix=prefix).fetchall()
         return connection.execute(query, parameters).fetchall()
 
+    @_uspi_timed
     def _history_chain(self, edge):
         chains = self._history_state["chains"]
         scope = (edge["project_id"], edge["timeline_id"])
@@ -1312,21 +1522,31 @@ class TimelineCommitStore:
             self._history_state["chain_tails"][scope] = (ordinal, previous)
         return chains[(*scope, ordinal)]
 
+    @_uspi_timed
     def _verify_accepted_replay(self, row, edge, data, metadata, replay_request, prepared,
                                 original, source, continuations, history):
         from .timeline_commit_auth import validate
         sequential = None
+        uspi_frame = _uspi_enter("replay_prepare")
         if _PRIVATE_EXECUTION in metadata:
+            _uspi_leave(uspi_frame)
+            uspi_frame = _uspi_enter("replay_sequential")
             replay_request, prepared, sequential = self._historical_sequential(
                 metadata[_PRIVATE_EXECUTION], row, edge, data, prepared, original, source,
                 continuations, history,
             )
         else:
             from .timeline_commit_auth import sequential_proof_required
+            _uspi_leave(uspi_frame)
+            uspi_frame = _uspi_enter("replay_proof_required")
             if sequential_proof_required(prepared, source, continuations):
                 raise ValueError("historical sequential proof is missing")
+        _uspi_leave(uspi_frame)
+        uspi_frame = _uspi_enter("replay_validate")
         validate(replay_request, prepared, source, original, continuations, history, sequential=sequential)
+        _uspi_leave(uspi_frame)
 
+    @_uspi_timed
     def _historical_sequential(self, execution, row, edge, data, accepted, base, source, continuations, history):
         from .timeline_commit_auth import validate_sequential_capture
         from .timeline_commit_port import route_path
@@ -1372,6 +1592,7 @@ class TimelineCommitStore:
             request, prepared, capture, source, base, continuations, history,
         )
 
+    @_uspi_timed
     def _check_inherited_allocations(self, project, timeline, records, allocations, before_seq=None,
                                      *, allow_archived=False):
         inverse_refs = {d["key"].removeprefix("materialization.source:")
@@ -1495,6 +1716,7 @@ class TimelineCommitStore:
                     result = read(reader)
                 memo_fallback = reader._verification.current["memo_fallback"]
             _uspi_note("snapshot_read_end")
+            _uspi_summary("read_summary")
             # Release the SQLite snapshot before reading the live counters.
             snapshot.close()
 
@@ -1538,6 +1760,7 @@ class TimelineCommitStore:
                     self._replay_store_version = actual
                 self.store.verified_cas.update(reader.store.verified_cas)
                 _uspi_note("final_fence_end")
+                _uspi_summary("fence_summary")
                 return result
 
     def verified_head(self, project_id, timeline_id, *, verify_selections):
@@ -1557,6 +1780,7 @@ class TimelineCommitStore:
     def head(self, project_id, timeline_id):
         return self._head_entry(project_id, timeline_id)[0]
 
+    @_uspi_timed
     def _head_entry(self, project_id, timeline_id, *, selected_head=False):
         with self.store._mutex:
             self._membership(project_id, timeline_id)
@@ -1599,6 +1823,7 @@ class TimelineCommitStore:
             self._history_state["heads"][(project_id, timeline_id)] = dict(row)
             return dict(row), entry
 
+    @_uspi_timed
     @_evaluation
     def history_entry(self, project_id, timeline_id, publication_id, *, allow_archived=False, ledgers=None):
         entry = self._history_entry_view(project_id, timeline_id, publication_id,
@@ -1611,6 +1836,7 @@ class TimelineCommitStore:
                                   allow_archived=allow_archived)
         return detached(entry)
 
+    @_uspi_timed
     @_evaluation
     def _history_entry_view(self, project_id, timeline_id, publication_id, *, allow_archived=False, selected_head=False,
                             ledgers=None):
@@ -1666,6 +1892,7 @@ class TimelineCommitStore:
                 self._history_state["entries"][identity] = (dict(row), dict(ledger), entry)
             return entry
 
+    @_uspi_timed
     @_evaluation
     def _read_history(self, project_id, timeline_id, *, cursor, limit):
         # The bound is detached from the process's verified state and remains
@@ -1704,6 +1931,7 @@ class TimelineCommitStore:
             return self._history_page(project_id, timeline_id, through, bound,
                                       after_publication_id=after_publication_id, cursor=cursor, limit=limit, _entry_views=True)
 
+    @_uspi_timed
     def _history_page(self, project_id, timeline_id, through, bound, *,
                       after_publication_id=None, cursor=None, limit, _entry_views=False):
         if bound["revision_id"] != through["revision_id"]:
@@ -1757,6 +1985,7 @@ class TimelineCommitStore:
                 "seq": items[-1]["receipt"]["project_seq"][0]}).encode()).decode()
         return {"items": items, "next_cursor": next_cursor, "head": detached(through)}
 
+    @_uspi_timed
     @_evaluation
     def revision_closure(self, project_id, timeline_id, revision_id, *, allow_archived=False):
         with self.store._mutex:
@@ -1826,6 +2055,7 @@ class TimelineCommitStore:
                 return document
             reject("dependency_unavailable", "source revision closure is unavailable")
 
+    @_uspi_timed
     def _verify_inputs(self, document):
         for pin in document["dependency_manifest"]["documents"]:
             row = self.conn.execute("SELECT c.content_json, c.content_size, b.kind FROM timeline_document_input_contents c "
@@ -1950,6 +2180,7 @@ class TimelineCommitStore:
             return {"shot_revision": shot, "internal_timeline_revision": image,
                     "media": document["dependency_manifest"]["media"], "documents": document["dependency_manifest"]["documents"]}
 
+    @_uspi_timed
     def _verify_parent_rows(self, document):
         parent_id = document["parent_revision"]["revision_id"]
         occurrences = document["parent_revision"]["payload"]["occurrences"]
@@ -1979,6 +2210,7 @@ class TimelineCommitStore:
     def _image(row):
         return {"revision_id": row["id"], "content_digest": row["content_digest"], "payload": json.loads(row["payload_json"])}
 
+    @_uspi_timed
     def _validate_closure(self, document, *, allow_archived=False):
         from .visual_seam import parent_clips
 
@@ -2007,10 +2239,14 @@ class TimelineCommitStore:
             if len({image["revision_id"] for image in images}) != len(images):
                 reject("invalid_closure", status=422)
             for image in images:
+                uspi_frame = _uspi_enter("closure_image_digest")
                 if digest(image["payload"]) != image["content_digest"]:
                     reject("invalid_closure", "revision content digest mismatch", status=422)
+                _uspi_leave(uspi_frame)
                 owner_id = image.get(identity, timeline_id)
+                uspi_frame = _uspi_enter("closure_image_rows")
                 existing = self.conn.execute(f"SELECT * FROM {table} WHERE id=?", (image["revision_id"],)).fetchone()
+                _uspi_leave(uspi_frame)
                 if existing is not None and (existing["project_id"] != project_id or existing[identity] != owner_id
                         or existing["payload_json"] != canonical_json(image["payload"]) or existing["content_digest"] != image["content_digest"]):
                     reject("revision_identity_mismatch")
@@ -2078,9 +2314,12 @@ class TimelineCommitStore:
                                     "WHERE p.project_id=? AND p.relation='managed' AND o.digest=?", (project_id, pin["media_id"][7:])).fetchone()
             if row is None:
                 reject("dependency_unavailable")
+            uspi_frame = _uspi_enter("closure_media_identity")
             size, sha = self._history_object_value(pin["media_id"][7:])
+            _uspi_leave(uspi_frame)
             if size != row["size"] or "sha256:" + sha.hex() != pin["media_id"]:
                 reject("dependency_unavailable")
+        uspi_frame = _uspi_enter("closure_collect_media")
         payload_media = set()
         def collect(value):
             if isinstance(value, dict):
@@ -2095,6 +2334,7 @@ class TimelineCommitStore:
                     collect(child)
         for image in [parent, *shots, *internals]:
             collect(image["payload"])
+        _uspi_leave(uspi_frame)
         if not payload_media <= {m["media_id"] for m in media}:
             reject("invalid_closure", "unaccounted media", status=422)
         pins = manifest["documents"]
@@ -2104,6 +2344,7 @@ class TimelineCommitStore:
         if existing is not None:
             self._verify_parent_rows(document)
 
+    @_uspi_timed
     def _binding_continuations(self, project, timeline, base_publication, expected, *, allow_archived=False):
         continuations, cursor, seen = {}, expected, set()
         while cursor is not None and cursor["publication_id"] != base_publication:
@@ -2123,6 +2364,7 @@ class TimelineCommitStore:
                    diagnostic_reason="store_history_base_outside_ancestry")
         return continuations
 
+    @_uspi_timed
     def _inverse_stage_history(self, project, timeline, records, *, allow_archived=False):
         """Pass only store-authenticated undo sources to inverse-stage auth."""
         if not any(binding.get("key") == "inverse.stage"
