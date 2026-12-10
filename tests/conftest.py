@@ -212,4 +212,23 @@ def stage1_runtime_environment(tmp_path_factory: pytest.TempPathFactory) -> Path
         [str(pip), "install", "--no-index", "--no-deps", "--force-reinstall", *(str(wheel) for wheel in wheels)],
         check=True,
     )
+
     return environment
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Diagnostic (38-L6 macOS spawn): pytest shortens a long assertion message,
+    which hid the spawned host's own failure line in the macOS host-spawn job.
+    Repeat the unshortened message and the test's Runtime log."""
+    outcome = yield
+    report = outcome.get_result()
+    if report.when == "call" and report.failed:
+        message = getattr(getattr(report.longrepr, "reprcrash", None), "message", None)
+        base = Path(item.funcargs["tmp_path"]).resolve() if "tmp_path" in item.funcargs else None
+        log = base / "runtime.log" if base is not None else None
+        print("\n--- 38-L6 macOS spawn diagnostic: unshortened failure ---")
+        if isinstance(message, str):
+            print(message)
+        if log is not None and log.is_file():
+            print(f"--- {log} ---")
