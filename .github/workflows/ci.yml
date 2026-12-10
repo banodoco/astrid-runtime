@@ -336,7 +336,8 @@ jobs:
                   if module is not None and logger is not None and not getattr(logger, "_l6_wrapped", False):
                       def _wrapped(error, _logger=logger):
                           try:
-                              with open(os.environ["L6_IMPORT_TRACE"], "a") as trace:
+                              # The Runtime hands the host an allowlisted environment only.
+                              with open("/Users/runner/work/_temp/l6-import-trace.log", "a") as trace:
                                   traceback.print_exception(error, file=trace)
                           except Exception:
                               pass
