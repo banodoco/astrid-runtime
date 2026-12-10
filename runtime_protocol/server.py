@@ -13,11 +13,12 @@ import threading
 import time
 import traceback
 import uuid
+from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from .errors import RuntimeErrorBase, AuthorizationError, BodyTooLargeError, ConflictError, ForbiddenError, NotFoundError, ProtocolError, InvalidRequestError, RetiredRouteError
+from .errors import RuntimeErrorBase, AuthorizationError, BodyTooLargeError, CapabilityUnavailableError, ConflictError, ForbiddenError, NotFoundError, ProtocolError, InvalidRequestError, RetiredRouteError, ValidationError
 from .service import PROJECT_ELEMENTS_PREFIX, reject_retired_timeline_writer, validate_idempotency_key
 from .cas import IO_CHUNK_BYTES
 from .store import PACK_ID_RE, PACK_DIGEST_RE, pack_asset_path
@@ -814,6 +815,69 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         # remains 202 and its body is relayed without a route-added field.
         return self._send(202, result)
 
+    def _clip_render(self, *, lookup_only=False):
+        """One bounded step of the installed SDK's clip request orchestration."""
+        if urlsplit(self.path).query:
+            raise ProtocolError("clip render does not accept a query string")
+        for scope in ("tasks:write", "tasks:read", "projects:read", "objects:read"):
+            self._identity(scope)
+        body = self._project_mutation_body()
+        key = self._idempotency_key()
+        daemon = getattr(self.server, "daemon_runtime", None)
+        if getattr(daemon, "authoring_profile", None) != "astrid":
+            raise CapabilityUnavailableError("clip rendering requires the installed Astrid host profile")
+        # Like the selected authoring provider, this fixed import is confined
+        # to the explicit Astrid profile. Neutral Runtime never imports Agent.
+        from astrid.sdk.invocation import invoke_host_clip_render
+        from astrid.sdk.exceptions import AstridSDKError
+
+        runtime = self.runtime
+        with runtime.store._mutex, runtime.store._transaction():
+            runtime._assert_mutation_admitted()
+            snapshot, authority = runtime.store.freeze_clip_render_request(body)
+
+            def show(task_id):
+                return runtime._task_resource(runtime.task(task_id))
+
+            def listing(project, **kwargs):
+                page = runtime.list_project_tasks(project, **kwargs)
+                return page["items"], page.get("next_cursor")
+
+            client = SimpleNamespace(
+                tasks=SimpleNamespace(show=show, list=listing, list_managed_outputs=runtime.managed_outputs),
+                media=SimpleNamespace(read_bytes=lambda digest: runtime.object(digest)[1]),
+            )
+            receipt = None
+
+            def submit(capability, inputs, stage_key):
+                nonlocal receipt
+                if capability not in {"rendering.clip_check", "rendering.clip_copy"}:
+                    raise ValidationError("clip provider selected an unsupported capability")
+                registered = runtime.store.conn.execute(
+                    "SELECT definition_digest FROM capabilities WHERE id=?", (capability,),
+                ).fetchone()
+                if registered is None:
+                    raise CapabilityUnavailableError("clip renderer host is unavailable")
+                admitted = runtime.create_task({
+                    "project": authority["project_id"], "capability_id": capability,
+                    "capability_digest": registered["definition_digest"],
+                    "input_object_ids": authority["input_object_ids"],
+                    "idempotency_key": stage_key, "spec": {"inputs": inputs},
+                }, enforce_readiness=True)
+                receipt = runtime.committed_receipt("task.create", authority["project_id"], stage_key,
+                                                    project_id=authority["project_id"])
+                return runtime._task_resource(admitted)
+
+            stage_key = ("clip-lookup-" if lookup_only else "clip-render-") + hashlib.sha256(key.encode()).hexdigest()
+            try:
+                result = invoke_host_clip_render(
+                    client, snapshot=snapshot, authority=authority, clip=body["clip"], submit=submit,
+                    idempotency_key=stage_key, lookup_only=lookup_only,
+                )
+            except AstridSDKError as exc:
+                raise ValidationError(str(exc)) from exc
+            return self._send(200, {"data": result, "receipt": receipt})
+
     def _route(self):
         path = [unquote(x) for x in urlsplit(self.path).path.split("/") if x]
         method = self.command
@@ -1401,6 +1465,8 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             resource = self.runtime._task_resource(value)
             project_id = value["run"].get("project_id") or "unscoped"
             return self._send(201, {"data": resource, "receipt": self.runtime.committed_receipt("task.create", project_id, body.get("idempotency_key"), project_id=project_id)})
+        if path in (["v1", "clip-renders"], ["v1", "clip-renders", "lookup"]) and method == "POST":
+            return self._clip_render(lookup_only=len(path) == 3)
         if path == ["v1", "delegated-tasks"] and method == "POST":
             identity = self._identity("worker:execute")
             key = self._idempotency_key()

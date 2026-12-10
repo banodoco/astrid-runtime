@@ -6042,6 +6042,10 @@ class RuntimeService:
             "height": prepared["request"]["height"],
             "duration_seconds": prepared["request"]["duration_seconds"],
         }
+        if prepared["content_type"] == "image" and prepared.get("probed_dimensions"):
+            for key in ("width", "height"):
+                if details[key] is None:
+                    details[key] = prepared["probed_dimensions"][key]
         provenance = {
             "source": "external_upload",
             "origin": "imported",
@@ -6165,6 +6169,11 @@ class RuntimeService:
                 "-threads", "1", "-f", "framehash", "-"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=True)
             if not any(line and not line.startswith(b"#") for line in decoded.stdout.splitlines()):
                 raise ValidationError("media import has no decodable media frames")
+            if kind == "video":
+                width, height = streams[0].get("width"), streams[0].get("height")
+                if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+                    raise ValidationError("media import has invalid visual dimensions")
+                return {"width": width, "height": height}
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise ValidationError("media import is not locally decodable (ffprobe and ffmpeg are required)") from exc
 
@@ -6186,7 +6195,7 @@ class RuntimeService:
                     project, data, media_type=media_type, original_name=original_name,
                     expected_digest=expected_digest, actor_id=actor_id, width=width, height=height,
                     duration_seconds=duration_seconds, idempotency_key=idempotency_key)
-            self._validate_media_file(data, media_type)
+            prepared["probed_dimensions"] = self._validate_media_file(data, media_type)
             ingested = self.ingest(prepared["project"]["id"], data,
                 media_type=prepared["request"]["media_type"], original_name=prepared["request"]["original_name"],
                 expected_digest=prepared["request"]["expected_digest"],
