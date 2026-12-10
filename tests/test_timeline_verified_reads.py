@@ -3,6 +3,7 @@ import copy
 import json
 import sqlite3
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, redirect_stderr
 from urllib.parse import quote
@@ -15,7 +16,7 @@ from runtime_protocol.errors import AuthorizationError, HeadBusyError, RuntimeEr
 from runtime_protocol.logs import RotatingLog
 from runtime_protocol.service import RuntimeService
 from runtime_protocol.timeline_commit_port import digest
-from runtime_protocol.timeline_commit_store import TimelineCommitStore
+from runtime_protocol.timeline_commit_store import TimelineCommitStore, _HistoryReadInputs
 from test_timeline_commit_authentication import body, provider
 from test_timeline_commit_integration import film
 from test_timeline_commit_port import commit, service
@@ -571,3 +572,91 @@ def test_http_history_refuses_repeated_external_writes_during_verification(servi
     assert public.error["message"] == "accepted commit inputs changed during verification"
     assert any("moved" in record.getMessage() and "files" in record.getMessage() for record in caplog.records)
     assert not any(commits._history_state.values())
+
+
+def test_isolated_history_reuses_confirmed_entry_rows_between_passes(service, monkeypatch):
+    provider(service)
+    first = commit(service, body(service))
+    second = commit(service, next_request(service), key="second")
+    commits, _ = service._timeline_commits()
+    commits.clear_replay_memo()
+    open_snapshot = service.store._read_snapshot
+    check = _HistoryReadInputs.check
+    traces = {}
+    checks = []
+
+    @contextmanager
+    def trace_snapshot(**kwargs):
+        with open_snapshot(**kwargs) as connection:
+            queries = traces[connection] = []
+            connection.set_trace_callback(queries.append)
+            yield connection
+
+    def trace_check(inputs, *, final=True):
+        queries = traces.get(inputs.connection)
+        if queries is None:
+            return check(inputs, final=final)
+        start = len(queries)
+        result = check(inputs, final=final)
+        checks.append((final, queries[start:]))
+        return result
+
+    monkeypatch.setattr(service.store, "_read_snapshot", trace_snapshot)
+    monkeypatch.setattr(_HistoryReadInputs, "check", trace_check)
+    request = handler(service, "commits?limit=50")
+    request._dispatch()
+    assert request.reply[0] == 200, request.error
+    assert request.reply[1]["head"]["publication_id"] == second["receipt"]["receipt_id"]
+    assert {first["receipt"]["receipt_id"], second["receipt"]["receipt_id"]} <= {
+        entry["publication_id"] for entry in request.reply[1]["items"]
+    }
+    assert len(traces) == 1
+    assert sum(not final for final, _ in checks) >= 4
+    for prefix in (
+        "SELECT * FROM command_idempotency WHERE txn_id=",
+        "SELECT * FROM timeline_commit_history WHERE publication_id=",
+        "SELECT * FROM timeline_events WHERE id=",
+        "SELECT * FROM parent_composition_revisions WHERE id=",
+    ):
+        intermediate = Counter(query for final, queries in checks if not final
+                               for query in queries if query.startswith(prefix))
+        final_queries = {query for final, queries in checks if final
+                         for query in queries if query.startswith(prefix)}
+        assert intermediate, prefix
+        assert set(intermediate.values()) == {1}, (prefix, intermediate)
+        assert set(intermediate) <= final_queries, prefix
+
+
+@pytest.mark.parametrize("movement", ["transaction", "factory"])
+def test_isolated_history_confirmed_entry_rows_fall_back_on_guard_loss(service, movement):
+    provider(service)
+    accepted = commit(service, body(service))
+    publication = accepted["receipt"]["receipt_id"]
+    query = "SELECT * FROM command_idempotency WHERE txn_id=?"
+    with service.store._read_snapshot(owner_only=False) as connection:
+        inputs = _HistoryReadInputs(connection, lambda _: pytest.fail("unexpected CAS read"))
+        queries = []
+        connection.set_trace_callback(queries.append)
+        with inputs.snapshot_prefixes(entries=True):
+            assert inputs.execute(query, (publication,)).fetchone()["txn_id"] == publication
+            inputs.check(final=False)
+            before = len(queries)
+            inputs.check(final=False)
+            assert len(queries) == before
+            inputs.check()  # The final recheck runs even while the guard is fixed.
+            assert len(queries) == before + 1
+            if movement == "transaction":
+                connection.rollback()
+                with closing(sqlite3.connect(service.store.db_path, isolation_level=None)) as writer:
+                    writer.execute("UPDATE command_idempotency SET created_at=created_at || ' changed' WHERE txn_id=?",
+                                   (publication,))
+                connection.execute("BEGIN")
+            else:
+                def convert(cursor, row):
+                    values = list(row)
+                    index = [column[0] for column in cursor.description].index("created_at")
+                    values[index] += " changed"
+                    return sqlite3.Row(cursor, tuple(values))
+                connection.row_factory = convert
+            with pytest.raises(HeadBusyError, match="changed during verification"):
+                inputs.check(final=False)

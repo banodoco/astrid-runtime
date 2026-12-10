@@ -282,6 +282,42 @@ def _evaluation(method):
     return evaluate
 
 
+# Only deterministic SQL consumed by the history entry/closure verifier is
+# eligible. Membership, arbitrary queries, and the final check keep their
+# original recheck path; an unknown query must opt in explicitly.
+_SNAPSHOT_ENTRY_QUERIES = frozenset({
+    "SELECT * FROM command_idempotency WHERE txn_id=?",
+    "SELECT resulting_stream_seq, last_project_seq FROM command_idempotency WHERE txn_id=?",
+    "SELECT * FROM timeline_commit_history WHERE publication_id=?",
+    "SELECT * FROM timeline_commit_history WHERE publication_id=? AND project_id=? AND timeline_id=?",
+    "SELECT project_seq FROM timeline_commit_history WHERE publication_id=?",
+    "SELECT * FROM timeline_events WHERE id=? AND timeline_id=?",
+    "SELECT kind, payload_json FROM timeline_events WHERE id=? AND timeline_id=?",
+    "SELECT * FROM timeline_events WHERE timeline_id=? AND id>? ORDER BY id",
+    "SELECT * FROM timeline_events WHERE timeline_id=? AND id>? ORDER BY id LIMIT ?",
+    "SELECT * FROM parent_composition_revisions WHERE id=? AND project_id=? AND timeline_id=?",
+    "SELECT * FROM shot_revisions WHERE id=? AND project_id=?",
+    "SELECT * FROM internal_timeline_revisions WHERE id=? AND project_id=?",
+    "SELECT * FROM parent_composition_revisions WHERE id=?",
+    "SELECT * FROM shot_revisions WHERE id=?",
+    "SELECT * FROM internal_timeline_revisions WHERE id=?",
+    "SELECT 1 FROM parent_composition_revisions WHERE id=?",
+    "SELECT * FROM composition_revision_occurrences WHERE parent_revision_id=? ORDER BY ordinal",
+    "SELECT dependency_kind, dependency_id, content_digest, ordinal FROM composition_revision_dependencies "
+    "WHERE parent_revision_id=? ORDER BY ordinal",
+    "SELECT project_id FROM timelines WHERE id=?",
+    "SELECT project_id FROM project_shots WHERE id=?",
+    "SELECT o.size FROM objects o JOIN project_objects p ON p.digest=o.digest "
+    "WHERE p.project_id=? AND p.relation='managed' AND o.digest=?",
+    "SELECT c.content_json, c.content_size, b.kind FROM timeline_document_input_contents c "
+    "JOIN timeline_document_input_bindings b ON b.content_digest=c.content_digest "
+    "JOIN timeline_document_input_links l ON l.project_id=b.project_id AND l.document_id=b.document_id "
+    "AND l.document_version=b.document_version AND l.content_digest=b.content_digest "
+    "WHERE l.project_id=? AND l.timeline_id=? AND l.revision_id=? AND b.document_id=? "
+    "AND b.document_version=? AND b.content_digest=? LIMIT 1",
+})
+
+
 class _HistoryReadCursor:
     def __init__(self, inputs, query, parameters, *, prefix=None):
         self.inputs, self.query, self.parameters = inputs, query, parameters
@@ -289,6 +325,13 @@ class _HistoryReadCursor:
         self.prefix_check = inputs.snapshot_prefix_watch() if self.prefix is not None else None
         if self.prefix_check is not None and not self.prefix_check():
             self.prefix_check = None
+        self.entry_check = None
+        if (self.prefix is None and inputs.snapshot_entry_reuse
+                and query in _SNAPSHOT_ENTRY_QUERIES
+                and inputs.snapshot_prefix_watch is not None):
+            fixed = inputs.snapshot_prefix_watch()
+            if fixed is not None and fixed():
+                self.entry_check = fixed
         self.cursor = inputs.connection.execute(query, parameters)
 
     def _read(self, method):
@@ -302,6 +345,10 @@ class _HistoryReadCursor:
         if key in self.inputs.rows and self.inputs.rows[key] != snapshot:
             raise _head_busy("row-read", f"rows of {self.query[:80]!r}")
         self.inputs.rows[key] = snapshot
+        if self.entry_check is not None:
+            # Preserve the first observation's guard. Even another identical
+            # fetch cannot establish continuity after the original guard fell.
+            self.inputs.snapshot_entry_rows.setdefault(key, (self.entry_check, False))
         return value
 
     def fetchone(self):
@@ -322,18 +369,21 @@ class _HistoryReadInputs:
         self.rows, self.objects = {}, {}
         self.snapshot_prefix_watch = None
         self.snapshot_prefix_rows = {}
+        self.snapshot_entry_reuse = False
+        self.snapshot_entry_rows = {}
 
     def execute(self, query, parameters=(), *, prefix=None):
         return _HistoryReadCursor(self, query, tuple(parameters), prefix=prefix)
 
     @contextmanager
-    def snapshot_prefixes(self):
-        previous = self.snapshot_prefix_watch
+    def snapshot_prefixes(self, *, entries=False):
+        previous = self.snapshot_prefix_watch, self.snapshot_entry_reuse
         self.snapshot_prefix_watch = getattr(self.connection, "_watch_history_prefix", None)
+        self.snapshot_entry_reuse = entries
         try:
             yield
         finally:
-            self.snapshot_prefix_watch = previous
+            self.snapshot_prefix_watch, self.snapshot_entry_reuse = previous
 
     def check(self, *, final=True):
         for object_id, expected in self.objects.items():
@@ -348,12 +398,19 @@ class _HistoryReadInputs:
             prefix, fixed = self.snapshot_prefix_rows.get(key, (None, None))
             if fixed is not None and fixed():
                 continue
+            entry_fixed, confirmed = self.snapshot_entry_rows.get(key, (None, False))
+            if not final and confirmed and entry_fixed is not None and entry_fixed():
+                continue
             value = getattr(self.connection.execute(query, parameters), method)()
             rows = [value] if method == "fetchone" else value
             if prefix is not None:
                 count_prefix_materialization(prefix, rows)
             if tuple(None if row is None else tuple(row) for row in rows) != expected:
                 raise _head_busy("row-recheck", f"rows of {query[:80]!r}")
+            if entry_fixed is not None and entry_fixed():
+                # Only a matching recheck may earn reuse, and only for
+                # intermediate checks in this continuously pinned snapshot.
+                self.snapshot_entry_rows[key] = (entry_fixed, True)
 
 
 class TimelineCommitStore:
@@ -1499,7 +1556,12 @@ class TimelineCommitStore:
     def _read_history(self, project_id, timeline_id, *, cursor, limit):
         # The bound is detached from the process's verified state and remains
         # fixed for pagination, including after our own next accepted commit.
-        with self.store._mutex:
+        # The isolated snapshot can reuse confirmed entry rows between passes;
+        # the live path and the final per-entry recheck remain unchanged.
+        inputs = self._history_inputs
+        prefix_scope = (inputs.snapshot_prefixes(entries=True)
+                        if self._snapshot_version is not None and inputs is not None else nullcontext())
+        with prefix_scope, self.store._mutex:
             if cursor is None:
                 through, bound = self._head_entry(project_id, timeline_id)
                 bound = detached(bound)
