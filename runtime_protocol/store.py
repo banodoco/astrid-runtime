@@ -2366,9 +2366,13 @@ class RealmStore:
         construct the snapshot/authority passed to the trusted clip provider.
         The HTTP route keeps this transaction through ordinary task admission.
         """
-        if (not isinstance(request, dict) or set(request) != {"project", "revision", "clip"}
-                or any(not isinstance(value, str) or not value.strip() for value in request.values())):
-            raise ValidationError("clip render requires exactly project, revision and clip")
+        required = {"project", "revision", "clip"}
+        if (not isinstance(request, dict) or not required <= set(request)
+                or set(request) - (required | {"quality"})
+                or any(not isinstance(request[field], str) or not request[field].strip() for field in required)):
+            raise ValidationError("clip render requires exactly project, revision and clip, with optional quality")
+        if request.get("quality", "full") not in ("full", "preview"):
+            raise ValidationError("clip render quality must be full or preview")
         project_id = self._project(request["project"])["id"]
         revision = self.conn.execute(
             "SELECT timeline_id FROM parent_composition_revisions WHERE id=? AND project_id=?",

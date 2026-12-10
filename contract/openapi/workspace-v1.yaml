@@ -1204,6 +1204,7 @@ components:
         project: { type: string, minLength: 1 }
         revision: { type: string, minLength: 1, description: Saved canonical parent revision; must still be the current head of a timeline in this project. }
         clip: { type: string, minLength: 1 }
+        quality: { type: string, enum: [full, preview], default: full, description: Managed copy quality; omission preserves the manual full-quality request. }
     ClipRenderResult:
       type: object
       additionalProperties: false

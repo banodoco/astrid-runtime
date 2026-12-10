@@ -80,3 +80,46 @@ def test_generated_clip_request_transports_only_selector_and_key():
     assert [row[1] for row in calls] == ["/v1/clip-renders", "/v1/clip-renders/lookup"]
     assert all(row[0] == "POST" and row[2] == {"project": "p", "revision": "r", "clip": "c"}
                and row[3]["Idempotency-Key"] == "key" for row in calls)
+
+
+@pytest.mark.parametrize("quality", ["full", "preview"])
+def test_clip_request_quality_does_not_change_frozen_snapshot_or_authority(canonical_scene, quality):
+    f = canonical_scene
+    _publish(f)
+    store = f["service"].store
+    request = {"project": f["project"], "revision": "parent-1", "clip": "scene-a"}
+    with store._mutex, store._transaction():
+        manual = store.freeze_clip_render_request(request)
+        explicit = store.freeze_clip_render_request({**request, "quality": quality})
+    assert explicit == manual
+    assert store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("quality", [None, "", "unknown", "Preview", 1, True, [], {}])
+def test_clip_request_rejects_unknown_quality(canonical_scene, quality):
+    f = canonical_scene
+    _publish(f)
+    store = f["service"].store
+    request = {"project": f["project"], "revision": "parent-1", "clip": "scene-a", "quality": quality}
+    with pytest.raises(ValidationError, match="quality"):
+        store.freeze_clip_render_request(request)
+    assert store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("quality", ["preview", "full"])
+def test_generated_clip_request_transports_explicit_quality(quality):
+    from astrid_runtime_client import WorkspaceClient
+    client = WorkspaceClient("http://127.0.0.1:1234", "fixture")
+    calls = []
+
+    def request(method, path, *, body, headers, **kwargs):
+        calls.append((method, path, json.loads(body), headers))
+        return 200, {}, b'{"data":{"phase":"check"},"receipt":{"id":"receipt"}}'
+
+    client._request = request
+    for name in ("request_clip_render", "lookup_clip_render"):
+        result = getattr(client, name)(project="p", revision="r", clip="c", idempotency_key="key", quality=quality)
+        assert result["phase"] == "check"
+    assert [row[1] for row in calls] == ["/v1/clip-renders", "/v1/clip-renders/lookup"]
+    assert all(row[0] == "POST" and row[2] == {"project": "p", "revision": "r", "clip": "c", "quality": quality}
+               and row[3]["Idempotency-Key"] == "key" for row in calls)

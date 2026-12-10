@@ -1281,13 +1281,17 @@ class WorkspaceClient:
         status, response_headers, body = self._request("HEAD", f"/v1/objects/{_path_part(object_id)}", headers=headers, expected=(200, 206))
         return ByteResponse(body, status, response_headers)
 
-    def request_clip_render(self, *, project: str, revision: str, clip: str, idempotency_key: str) -> MutationResult:
+    def request_clip_render(self, *, project: str, revision: str, clip: str, idempotency_key: str, quality: str | None = None) -> MutationResult:
         payload = {"project": project, "revision": revision, "clip": clip}
+        if quality is not None:
+            payload["quality"] = quality
         _, _, body = self._request("POST", "/v1/clip-renders", body=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key})
         return self._mutation_json(body)
 
-    def lookup_clip_render(self, *, project: str, revision: str, clip: str, idempotency_key: str) -> MutationResult:
+    def lookup_clip_render(self, *, project: str, revision: str, clip: str, idempotency_key: str, quality: str | None = None) -> MutationResult:
         payload = {"project": project, "revision": revision, "clip": clip}
+        if quality is not None:
+            payload["quality"] = quality
         _, _, body = self._request("POST", "/v1/clip-renders/lookup", body=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key})
         return self._mutation_json(body)
 
