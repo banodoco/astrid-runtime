@@ -317,12 +317,40 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: python -I tests/probe_macos_task_info.py | tee -a "$GITHUB_STEP_SUMMARY"
-      # Windows builtin spawn is deferred to 38-10W (render-observer transport).
-      # macOS native token capture remains a claim for 38-10M.
+      - name: Install import trace for the spawned host (38-L6 macOS diagnostic)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          site="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          test ! -e "$site/sitecustomize.py"
+          cat > "$site/sitecustomize.py" <<'PY'
+          import builtins, os, traceback
+          _original = builtins.__import__
+          def _traced(name, *args, **kwargs):
+              try:
+                  return _original(name, *args, **kwargs)
+              except ModuleNotFoundError:
+                  try:
+                      with open(os.environ["L6_IMPORT_TRACE"], "a") as trace:
+                          traceback.print_stack(file=trace)
+                          traceback.print_exc(file=trace)
+                  except Exception:
+                      pass
+                  raise
+          builtins.__import__ = _traced
+          PY
+          echo "L6_IMPORT_TRACE=$RUNNER_TEMP/l6-import-trace.log" >> "$GITHUB_ENV"
       - name: Installed host spawn and source custody controls
         if: runner.os != 'Windows'
         shell: bash
         run: python -m pytest -q -rA -m "" tests/test_host_only_spawn.py tests/test_installed_pack_custody_spawn.py
+      - name: Report imports the spawned host could not find (38-L6 macOS diagnostic)
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          site="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          rm -f "$site/sitecustomize.py"
+          if [ -f "$L6_IMPORT_TRACE" ]; then cat "$L6_IMPORT_TRACE"; else echo "no import trace was written"; fi
       - name: Installed measured-root source custody controls (Windows)
         if: runner.os == 'Windows'
         shell: bash
