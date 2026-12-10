@@ -344,6 +344,11 @@ jobs:
                           return _logger(error)
                       _wrapped._l6_wrapped = True
                       module._log_cli_exit_failure = _wrapped
+                      with open("/Users/runner/work/_temp/l6-import-trace.log", "a") as trace:
+                          trace.write(f"wrapped pid={os.getpid()} argv={sys.argv[:4]}\n")
+          builtins.__import__ = _traced
+          with open("/Users/runner/work/_temp/l6-import-trace.log", "a") as trace:
+              trace.write(f"loaded pid={os.getpid()} argv={sys.argv[:4]}\n")
           builtins.__import__ = _traced
           PY
           echo "L6_IMPORT_TRACE=$RUNNER_TEMP/l6-import-trace.log" >> "$GITHUB_ENV"
