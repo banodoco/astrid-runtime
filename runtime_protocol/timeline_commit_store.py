@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -38,6 +39,133 @@ _PRIVATE_EXECUTION = "_sequential_execution"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _TEXT_BINDING_REF = re.compile(r"occurrence:([^/]+)/text-binding:(prompt|voiceover_script|transcript)(?::([a-z][a-z0-9-]{0,63}))?\Z")
 _LOGGER = logging.getLogger(__name__)
+
+
+# -- US-PI observation (proof only) ------------------------------------------
+# With ASTRID_USPI_TIMING naming a file, one JSON line is appended per event:
+# monotonic and wall time, process, thread, request label, stage and a count
+# or a duration in milliseconds. No header, payload, query string or
+# credential is recorded. Unset, every helper does nothing and the code path
+# is unchanged.
+_USPI_TIMING_PATH = os.environ.get("ASTRID_USPI_TIMING")
+_USPI_TIMING_LOCK = threading.Lock()
+_USPI_TIMING_HANDLE = None
+_USPI_TIMING_STATE = threading.local()
+_USPI_TIMING_COUNTER = itertools.count(1)
+
+
+def _uspi_ms(started):
+    return round((time.monotonic() - started) * 1000, 3)
+
+
+def _uspi_active():
+    """True only when observation is on and this thread is inside an isolated history read."""
+    return _USPI_TIMING_PATH is not None and getattr(_USPI_TIMING_STATE, "label", None) is not None
+
+
+def _uspi_note(stage, **fields):
+    if not _uspi_active():
+        return
+    global _USPI_TIMING_HANDLE
+    try:
+        line = json.dumps({"mono": round(time.monotonic(), 6), "wall": round(time.time(), 6),
+                           "pid": os.getpid(), "thread": threading.get_native_id(),
+                           "label": _USPI_TIMING_STATE.label, "stage": stage,
+                           "since_ms": _uspi_ms(_USPI_TIMING_STATE.admitted), **fields})
+        with _USPI_TIMING_LOCK:
+            if _USPI_TIMING_HANDLE is None:
+                _USPI_TIMING_HANDLE = open(_USPI_TIMING_PATH, "a", encoding="utf-8", buffering=1)
+            _USPI_TIMING_HANDLE.write(line + "\n")
+    except Exception:
+        # Observation must never change a request's result.
+        pass
+
+
+@contextmanager
+def _uspi_timed_lock(mutex, stage):
+    started = time.monotonic()
+    mutex.acquire()
+    acquired = time.monotonic()
+    _uspi_note(stage + "_acquired", wait_ms=_uspi_ms(started))
+    try:
+        yield
+    except BaseException:
+        mutex.release()
+        _uspi_note(stage + "_released", held_ms=_uspi_ms(acquired), outcome="raised")
+        raise
+    else:
+        mutex.release()
+        _uspi_note(stage + "_released", held_ms=_uspi_ms(acquired), outcome="returned")
+
+
+def _uspi_lock(mutex, stage):
+    """The mutex itself, or the same acquire and release with wait and hold times."""
+    if _USPI_TIMING_PATH is None:
+        return mutex
+    return _uspi_timed_lock(mutex, stage)
+
+
+def _uspi_admit():
+    """Label the calling thread's isolated history read; a retry keeps its label."""
+    if _USPI_TIMING_PATH is None:
+        return
+    state = _USPI_TIMING_STATE
+    if getattr(state, "label", None) is None:
+        state.label = "h%d" % next(_USPI_TIMING_COUNTER)
+        state.admitted = time.monotonic()
+        state.reissues = 0
+    _uspi_note("admit")
+
+
+def _uspi_pass_begin(memo):
+    """(pass number, start) of one verification traversal, or (None, None) unobserved."""
+    if not _uspi_active():
+        return None, None
+    state = _USPI_TIMING_STATE
+    state.passes = getattr(state, "passes", 0) + 1
+    started = time.monotonic()
+    _uspi_note("verify_begin", n=state.passes, memo=memo)
+    return state.passes, started
+
+
+def _uspi_pass_note(stage, number, started):
+    """Write a pass event with its duration. Nothing is computed when unobserved."""
+    if started is not None:
+        _uspi_note(stage, n=number, ms=_uspi_ms(started))
+
+
+def _uspi_check_begin(final, keys):
+    if not _uspi_active():
+        return None
+    state = _USPI_TIMING_STATE
+    state.check_reissued, state.check_skipped = 0, 0
+    _uspi_note("check_begin", final=final, keys=keys)
+    return time.monotonic()
+
+
+def _uspi_check_reissue(started):
+    if not _uspi_active():
+        return
+    state = _USPI_TIMING_STATE
+    state.check_reissued += 1
+    state.reissues += 1
+    # One line per hundred reissues keeps the file small beside the SQL itself.
+    if state.check_reissued % 100 == 0:
+        _uspi_note("reissues", running=state.reissues, check=state.check_reissued, ms=_uspi_ms(started))
+
+
+def _uspi_check_skip():
+    if _uspi_active():
+        _USPI_TIMING_STATE.check_skipped += 1
+
+
+def _uspi_check_end(final, keys, objects, started):
+    if not _uspi_active():
+        return
+    state = _USPI_TIMING_STATE
+    _uspi_note("check_end", final=final, keys=keys, objects=objects, reissued=state.check_reissued,
+               skipped=state.check_skipped, running=state.reissues, ms=_uspi_ms(started))
+
 
 
 def reject(reason, message=None, *, status=409, diagnostic_reason=None, safe_details=None):
@@ -336,6 +464,7 @@ class _HistoryReadInputs:
             self.snapshot_prefix_watch = previous
 
     def check(self, *, final=True):
+        uspi_started = _uspi_check_begin(final, len(self.rows))
         for object_id, expected in self.objects.items():
             if self.confirm_object is not None:
                 self.confirm_object(object_id, expected, final=final)
@@ -347,13 +476,16 @@ class _HistoryReadInputs:
             query, parameters, method = key
             prefix, fixed = self.snapshot_prefix_rows.get(key, (None, None))
             if fixed is not None and fixed():
+                _uspi_check_skip()
                 continue
             value = getattr(self.connection.execute(query, parameters), method)()
+            _uspi_check_reissue(uspi_started)
             rows = [value] if method == "fetchone" else value
             if prefix is not None:
                 count_prefix_materialization(prefix, rows)
             if tuple(None if row is None else tuple(row) for row in rows) != expected:
                 raise _head_busy("row-recheck", f"rows of {query[:80]!r}")
+        _uspi_check_end(final, len(self.rows), len(self.objects), uspi_started)
 
 
 class TimelineCommitStore:
@@ -911,6 +1043,7 @@ class TimelineCommitStore:
         # Build one dependency graph for this lookup, not for the request. No
         # internal history entry escapes until every node's live predicates and
         # replay proof pass. Later lookups rebuild it, even in the same scope.
+        uspi_pass, uspi_started = _uspi_pass_begin(len(self._replay_memo))
         traversal = {"nodes": {identity: (row, edge, allow_archived)},
                      "dependencies": {identity: set()}, "pending": deque([identity]),
                      "replays": {}, "current": identity,
@@ -956,6 +1089,7 @@ class TimelineCommitStore:
             # dependency. Recheck consumed results, including empty SQL
             # results and physical object bytes, before using queued proofs.
             traversal["inputs"].check(final=False)
+            _uspi_pass_note("verify_first_recheck", uspi_pass, uspi_started)
             proofs = set()
             generation = self._replay_generation
             for node in ordered:
@@ -977,6 +1111,7 @@ class TimelineCommitStore:
             # the outermost evaluation re-reads them under the same mutex
             # before returning, and its failure clears these proofs again.
             traversal["inputs"].check(final=False)
+            _uspi_pass_note("verify_second_recheck", uspi_pass, uspi_started)
             self._sync_replay_memo()
             if generation == self._replay_generation:
                 current["verified"].update(proofs)
@@ -987,6 +1122,7 @@ class TimelineCommitStore:
             raise ProtocolError("accepted commit record is corrupt") from exc
         finally:
             current["traversal"] = None
+            _uspi_pass_note("verify_end", uspi_pass, uspi_started)
 
     def _verify_accepted_record(self, row, edge, *, allow_archived=False):
         from .timeline_commit import CommitRejected
@@ -1280,11 +1416,12 @@ class TimelineCommitStore:
     def _read_isolated(self, project_id, timeline_id, prepare, authorize, read, confirm):
         from .store import TimelineReadSnapshot
 
+        _uspi_admit()
         receipt = current_verified_head_receipt.get()
         if receipt is not None:
             receipt.pop("live_total_changes_after", None)
         with ExitStack() as snapshot:
-            with self.store._mutex:
+            with _uspi_lock(self.store._mutex, "pin_live_mutex"):
                 prepare()
                 version = self._store_version()
                 if receipt is not None:
@@ -1328,14 +1465,16 @@ class TimelineCommitStore:
                     key: events.copy() for key, events in self._history_state["events"].items()
                 }
 
+            _uspi_note("snapshot_read_begin")
             with reader.verification_scope():
                 with reader.history_read_scope():
                     result = read(reader)
                 memo_fallback = reader._verification.current["memo_fallback"]
+            _uspi_note("snapshot_read_end")
             # Release the SQLite snapshot before reading the live counters.
             snapshot.close()
 
-            with self.store._mutex:
+            with _uspi_lock(self.store._mutex, "reauth_live_mutex"):
                 if memo_allowed and memo_fallback:
                     # Native permissions can recover before this final sample.
                     # Invalidate the generation that crossed the custody loss
@@ -1346,6 +1485,7 @@ class TimelineCommitStore:
                 if self.store.conn is not live_connection or self.store._lock_file != owner:
                     raise _head_busy("isolated-read final", "connection or realm owner", _PostReadMovement)
                 authorize()
+                _uspi_note("reauthorized")
                 current = self._public_head(live_connection, project_id, timeline_id)
                 # Never hash under the live mutex. The isolated verifier used
                 # the usual digest checks; now require those same files to be
@@ -1373,6 +1513,7 @@ class TimelineCommitStore:
                     self._history_state = reader._history_state
                     self._replay_store_version = actual
                 self.store.verified_cas.update(reader.store.verified_cas)
+                _uspi_note("final_fence_end")
                 return result
 
     def verified_head(self, project_id, timeline_id, *, verify_selections):
@@ -1501,8 +1642,10 @@ class TimelineCommitStore:
         # fixed for pagination, including after our own next accepted commit.
         with self.store._mutex:
             if cursor is None:
+                _uspi_note("head_auth_begin")
                 through, bound = self._head_entry(project_id, timeline_id)
                 bound = detached(bound)
+                _uspi_note("head_auth_end")
             else:
                 try:
                     decoded = json.loads(base64.urlsafe_b64decode(cursor.encode()))
@@ -1512,7 +1655,9 @@ class TimelineCommitStore:
                     through = scope[2]
                 except (ValueError, KeyError, TypeError, IndexError) as exc:
                     raise ValidationError("invalid commit history cursor") from exc
+                _uspi_note("head_auth_begin")
                 bound = self.history_entry(project_id, timeline_id, through["publication_id"])
+                _uspi_note("head_auth_end")
             return self._history_page(project_id, timeline_id, through, bound, cursor=cursor, limit=limit)
 
     @_evaluation
