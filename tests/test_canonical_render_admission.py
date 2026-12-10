@@ -820,6 +820,9 @@ def test_output_projection_retains_explicit_output_and_declared_custom_statuses(
     assert [c["id"] for c in projected["clips"]] == ["override", "custom-output"]
     assert projected["tracks"] == config["tracks"]
     assert set(registry["assets"]) == {"shared", "keep"}
+    # RS1.9: an undeclared custom status no longer aborts the render; the clip
+    # is simply not rendering material, as in the Agent and App projections.
     config["clips"][-1]["status"] = "x-undeclared"
-    with pytest.raises(ValidationError, match="unknown timeline render status"):
-        RealmStore._project_output_timeline(config, {"assets": {}})
+    projected, _ = RealmStore._project_output_timeline(config, {"assets": {}})
+    assert [c["id"] for c in projected["clips"]] == ["override", "custom-output"]
+    assert projected["tracks"] == config["tracks"]

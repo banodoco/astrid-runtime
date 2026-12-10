@@ -28,7 +28,7 @@ from . import cancellation
 from .errors import CapabilityUnavailableError, ConflictError, IntegrityDeadlineExceeded, InvalidRequestError, LeaseError, NotFoundError, OwnerBusyError, RealmAdmissionError, ValidationError
 from .canonical_schema import CANONICAL_FORMAT_ID, CANONICAL_SCHEMA_SQL
 from .cas import ContentAddressedStore
-from .timeline_status import validate_row_status
+from .timeline_status import output_renders, validate_row_status
 from .dirfd import remove_tree_at, open_directory_chain
 from .snapshot_refs import check_working_copy_base, parent_revision_row, prepare_snapshot, publish_snapshot, rewrite_spec_snapshots, source_kind_of, validate_capture_scope, working_copy_binding
 from .sqlite_uri import sqlite_file_uri
@@ -2312,30 +2312,14 @@ class RealmStore:
         """Project non-rendering material away only at the immutable render boundary."""
         tracks = config.get("tracks", []) if isinstance(config, dict) else []
         authored_clips = config.get("clips", []) if isinstance(config, dict) else []
-        # The detached timeline carries project-declared custom statuses. An
-        # undeclared value cannot silently acquire output authority.
-        rendering = {"output": True, "reference": False, "previs": False,
-                     "guide": False, "draft": False}
-        meta = config.get("meta") if isinstance(config, dict) else None
-        namespace = meta.get("astrid") if isinstance(meta, dict) else None
-        declarations = namespace.get("statuses", []) if isinstance(namespace, dict) else []
-        if not isinstance(declarations, list):
-            raise ValidationError("timeline status declarations must be a list")
-        for declaration in declarations:
-            if (not isinstance(declaration, dict)
-                    or not isinstance(declaration.get("id"), str)
-                    or not declaration["id"].startswith("x-")
-                    or declaration["id"] in rendering
-                    or not isinstance(declaration.get("renders"), bool)):
-                raise ValidationError("invalid or duplicate timeline status declaration")
-            validate_row_status({"status": declaration["id"]}, "custom")
-            rendering[declaration["id"]] = declaration["renders"]
+        # Built-ins and the document's own meta.astrid.statuses grant rendering.
+        rendering = output_renders(config.get("meta") if isinstance(config, dict) else None)
 
         def renders(row, track=None):
+            # A valid custom status the document does not declare is not
+            # rendering material, as in the Agent and App projections.
             status = row.get("status", (track or {}).get("status", "output"))
-            if status not in rendering:
-                raise ValidationError(f"unknown timeline render status {status!r}")
-            return rendering[status]
+            return rendering.get(status, False)
 
         by_id = {}
         rendering_tracks = set()
