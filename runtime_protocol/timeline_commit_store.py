@@ -122,6 +122,148 @@ def _uspi_admit():
     _uspi_note("admit")
 
 
+def _uspi_version(version):
+    """Counters and file sizes of one store version; no path or identity."""
+    if version is None or isinstance(version, str):
+        return version
+    files = version[3]
+    return {"total_changes": version[1], "data_version": version[2],
+            "db_bytes": None if files[0] is None else files[0][2],
+            "wal_bytes": None if files[1] is None else files[1][2]}
+
+
+def _uspi_head_digest(head):
+    """Short digest of a public head row, so began and found can be matched without ids."""
+    return None if head is None else hashlib.sha256(canonical_json(head).encode()).hexdigest()[:16]
+
+
+def _uspi_compare(step, before, after, *, now=None):
+    """The two store versions one pin, sample or fence compared, and which counters differ."""
+    if not _uspi_active():
+        return
+    moved = _moved_components(before, after) if not isinstance(after, str) else after
+    _uspi_note("version_compare", step=step, began=_uspi_version(before), found=_uspi_version(after),
+               same=False if isinstance(after, str) else _same_store_version(before, after, allow_checkpoint=True),
+               moved=moved, generation=_USPI_TIMING_STATE.open_generation, now_generation=now)
+
+
+def _uspi_head_compare(step, before, after, *, now=None):
+    """The public head one pin or fence began with and found."""
+    if not _uspi_active():
+        return
+    _uspi_note("head_compare", step=step, began=_uspi_head_digest(before), found=_uspi_head_digest(after),
+               same=before == after, generation=_USPI_TIMING_STATE.open_generation, now_generation=now)
+
+
+def _uspi_sample(connection):
+    """A store version of the live connection that cannot raise, else the error class name."""
+    try:
+        return (None, connection.total_changes, connection.execute("PRAGMA data_version").fetchone()[0],
+                (None, None, None, None), None)
+    except Exception as exc:
+        return type(exc).__name__
+
+
+def _uspi_open_read(connection, generation):
+    """Mark this thread's read as open: the live connection watched and the memo generation it holds."""
+    if _USPI_TIMING_PATH is not None:
+        state = _USPI_TIMING_STATE
+        state.open_connection, state.open_generation = connection, generation
+        state.open_start = time.monotonic()
+        state.writes = 0
+
+
+def _uspi_raise(exc, caught_in):
+    """One line per _PostReadMovement caught inside read_isolated.
+
+    The class comes from the exception. The function and line are the last
+    frame of its traceback, the raise itself. The message is never recorded.
+    """
+    if not _uspi_active():
+        return
+    frame = exc.__traceback__
+    function, line = None, None
+    while frame is not None:
+        function, line = frame.tb_frame.f_code.co_name, frame.tb_lineno
+        frame = frame.tb_next
+    _uspi_note("movement_caught", caught_in=caught_in, exc=type(exc).__name__,
+               raised_in=function, line=line, passes=getattr(_USPI_TIMING_STATE, "passes", 0),
+               open_generation=getattr(_USPI_TIMING_STATE, "open_generation", None),
+               writes=getattr(_USPI_TIMING_STATE, "writes", None))
+
+
+def _uspi_open_note(stage, label, admitted, **fields):
+    """One timing line for the open read, written from the thread that observed it."""
+    if _USPI_TIMING_PATH is None or label is None:
+        return
+    global _USPI_TIMING_HANDLE
+    try:
+        line = json.dumps({"mono": round(time.monotonic(), 6), "wall": round(time.time(), 6),
+                           "pid": os.getpid(), "thread": threading.get_native_id(),
+                           "label": label, "stage": stage,
+                           "since_ms": _uspi_ms(admitted), **fields})
+        with _USPI_TIMING_LOCK:
+            if _USPI_TIMING_HANDLE is None:
+                _USPI_TIMING_HANDLE = open(_USPI_TIMING_PATH, "a", encoding="utf-8", buffering=1)
+            _USPI_TIMING_HANDLE.write(line + "\n")
+    except Exception:
+        # Observation must never change a request's result.
+        pass
+
+
+_USPI_WRITE_VERBS = frozenset(("INSERT", "UPDATE", "DELETE", "REPLACE"))
+_USPI_VERB = re.compile(r"\s*([A-Za-z]+)")
+_USPI_TABLE_WORD = re.compile(r"\b(?:INTO|UPDATE|JOIN|TABLE(?: IF NOT EXISTS)?|FROM)\s+"
+                              r"(?:IF NOT EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*)", re.I)
+
+
+@contextmanager
+def _uspi_write_watch(connection):
+    """Record each write committed on the live connection while a read is open.
+
+    A SQLite trace callback receives statement text and bound values. Only the
+    verb, the table names, the commit boundary and two counters are kept. The
+    callback runs on the writing thread, so the line belongs to the open read
+    rather than to the thread that wrote.
+    """
+    state = {"writes": 0, "tables": set()}
+    label, admitted = getattr(_USPI_TIMING_STATE, "label", None), getattr(_USPI_TIMING_STATE, "admitted", None)
+
+    def traced(statement):
+        try:
+            verb = _USPI_VERB.match(statement)
+            verb = verb.group(1).upper() if verb else "OTHER"
+            if verb in _USPI_WRITE_VERBS:
+                state["writes"] += 1
+                state["tables"].add(",".join(sorted({name.lower() for name in _USPI_TABLE_WORD.findall(statement)})))
+            elif verb in ("COMMIT", "ROLLBACK"):
+                if verb == "COMMIT" and state["writes"]:
+                    # No statement may run inside the callback: it would
+                    # trace itself. total_changes is a counter, not a query.
+                    try:
+                        changes = connection.total_changes
+                    except Exception as exc:
+                        changes, error = None, type(exc).__name__
+                    else:
+                        error = None
+                    _uspi_open_note("write_landed", label, admitted, kind="commit",
+                                    tables=";".join(sorted(state["tables"])), statements=state["writes"],
+                                    writer_thread=threading.get_native_id(), total_changes=changes, error=error)
+                state["writes"], state["tables"] = 0, set()
+        except Exception:
+            # Observation must never change a request's result.
+            pass
+
+    if not _uspi_active():
+        yield
+        return
+    connection.set_trace_callback(traced)
+    try:
+        yield
+    finally:
+        connection.set_trace_callback(None)
+
+
 def _uspi_pass_begin(memo):
     """(pass number, start) of one verification traversal, or (None, None) unobserved."""
     if not _uspi_active():
@@ -1640,11 +1782,13 @@ class TimelineCommitStore:
         # attempt never shares its semantic or physical proofs.
         try:
             return self._read_isolated(project_id, timeline_id, prepare, authorize, read, confirm)
-        except _PostReadMovement:
+        except _PostReadMovement as exc:
+            _uspi_raise(exc, "first_read")
             count_reopen_work("isolated_read_retries")
         try:
             return self._read_isolated(project_id, timeline_id, prepare, authorize, read, confirm)
         except _PostReadMovement as exc:
+            _uspi_raise(exc, "retry_read")
             raise HeadBusyError(*exc.args) from None
 
     def _read_isolated(self, project_id, timeline_id, prepare, authorize, read, confirm):
@@ -1667,6 +1811,9 @@ class TimelineCommitStore:
                 if live_connection.in_transaction:
                     raise HeadBusyError("timeline read requires a committed view")
                 expected = self._public_head(live_connection, project_id, timeline_id)
+                _uspi_open_read(live_connection, None)
+                _uspi_compare("pin_version", version, version)
+                _uspi_head_compare("pin_head", expected, expected)
                 # The owned live verifier already distinguishes protection
                 # suitable for a full replay from protection suitable for
                 # sharing memo. Keep that policy for the isolated read too.
@@ -1675,6 +1822,8 @@ class TimelineCommitStore:
                 # before either the live mutex or the initial SQL fence ends.
                 observed = self._public_head(connection, project_id, timeline_id)
                 pinned_at = self._store_version(allow_reopen=False)
+                _uspi_compare("pin_pinned_at", version, pinned_at)
+                _uspi_head_compare("pin_snapshot_head", expected, observed)
                 if not _same_store_version(version, pinned_at, allow_checkpoint=True) or observed != expected:
                     raise _head_busy("isolated-read pin", _moved_components(version, pinned_at), _PostReadMovement)
 
@@ -1685,6 +1834,7 @@ class TimelineCommitStore:
                 elif not memo_allowed and (self._replay_memo or any(self._history_state.values())):
                     self.clear_replay_memo()
                 generation = self._replay_generation
+                _uspi_open_read(live_connection, generation)
                 reader = TimelineCommitStore(
                     TimelineReadSnapshot(self.store, connection),
                     validate_prepared=self.validate_prepared, validate_event=self.validate_event,
@@ -1700,10 +1850,13 @@ class TimelineCommitStore:
                 }
 
             _uspi_note("snapshot_read_begin")
-            with reader.verification_scope():
-                with reader.history_read_scope():
-                    result = read(reader)
-                memo_fallback = reader._verification.current["memo_fallback"]
+            # Proof-only observation of writes committed on the live connection
+            # while this read is open.
+            with _uspi_write_watch(live_connection):
+                with reader.verification_scope():
+                    with reader.history_read_scope():
+                        result = read(reader)
+                    memo_fallback = reader._verification.current["memo_fallback"]
             _uspi_note("snapshot_read_end")
             _uspi_summary("read_summary")
             # Release the SQLite snapshot before reading the live counters.
@@ -1722,6 +1875,8 @@ class TimelineCommitStore:
                 authorize()
                 _uspi_note("reauthorized")
                 current = self._public_head(live_connection, project_id, timeline_id)
+                _uspi_compare("reauthorized_version", version, _uspi_sample(live_connection))
+                _uspi_head_compare("reauthorized_head", expected, current)
                 # Never hash under the live mutex. The isolated verifier used
                 # the usual digest checks; now require those same files to be
                 # present at the confirmed identities.
@@ -1734,6 +1889,8 @@ class TimelineCommitStore:
                 if confirm is not None:
                     confirm()
                 actual = self._store_version(allow_reopen=False)
+                _uspi_compare("final_fence", version, actual, now=self._replay_generation)
+                _uspi_head_compare("final_head", expected, current, now=self._replay_generation)
                 if receipt is not None:
                     receipt["live_total_changes_after"] = self.store.conn.total_changes
                 if (not _same_store_version(version, actual, allow_checkpoint=True)
