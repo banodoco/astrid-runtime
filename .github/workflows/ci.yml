@@ -333,8 +333,7 @@ jobs:
           def _error_with_trace(self, message, *args, **kwargs):
               if "generic host CLI exiting after failure" in str(message):
                   try:
-                      with open(_TRACE, "a") as trace:
-                          traceback.print_exception(*sys.exc_info(), file=trace)
+                      traceback.print_exception(*sys.exc_info(), file=sys.stderr)
                   except Exception:
                       pass
               return _error(self, message, *args, **kwargs)
