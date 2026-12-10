@@ -47,12 +47,30 @@ def _agent_kept(timeline):
 def _outcome(project, timeline):
     """The kept clip ids, or None when the projection refuses the document.
 
-    The Agent export boundary refuses with ValueError (its own or jsonschema's).
+    The Agent export boundary refuses a malformed declaration with ValueError.
     """
     try:
         return project(timeline)
     except (ValidationError, ValueError):
         return None
+
+
+def _require_status_vocabulary(astrid_importable):
+    """Fail, with the cause, when the paired Agent predates the open status vocabulary.
+
+    Runtime's focused proof pairs the Agent at ``tests/astrid-agent.pin``; a
+    revision from before the vocabulary refuses every clip carrying ``status``
+    at the schema, so agreement with it cannot be measured.
+    """
+    try:
+        from astrid.core.timeline import status_vocabulary
+    except ImportError:
+        status_vocabulary = None
+    assert status_vocabulary is not None and hasattr(status_vocabulary, "load_status_vocabulary"), (
+        f"the Agent checkout at {astrid_importable} predates the open timeline status "
+        "vocabulary and cannot be the parity partner; move tests/astrid-agent.pin "
+        "forward to an Agent revision that has it"
+    )
 
 
 @pytest.mark.parametrize("meta,case", list(_cases()), ids=[case["id"] for _, case in _cases()])
@@ -67,6 +85,7 @@ def test_runtime_keeps_the_fixture_clips(meta, case):
 
 
 def test_runtime_and_agent_agree_on_every_case(astrid_importable):
+    _require_status_vocabulary(astrid_importable)
     for meta, case in _cases():
         timeline = _timeline(meta)
         runtime = _outcome(_runtime_kept, timeline)
