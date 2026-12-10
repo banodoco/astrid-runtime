@@ -21,7 +21,13 @@ from runtime_protocol.timeline_commit_store import (
 from runtime_protocol.timeline_commit_validation import validate_commit_value
 from runtime_protocol.util import canonical_json
 from runtime_protocol.visual_boundary import boundary_report
-from runtime_protocol.visual_seam import admit_closure, covers_frame, evaluate_closure, picture_clip
+from runtime_protocol.visual_seam import (
+    admit_closure,
+    covers_frame,
+    evaluate_closure,
+    picture_clip,
+    render_statuses,
+)
 from tests.astrid_checkout import astrid_checkout
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -767,6 +773,8 @@ def _custom_picture_closure():
     }} for i in range(2)}
     return parent, shots, internal
 
+_REVIEW_STATUS = {"id": "x-review", "label": "Review", "colour": "#ff00ff", "renders": False, "description": "Held for review"}
+
 
 def test_custom_picture_presence_is_independent_of_declared_full_frame_coverage():
     parent, shots, internal = _custom_picture_closure()
@@ -892,27 +900,55 @@ def test_source_only_child_tail_does_not_extend_rendered_picture_coverage():
 @pytest.mark.parametrize("status", ["reference", "guide", "draft", "previs", "x-review"])
 @pytest.mark.parametrize("status_owner", ["track", "clip"])
 def test_non_output_status_cannot_supply_picture_or_extend_shot(status, status_owner):
-    track = {"id": "tail", "kind": "visual", "status": "output"}
+    # A clip's own status outranks its lane's, exactly as export resolves it.
+    # The lane therefore starts non-output and the clip supplies the output
+    # override; each variant then makes the owning row non-rendering.
+    track = {"id": "tail", "kind": "visual", "status": status if status_owner == "track" else "output"}
     clip = {"id": "unused-tail", "clipType": "media", "asset": "picture", "track": "tail",
             "at": 10, "hold": 5, "status": "output"}
     parent, shots, internal = _custom_picture_closure()
     config = parent["config"]
     config["app"] = {"visualSeamContract": {"continuityTracks": ["v"], "pictureTracks": ["tail"]}}
+    config["meta"] = {"astrid": {"statuses": [_REVIEW_STATUS]}}
+    rendering = render_statuses(config)
 
-    assert covers_frame(clip, track, config)
-    assert picture_clip(clip, track)
-    (track if status_owner == "track" else clip)["status"] = status
-    assert not covers_frame(clip, track, config)
-    assert not picture_clip(clip, track)
+    # An explicit output clip outranks a non-output lane ...
+    assert covers_frame(clip, track, config, rendering=rendering)
+    assert picture_clip(clip, track, rendering=rendering)
+    if status_owner == "clip":
+        # ... but the clip's own non-output status outranks its output lane.
+        clip["status"] = status
+        assert not covers_frame(clip, track, config, rendering=rendering)
+        assert not picture_clip(clip, track, rendering=rendering)
 
     child = internal["ir-1"]["payload"]
     child["tracks"].append(track)
     child["clips"].append(clip)
     original = copy.deepcopy(child)
-    report, metadata = admit_closure(parent, shots, internal, timeline_id="main")
-    assert not report["blocked"]
-    assert metadata["occurrences"][-1]["endFrame"] == 60
-    assert metadata["occurrences"][-1]["rawEndFrame"] == 60
+    report, metadata = admit_closure(parent, shots, internal, timeline_id="main", materialize=True)
+    supplies_picture = status_owner == "track"
+    if supplies_picture:
+        # The retained tail is real exported picture, so the 9 s hole before it
+        # is reported instead of being hidden along with the clip.
+        assert [(i["code"], i["path"][3], i["startFrame"], i["endFrame"]) for i in report["structuralIssues"]] == [
+            ("boundary/child-picture-gap", "o-1", 2 * 30, (1 + 10) * 30),
+        ]
+        assert report["blocked"]
+    else:
+        assert not report["structuralIssues"]
+        assert not report["blocked"]
+    # Seam picture, materialization, extent and export retention must agree.
+    tails = [s for s in metadata["spans"] if s["path"][-1] == "unused-tail"]
+    assert bool(tails) is supplies_picture
+    retained = {c["id"] for c in RealmStore._project_output_timeline(metadata["render_config"], metadata["render_registry"])[0]["clips"]}
+    assert ("o-1:unused-tail" in retained) is supplies_picture
+    last = metadata["occurrences"][-1]
+    if supplies_picture:
+        # The explicit output clip on a non-output lane is kept for its whole 5 s.
+        assert (tails[0]["endFrame"] - tails[0]["startFrame"], tails[0]["coversFrame"], tails[0]["primary"]) == (5 * 30, True, True)
+        assert (last["endFrame"], last["rawEndFrame"]) == ((1 + 10 + 5) * 30,) * 2
+    else:
+        assert (last["endFrame"], last["rawEndFrame"]) == (60, 60)
     assert child == original
 
 

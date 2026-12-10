@@ -12,8 +12,8 @@ import json
 import math
 from collections import ChainMap, defaultdict
 from itertools import pairwise
-
 from .errors import ConflictError, NotFoundError, ValidationError
+from .timeline_status import validate_row_status
 from .seam_intent import (
     boundary_intent_owners,
     intent_context,
@@ -38,13 +38,44 @@ PICTURE = frozenset({"media", "hold", "video", "image", "animated-media-transfor
 MEDIA_CLIP_TYPES = frozenset({"media", "video", "image"})
 
 
-def covers_frame(clip, track, config):
+def render_statuses(config):
+    """The export boundary's status table: built-ins plus declared custom statuses."""
+    table = {"output": True, "reference": False, "previs": False,
+             "guide": False, "draft": False}
+    meta = config.get("meta") if isinstance(config, dict) else None
+    namespace = meta.get("astrid") if isinstance(meta, dict) else None
+    declarations = namespace.get("statuses", []) if isinstance(namespace, dict) else []
+    if not isinstance(declarations, list):
+        raise ValidationError("timeline status declarations must be a list")
+    for declaration in declarations:
+        if (not isinstance(declaration, dict)
+                or not isinstance(declaration.get("id"), str)
+                or not declaration["id"].startswith("x-")
+                or declaration["id"] in table
+                or not isinstance(declaration.get("renders"), bool)):
+            raise ValidationError("invalid or duplicate timeline status declaration")
+        validate_row_status({"status": declaration["id"]}, "custom")
+        table[declaration["id"]] = declaration["renders"]
+    return table
+
+
+def renders(row, track=None, occurrence=None, rendering=None):
+    """Resolve rendering as export does: row, then lane, then occurrence, then output."""
+    table = rendering if rendering is not None else render_statuses({})
+    status = next((owner["status"] for owner in (row, track, occurrence) if isinstance(owner, dict) and "status" in owner), "output")
+    if status not in table:
+        raise ValidationError(f"unknown timeline render status {status!r}")
+    return table[status]
+
+
+def covers_frame(clip, track, config, *, rendering=None, status_lane=None, occurrence=None):
     """Mirror the editor's coversFrame; unknown geometry is not a picture claim.
 
     Declared picture lanes explicitly opt custom renderers into this check.
     Aggregate child picture presence (picture_clip) remains independent.
+    ``track`` supplies geometry; ``status_lane`` supplies status and defaults to ``track``.
     """
-    if (track.get("kind") != "visual" or track.get("status", "output") != "output" or clip.get("status", "output") != "output"):
+    if track.get("kind") != "visual" or not renders(clip, track if status_lane is None else status_lane, occurrence, rendering):
         return False
     policy = (config.get("app") or {}).get("visualSeamContract") or {}
     declared = policy.get("pictureTracks")
@@ -68,18 +99,19 @@ def covers_frame(clip, track, config):
     return True
 
 
-def picture_clip(clip, track):
+def picture_clip(clip, track, *, rendering=None, occurrence=None, status_lane=None):
     """A visual lane may carry a custom renderer's opaque picture clips.
 
     Unknown types count as picture on visual tracks. Known auxiliary types and
-    non-output clips or lanes and audio lanes cannot supply picture coverage. Timing disclosure remains independent,
-    including for custom picture.
+    non-rendering clips or lanes and audio lanes cannot supply picture coverage. Timing disclosure remains independent,
+    including for custom picture. ``track`` supplies geometry; ``status_lane`` supplies status.
     """
     kind = clip.get("clipType", clip.get("clip_type", "media"))
     element = clip.get("elementRef")
     if (kind in AUXILIARY or kind == "audio"
             or isinstance(element, dict) and element.get("kind") in ("effect", "animation", "transition")
-            or track.get("kind") == "audio" or track.get("status", "output") != "output" or clip.get("status", "output") != "output"):
+            or track.get("kind") == "audio"
+            or not renders(clip, track if status_lane is None else status_lane, occurrence, rendering)):
         return False
     return kind in PICTURE or track.get("kind") == "visual"
 
@@ -241,6 +273,7 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
     # no definition. Full-frame continuity still requires a visual definition.
     picture_lanes = continuity if authored_continuity else {o["track"] for o in parent.get("occurrences", [])}
     spans, occurrences, structural = [], [], []
+    rendering = render_statuses(config)
     render_config = copy.deepcopy(config) if materialize else None
     render_registry = copy.deepcopy(parent.get("registry", {})) if materialize else None
     if materialize:
@@ -289,8 +322,11 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
             if isinstance(asset_id, str) and asset_id.strip():
                 asset_key = asset_id
                 clip["asset"] = asset_id
-        primary = render and (track in picture_lanes or definition.get("kind") == "visual") and picture_clip(clip, definition)
-        covered = render and covers_frame(clip, definition, config)
+        # Status reads the lane export reads through the status stamped onto
+        # each materialized clip: the authored child lane, else the parent's.
+        status_lane = (child_status_tracks if track in (child_status_tracks or {}) else tracks).get(track, {})
+        primary = render and (track in picture_lanes or definition.get("kind") == "visual") and picture_clip(clip, definition, rendering=rendering, occurrence=occurrence, status_lane=status_lane)
+        covered = render and covers_frame(clip, definition, config, rendering=rendering, status_lane=status_lane, occurrence=occurrence)
         if not authored_continuity and primary and covered:
             continuity.add(track)
         if at < 0 or offset + at < 0:
@@ -334,14 +370,6 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
             rendered["track"] = track
             rendered["volume"] = 0 if muted else finite(clip.get("volume", clip.get("gain", inherited_gain)), 1)
         if rendered is not None and bound:
-            # Lane IDs are shared in this flattened format. Resolve status from
-            # the authored child lane, not the parent-first geometry merge or
-            # another occurrence that happened to materialize that lane first.
-            status_track = child_status_tracks.get(track, {})
-            rendered["status"] = next(
-                (row["status"] for row in (raw, status_track, occurrence) if "status" in row),
-                "output",
-            )
             rendered.setdefault("app", {})["canonical"] = {"parentDocumentId": timeline_id, "occurrenceId": path[3], "sourceClipId": path[-1]}
             rendered["app"]["canonicalTiming"] = {
                 "occurrenceStartMs": bound[0] * 1000,
@@ -362,10 +390,11 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
                 rendered["asset"] = qualified
                 render_registry["assets"][qualified] = copy.deepcopy(asset)
         if rendered is not None:
-            # A parent clip with no lane definition defaults to output, even
-            # if a later child introduces a non-output lane with that ID.
-            if not bound and track not in tracks and parent.get("occurrences"):
-                rendered.setdefault("status", "output")
+            # Stamp the status export will read: clip, then lane, then occurrence, then output.
+            rendered["status"] = next(
+                (row["status"] for row in (raw, status_lane, occurrence) if isinstance(row, dict) and "status" in row),
+                "output",
+            )
             render_config["clips"].append(rendered)
         for i, effect in enumerate(raw.get("effects", [])):
             # Nested supported effects participate, but unsupported time semantics
@@ -404,9 +433,10 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
             (body.get("registry", {}).get("assets") or {}), shot_assets,
             (parent.get("registry", {}).get("assets") or {}),
         )}
-        # Keep parent-first geometry, but retain the authored child definitions
-        # separately for clip > child track > occurrence status inheritance.
         child_status_tracks = {t["id"]: t for t in body.get("tracks", []) if isinstance(t, dict) and "id" in t}
+        # Geometry stays parent-first. Status reads the authored child lane
+        # first, so a guide child lane colliding with an output parent lane
+        # stays guide, exactly as in the Agent and App projections.
         child_tracks = {**child_status_tracks, **tracks}
         clips = body.get("clips", body.get("local_clips", []))
         if not isinstance(clips, list):
@@ -424,8 +454,7 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
 
         extent = max((child_end(c) for c in clips
                       if active(c)
-                      and child_tracks.get(c.get("track", o["track"]), {}).get("status", "output") == "output"
-                      and c.get("status", "output") == "output"),
+                      and renders(c, child_status_tracks.get(c.get("track", o["track"]), tracks.get(c.get("track", o["track"]), {})), o, rendering)),
                      default=fallback_duration)
         extent = math.ceil(extent * 1000 - 1e-6) / 1000
         end = min(offset + extent, next_start.get(o["occurrence_id"], offset + extent))

@@ -16,6 +16,7 @@
     "conformance/fixtures/task.json": "sha256:7dc2f5d3f82219b439f1c1147aa230f39e706a3c3b24a7d177efc1b975f543b9",
     "conformance/fixtures/visual-boundary-v1.json": "sha256:1fc778b42f7a5ef91a1fd8620fd92417131e44f97dd5c6a238c78f13bcabfc55",
     "conformance/fixtures/visual-seam-cases-v1.json": "sha256:1688589458ee2ee6d1ea0dc9b76fea4bc20735d992a7f1cd36bfdbefa91b7a7f",
+    "conformance/fixtures/visual-seam-status-cases-v1.json": "sha256:d7123ad162b8be4fd110fe99d49922507ac336fc3ddce605ea4fbe6117bf1fab",
     "conformance/responses/commit_conflict_409.json": "sha256:e06c5818e9c37a1e1118d3e2df2447808277d148553bb3c418e48b1a3c6e4c08",
     "conformance/responses/events_page_1_200.json": "sha256:235b4de800c6a234d537c2607682f0ba9a03331af76c664e4bbf890acba285fb",
     "conformance/responses/events_page_2_200.json": "sha256:d5bffdc93e9939779c92a18c047e70df21711f12e16c345f43f3cbdec5b27eb2",
@@ -88,5 +89,5 @@
     "runtime_protocol/schemas/timeline-commit-bundle.json": "sha256:316e38a28ab510f227fb05a49920b21a82b88b97dfdffd010c148159f4212e1f"
   },
   "producer": "astrid-runtime",
-  "version": "sha256:c303d9bb078fd808b2e789d11eb3d1aeef4fe069924389e84a0745db430c55cd"
+  "version": "sha256:feaf0da429200cdb31fc48957875af309bfb855f9e85e0fbbac7dc154f19c60d"
 }
