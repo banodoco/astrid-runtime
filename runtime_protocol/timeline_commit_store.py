@@ -1499,7 +1499,13 @@ class TimelineCommitStore:
     def _read_history(self, project_id, timeline_id, *, cursor, limit):
         # The bound is detached from the process's verified state and remains
         # fixed for pagination, including after our own next accepted commit.
-        with self.store._mutex:
+        # As for the verified head, rows confirmed against the pinned private
+        # snapshot's prefix are not reissued on every later pass. The same
+        # fixed() guard decides; a fallback still rechecks each row.
+        inputs = self._history_inputs
+        prefix_scope = (inputs.snapshot_prefixes()
+                        if self._snapshot_version is not None and inputs is not None else nullcontext())
+        with prefix_scope, self.store._mutex:
             if cursor is None:
                 through, bound = self._head_entry(project_id, timeline_id)
                 bound = detached(bound)
