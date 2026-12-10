@@ -224,11 +224,15 @@ def pytest_runtest_makereport(item, call):
     outcome = yield
     report = outcome.get_result()
     if report.when == "call" and report.failed:
-        message = getattr(getattr(report.longrepr, "reprcrash", None), "message", None)
+        # Write through the terminal reporter: under capture, a plain print would be
+        # written into the descriptors the test gave its spawned Runtime.
+        reporter = item.config.pluginmanager.get_plugin("terminalreporter")
+        if reporter is None:
+            return
         base = Path(item.funcargs["tmp_path"]).resolve() if "tmp_path" in item.funcargs else None
-        log = base / "runtime.log" if base is not None else None
-        print("\n--- 38-L6 macOS spawn diagnostic: unshortened failure ---")
-        if isinstance(message, str):
-            print(message)
-        if log is not None and log.is_file():
-            print(f"--- {log} ---")
+        if base is None:
+            return
+        for path in sorted(base.rglob("worker-astrid-ready.json")) + [base / "runtime.log"]:
+            if path.is_file():
+                reporter.write_line(f"--- 38-L6 macOS spawn diagnostic: {path} ---")
+                reporter.write_line(path.read_text(errors="replace"))
