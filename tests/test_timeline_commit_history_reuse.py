@@ -1,4 +1,5 @@
 """Proof reuse must remain bounded by real SQLite writes."""
+import copy
 from contextlib import closing
 import sqlite3
 
@@ -391,3 +392,76 @@ def test_replay_write_helper_rejects_arbitrary_main_sql(service):
     with pytest.raises(ValueError):
         service._session_replay_write("UPDATE main.timelines SET name='tampered'", ())
     assert service.store.conn.total_changes == before
+
+
+def _annotated_history(service, count):
+    provider(service)
+    before = {"state": "absent"}
+    for index in range(count):
+        request = body(service)
+        change = request["commands"][0]["args"]["changes"][0]
+        change["before"], change["value"] = before, {"org.example.timeline": {"note": f"note {index}"}}
+        request["steps"][0]["patch"] = [copy.deepcopy(change)]
+        commit(service, request, key=f"edit-{index}")
+        before = {"state": "present", "value": change["value"]}
+    commits, _ = service._timeline_commits()
+    commits.clear_replay_memo()
+    return commits
+
+
+def _isolated_page(commits, service, read=None):
+    return commits.read_isolated(
+        service.test_project, "main", prepare=lambda: None, authorize=lambda: None,
+        read=read or (lambda reader: reader._read_history(service.test_project, "main", cursor=None, limit=4)))
+
+
+def test_history_page_reads_the_page_ledgers_once_and_returns_the_same_entries(service, monkeypatch):
+    from runtime_protocol.timeline_commit_store import _HistoryReadInputs
+
+    commits = _annotated_history(service, 6)
+    statements = []
+    execute = _HistoryReadInputs.execute
+
+    def counted(self, query, parameters=(), **kwargs):
+        statements.append((query, len(parameters)))
+        return execute(self, query, parameters, **kwargs)
+
+    monkeypatch.setattr(_HistoryReadInputs, "execute", counted)
+    page = _isolated_page(commits, service)
+    # One statement for the page's ledgers. Each entry's own verification pass
+    # still reads its ledger, as does the head that bounds the page.
+    singles = [bound for query, bound in statements if query == "SELECT * FROM command_idempotency WHERE txn_id=?"]
+    batch = "SELECT * FROM command_idempotency WHERE txn_id IN (?,?,?,?)"
+    assert statements.count((batch, len(page["items"]))) == 1
+    assert len(singles) == 1 + len(page["items"])
+
+    # A write that lands inside the page read is still refused and reread.
+    commits.clear_replay_memo()
+    calls = []
+
+    def moved(reader):
+        calls.append(True)
+        if len(calls) == 1:
+            with closing(sqlite3.connect(service.store.db_path, isolation_level=None)) as writer:
+                writer.execute("UPDATE timelines SET name=COALESCE(name, '') || ' external' WHERE project_id=?",
+                               (service.test_project,))
+        return reader._read_history(service.test_project, "main", cursor=None, limit=4)
+
+    assert _isolated_page(commits, service, read=moved) == page
+    assert len(calls) == 2
+
+    # The same page, read one entry at a time exactly as before the batch.
+    commits.clear_replay_memo()
+    statements.clear()
+    view, public = TimelineCommitStore._history_entry_view, TimelineCommitStore.history_entry
+
+    def unbatched(self, project_id, timeline_id, publication_id, **kwargs):
+        return public(self, project_id, timeline_id, publication_id)
+
+    monkeypatch.setattr(TimelineCommitStore, "history_entry", unbatched)
+    monkeypatch.setattr(TimelineCommitStore, "_history_entry_view",
+                        lambda self, *args, ledgers=None, **kwargs: view(self, *args, **kwargs))
+    one_each = _isolated_page(commits, service)
+    assert one_each == page
+    assert [item["publication_id"] for item in one_each["items"]] == [item["publication_id"] for item in page["items"]]
+    assert [item["receipt"]["project_seq"] for item in page["items"]] == [[index, index] for index in range(2, 6)]
