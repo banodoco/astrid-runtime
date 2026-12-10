@@ -1125,8 +1125,12 @@ class TimelineCommitStore:
         history = self._inverse_stage_history(edge["project_id"], edge["timeline_id"], records,
                                               allow_archived=allow_archived)
         prepared = {"records": records, "expected_head": previous, "canonical_document": data["canonical_document"]}
-        original = self.revision_closure(edge["project_id"], edge["timeline_id"], base["revision_id"],
-                                         allow_archived=allow_archived)
+        # An accepted commit's base is usually its previous publication, so one
+        # authenticated read of that revision serves both closures. A rebased
+        # commit names another base, which is read as before.
+        original = (source if base["revision_id"] == previous["revision_id"] else
+                    self.revision_closure(edge["project_id"], edge["timeline_id"], base["revision_id"],
+                                         allow_archived=allow_archived))
         realm = self.conn.execute("SELECT realm_id FROM projects WHERE id=?", (edge["project_id"],)).fetchone()
         # Entry bytes alone do not cover mutable source rows or event prefixes.
         # Resolve those afresh before reusing the pure recorder/capture checks.
@@ -1261,14 +1265,21 @@ class TimelineCommitStore:
             reject("invalid_records", "inverse allocation lacks authenticated provenance")
 
     @staticmethod
-    def _envelope(row, project_id):
-        data = (json.loads(row["result_json"]) if row["command_kind"] == "parent_composition.publish" else
+    def _result(row):
+        return (json.loads(row["result_json"]) if row["command_kind"] == "parent_composition.publish" else
                 command_result(row["result_json"], kind="timeline.commit", created_at=row["created_at"]))
-        receipt = {"receipt_id": row["txn_id"], "command_kind": row["command_kind"],
-                   "idempotency_key": row["idempotency_key"], "request_hash": row["request_hash"],
-                   "project_id": project_id, "project_seq": [row["first_project_seq"], row["last_project_seq"]],
-                   "event_ids": json.loads(row["event_ids_json"]), "result": data, "created_at": row["created_at"]}
-        return detached({"data": data, "receipt": receipt})
+
+    @staticmethod
+    def _receipt(row, project_id, data):
+        return {"receipt_id": row["txn_id"], "command_kind": row["command_kind"],
+                "idempotency_key": row["idempotency_key"], "request_hash": row["request_hash"],
+                "project_id": project_id, "project_seq": [row["first_project_seq"], row["last_project_seq"]],
+                "event_ids": json.loads(row["event_ids_json"]), "result": data, "created_at": row["created_at"]}
+
+    @classmethod
+    def _envelope(cls, row, project_id):
+        data = cls._result(row)
+        return detached({"data": data, "receipt": cls._receipt(row, project_id, data)})
 
     @staticmethod
     def _public_head(connection, project_id, timeline_id):
@@ -1448,9 +1459,9 @@ class TimelineCommitStore:
             return dict(row), entry
 
     @_evaluation
-    def history_entry(self, project_id, timeline_id, publication_id, *, allow_archived=False):
+    def history_entry(self, project_id, timeline_id, publication_id, *, allow_archived=False, ledgers=None):
         entry = self._history_entry_view(project_id, timeline_id, publication_id,
-                                         allow_archived=allow_archived)
+                                         allow_archived=allow_archived, ledgers=ledgers)
         if (getattr(self.store, "_read_cas_object", None) is not None
                 and entry["intent"] == "recorded" and self._verification.current["traversal"] is None):
             # A pinned reader cannot inherit live CAS proofs. Reauthenticate the
@@ -1460,7 +1471,8 @@ class TimelineCommitStore:
         return detached(entry)
 
     @_evaluation
-    def _history_entry_view(self, project_id, timeline_id, publication_id, *, allow_archived=False, selected_head=False):
+    def _history_entry_view(self, project_id, timeline_id, publication_id, *, allow_archived=False, selected_head=False,
+                            ledgers=None):
         # Internal readers must not mutate this authenticated value. The public
         # store API and RequestCommitPort detach before handing it to a caller.
         with self.store._mutex:
@@ -1484,7 +1496,9 @@ class TimelineCommitStore:
             if row is None:
                 reject("history_unavailable", diagnostic_reason="store_history_entry_missing")
             assert row is not None
-            ledger = self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=?", (publication_id,)).fetchone()
+            ledger = (ledgers.get(publication_id) if ledgers is not None else
+                      self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=?",
+                                        (publication_id,)).fetchone())
             if ledger is None or ledger["first_project_seq"] != row["project_seq"]:
                 reject("history_unavailable", diagnostic_reason="store_history_ledger_mismatch")
             assert ledger is not None
@@ -1493,8 +1507,9 @@ class TimelineCommitStore:
             previous = None if row["previous_publication_id"] is None else {
                 "revision_id": row["previous_revision_id"], "publication_id": row["previous_publication_id"]}
             records = json.loads(row["records_json"]) if row["records_json"] is not None else None
+            data = self._result(ledger)
             entry = {"publication_id": publication_id, "revision_id": row["revision_id"], "previous": previous,
-                     "receipt": self._envelope(ledger, project_id)["receipt"], "intent": row["intent"],
+                     "receipt": self._receipt(ledger, project_id, data), "intent": row["intent"],
                      "records": records, "provider_version": row["provider_version"],
                      "compiler_version": row["compiler_version"], "publisher": row["publisher"],
                      **json.loads(row["metadata_json"])}
@@ -1505,7 +1520,9 @@ class TimelineCommitStore:
             if records is not None and "steps" in records:
                 entry["steps"] = records["steps"]
             if self._verification.current["traversal"] is None:
-                self._history_state["entries"][identity] = (dict(row), dict(ledger), detached(entry))
+                # Retain the value this view returns, as every later view of
+                # the entry returns it: the public readers detach it themselves.
+                self._history_state["entries"][identity] = (dict(row), dict(ledger), entry)
             return entry
 
     @_evaluation
@@ -1565,10 +1582,20 @@ class TimelineCommitStore:
         rows = self.conn.execute("SELECT publication_id FROM timeline_commit_history WHERE project_id=? AND timeline_id=? "
                                  "AND project_seq>? AND project_seq<=? ORDER BY project_seq LIMIT ?",
                                  (project_id, timeline_id, start, high, limit + 1)).fetchall()
+        # One statement returns the ledgers of this page's entries, and each
+        # view reads its ledger from that result instead of its own statement.
+        publications = [row[0] for row in rows[:limit] if row[0] != bound["publication_id"]]
+        ledgers = {}
+        if publications:
+            marks = ",".join("?" * len(publications))
+            for ledger in self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id IN (" + marks + ")",
+                                           publications).fetchall():
+                # The first row per transaction, as the single-row read returned.
+                ledgers.setdefault(ledger["txn_id"], ledger)
         # The bound is the exact entry authenticated in this locked read, not
         # another publication or closure with coincidentally equal bytes.
         items = [bound if row[0] == bound["publication_id"] else
-                 read_entry(project_id, timeline_id, row[0]) for row in rows[:limit]]
+                 read_entry(project_id, timeline_id, row[0], ledgers=ledgers) for row in rows[:limit]]
         previous = self.conn.execute("SELECT publication_id, revision_id FROM timeline_commit_history WHERE project_id=? "
                                     "AND timeline_id=? AND project_seq<=? ORDER BY project_seq DESC LIMIT 1",
                                     (project_id, timeline_id, start)).fetchone()
