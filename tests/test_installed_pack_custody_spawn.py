@@ -72,18 +72,24 @@ def _installed_record(name, site):
     raise AssertionError(f"{name} has no installed RECORD beneath {site}")
 
 
+def _framework_python_image():
+    """Locate the configured framework image without observing a process."""
+    if sys.platform == "darwin" and sysconfig.get_config_var("PYTHONFRAMEWORK"):
+        framework = sysconfig.get_config_var("PYTHONFRAMEWORK")
+        return Path(sys.base_prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / framework
+    return None
+
+
 def _spawn_python():
     """Select the real installed interpreter, not a second-exec framework stub."""
-    python = Path(os.path.abspath(sys.executable))
-    if sys.platform == "darwin" and sysconfig.get_config_var("PYTHONFRAMEWORK"):
+    image = _framework_python_image()
+    if image is not None:
         from runtime_protocol import platform as runtime_platform
 
-        framework = sysconfig.get_config_var("PYTHONFRAMEWORK")
-        image = Path(sys.base_prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / framework
         assert image.is_file(), "framework interpreter is unavailable"
         assert image.resolve(strict=True) == Path(runtime_platform.process_executable(os.getpid())).resolve(strict=True)
         return image
-    return python
+    return Path(os.path.abspath(sys.executable))
 
 
 def _selected_interpreter_identity(python):
@@ -95,11 +101,16 @@ def _selected_interpreter_identity(python):
     """
     from runtime_protocol import platform as runtime_platform
 
-    assert python == _spawn_python(), "fixture must select its installed interpreter"
+    launcher = Path(os.path.abspath(sys.executable))
+    framework_image = _framework_python_image()
+    assert python == launcher or (framework_image is not None and python == framework_image), \
+        "fixture must select its installed interpreter"
     observed = Path(runtime_platform.process_executable(os.getpid()))
     assert observed.is_absolute(), "selected interpreter kernel image is not absolute"
     kernel = observed.resolve(strict=True)
     assert kernel.is_file(), "selected interpreter kernel image is not a file"
+    if python != launcher:
+        assert python.resolve(strict=True) == kernel, "selected framework image differs from live interpreter"
     return {
         "host_executable": str(python),
         "host_artifact_digest": "sha256:" + hashlib.sha256(python.read_bytes()).hexdigest(),
