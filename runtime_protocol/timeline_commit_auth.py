@@ -1013,7 +1013,8 @@ def _member_removal_state(boundary, result, step, records, effect, ref, path, pa
     return {"state": "present", "value": kept}
 
 
-def step_output(boundary, step, records, accepted, original=None, authenticated=None, *, identity_scope=None):
+def step_output(boundary, step, records, accepted, original=None, authenticated=None, *,
+                identity_scope=None, effect_range=None):
     """Project complete authoritative effects solely to authenticate their boundaries."""
     expected = authenticated if authenticated is not None else accepted
     result = copy.deepcopy(boundary)
@@ -1089,6 +1090,9 @@ def step_output(boundary, step, records, accepted, original=None, authenticated=
                     for binding in records["commands"][ordinal]["bindings"]
                     if binding.get("key") == "commit.effect" and binding.get("physical_ref") == ref
                     and binding.get("boundary", {}).get("side") == "after"
+                    and (effect_range is None or (
+                        type(binding.get("effect_ordinal")) is int
+                        and effect_range[0] <= binding["effect_ordinal"] < effect_range[1]))
                     and binding.get("content_digest") == image["content_digest"]]
             if pins:
                 require(len({pin["revision_id"] for pin in pins}) == 1, "provider intermediate parent pins disagree")
@@ -1344,15 +1348,19 @@ def _inverse_stage_inherited(source_step, source_commands, source_records, publi
         effect = boundary.get("effect_range")
         require(isinstance(native, list) and len(native) == 2
                 and all(type(item) is int for item in native)
-                and native[0] == native_end < native[1] <= len(command["writes"])
+                and native[0] == native_end <= native[1] <= len(command["writes"])
                 and isinstance(effect, list) and len(effect) == 2
                 and all(type(item) is int for item in effect)
-                and effect[0] == effect_end <= effect[1] <= len(source_step["patch"]),
+                and effect[0] == effect_end <= effect[1] <= len(source_step["patch"])
+                and (native[0] < native[1] or effect[0] == effect[1]),
                 "inherited inverse ranges are missing, reordered, or overlapping")
         writes = [{**write, "before": write["after"], "after": write["before"]}
                   for write in reversed(command["writes"][native[0]:native[1]])]
         partitions.append({"native_sites": [(write["ref"], write["path"]) for write in writes],
                            "source_writes": writes,
+                           # A sealed, inherited admission-only partition has
+                           # no native writes and no effects to reverse.
+                           "empty_native": native[0] == native[1],
                            "source_effects": source_step["patch"][effect[0]:effect[1]],
                            "effect_sites": [(effect["ref"], effect["path"])
                                             for effect in reversed(source_step["patch"][effect[0]:effect[1]])]})
@@ -1822,7 +1830,14 @@ def _inverse_stage_boundaries(boundary, output, step, records, accepted, origina
         effect_start, effect_end = stage["effect_range"]
         stage_before = current
         stage_step = {**step, "patch": step["patch"][effect_start:effect_end]}
-        stage_after = step_output(stage_before, stage_step, records, accepted, original=stage_before)
+        # The source history and both empty spans have already been checked
+        # by _inverse_stage_ranges. An admission-only stage cannot rekey the
+        # parent or borrow an effect image from a later stage.
+        if stage["source_stage"].get("empty_native", False):
+            stage_after = copy.deepcopy(stage_before)
+        else:
+            stage_after = step_output(stage_before, stage_step, records, accepted,
+                                      original=stage_before, effect_range=stage["effect_range"])
         native_start, native_end = stage["native_range"]
         writes = stage["record"]["writes"][native_start:native_end]
         source_boundary = stage["binding"].get("boundary", {})

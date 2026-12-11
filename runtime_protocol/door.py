@@ -726,7 +726,17 @@ class DoorHandler(RuntimeHandler):
             self.close_connection = True
             return
         self._drain()
-        body = json.dumps({"error": code}).encode()
+        payload = {"error": code}
+        # Host and Origin are decided before route attribution. Their bodies
+        # and all OPTIONS responses must remain route-independent.
+        if self._door_cors and self.command == "POST":
+            route = classify(self.path, self.command)
+            if route is not None and self._commit_or_import_path(self.command, route.path):
+                if code in ("browser_credentials_forbidden", "invalid_request", "payload_too_large"):
+                    payload["details"] = {"outcome": "refused"}
+                elif code in ("runtime_unavailable", "runtime_identity_mismatch"):
+                    payload["details"] = {"outcome": "unavailable"}
+        body = json.dumps(payload).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -756,7 +766,10 @@ class DoorHandler(RuntimeHandler):
     def _error(self, exc):
         if isinstance(exc, BodyTooLargeError):
             self.close_connection = True
-            return self._send(413, error={"error": "payload_too_large"})
+            payload = {"error": "payload_too_large"}
+            if self._door_cors and self._is_commit_or_import_error():
+                payload["details"] = {"outcome": "refused"}
+            return self._send(413, error=payload)
         return super()._error(exc)
 
     def send_response(self, code, message=None):

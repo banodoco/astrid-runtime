@@ -329,5 +329,46 @@ def test_http_generated_client_imports_image_video_and_enforces_scopes(service: 
         },
         b"",
     )
-    assert status == 400
-    assert "byte limit" in json.loads(body)["message"]
+    # An oversized body is a structured, non-retryable 413 (banodoco/astrid-dev#3268).
+    assert status == 413
+    refused = json.loads(body)
+    assert refused["code"] == "payload_too_large"
+    assert "byte limit" in refused["message"]
+    assert refused["details"]["limit_bytes"] == OBJECT_MAX_BYTES
+
+
+def test_reused_object_type_conflict_remains_pending_across_retry(service: RuntimeService) -> None:
+    project = _project(service, "metadata-retry")
+    first = service.import_media(project["id"], b"same-data", media_type="image/png",
+                                 original_name="first.png", actor_id="owner", idempotency_key="first")
+    for _ in range(2):
+        with pytest.raises(ConflictError, match="metadata does not match existing object") as caught:
+            service.import_media(project["id"], b"same-data", media_type="video/mp4",
+                                 original_name="second.mp4", actor_id="owner", idempotency_key="second")
+        assert caught.value.details == {"status": "refused", "reason": "media_metadata_mismatch"}
+        pending = service.get_media_import(project["id"], "second")
+        assert pending["status"] == "pending"
+        assert pending["asset_id"] == first["data"]["asset_id"]
+    assert service.store.conn.execute("SELECT COUNT(*) FROM generations").fetchone()[0] == 1
+    assert service.store.conn.execute("SELECT COUNT(*) FROM generation_variants").fetchone()[0] == 1
+
+
+def test_reused_object_with_same_type_may_have_a_new_import_filename(service: RuntimeService) -> None:
+    project = _project(service, "metadata-rename")
+    first = service.import_media(project["id"], b"same-data", media_type="image/png",
+                                 original_name="first.png", actor_id="owner", idempotency_key="first")
+    second = service.import_media(project["id"], b"same-data", media_type="image/png",
+                                  original_name="second.png", actor_id="owner", idempotency_key="second")
+    assert second["data"]["asset_id"] == first["data"]["asset_id"]
+    assert second["data"]["entry"]["filename"] == "second.png"
+    assert service.store.conn.execute("SELECT COUNT(*) FROM generations").fetchone()[0] == 2
+
+
+def test_generic_ingest_still_reuses_object_with_different_media_type(service: RuntimeService) -> None:
+    project = _project(service, "generic-ingest")
+    first = service.ingest(project["id"], b"generic-bytes", media_type="image/png",
+                           original_name="first.png", idempotency_key="first")
+    second = service.ingest(project["id"], b"generic-bytes", media_type="video/mp4",
+                            original_name="second.mp4", idempotency_key="second")
+    assert second["data"]["object_id"] == first["data"]["object_id"]
+    assert second["data"]["media_type"] == "image/png"

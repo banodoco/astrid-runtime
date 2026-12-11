@@ -1262,6 +1262,34 @@ survives; the original base stays pub-0 and the actual predecessor is pub-1:
 }
 ```
 
+For determinable commit and media-import HTTP errors, Runtime adds
+`details.outcome` without changing the transport status, error code, message or
+existing detail fields. `unavailable` means retry the identical request and
+idempotency key without assuming whether it took effect; it includes `head_busy`,
+`runtime_unavailable`, and `dependency_unavailable`. `moved` requires a conflict
+whose base is exactly the request's base and whose current is exactly the
+authoritative head Runtime reads after the provider finishes, with the two
+different; head pairs a provider reports are never enough on their own. `refused`
+is terminal for the submitted request. A preview is not an acceptance; successful commit/import
+envelopes retain their existing acceptance and receipt semantics.
+
+The outcome applies to attributable errors for admitted, matched commit/import
+operations, including the restore adapter. The browser Door's Host and Origin
+rejections and OPTIONS remain route-independent and do not carry an outcome.
+After admission, matched framing, browser-credential and size refusals carry
+`refused`; a missing or mismatched product credential carries `unavailable`.
+Their existing error fields, status and CORS behavior remain unchanged.
+
+A naked 409, a conflict lacking verified distinct request-bound head pairs,
+unattributable HTTP 403/408/429, non-object details and preexisting provider
+outcomes retain their existing wire shape. Clients retain custody for
+unattributable, malformed or contradictory replies. In Release 17, same-head
+`dependency_changed` is fail-closed for every provider: the existing loader
+cannot establish the authored guard's provenance. A provider ID, ABI match or
+mutable marker does not establish that provenance. Durable acceptance still
+takes priority over a provider failure; no head movement may be inferred to
+complete an outcome artificially.
+
 Failures keep the existing `http_status`/`code`/`message`/`details` error shape
 and have no acceptance receipt. The structured semantic `code`, `path` (JSON
 tokens), `hint` and `suggested_command` live in `details`, with `status`, `reason`,

@@ -96,11 +96,43 @@ def refused(reason, message, *, current=None, diagnostic_reason=None):
     return error
 
 
-def public_failure(failure):
+def public_failure(failure, *, verified_move=False):
     error = RuntimeErrorBase(failure["message"], details=copy.deepcopy(failure["details"]))
     error.code = failure["code"]
     error.status = failure["http_status"]
+    error.verified_move = verified_move
     return error
+
+
+_HEAD_KEYS = ("revision_id", "publication_id")
+
+
+def verified_head_move(commit_store, request, details):
+    """Whether a conflict reports real movement of this request's head.
+
+    Movement is reported only when the conflict's base is exactly the
+    submitted request's base and its current is exactly the authoritative head
+    read now from the store, and the two differ. A provider-supplied head pair
+    alone is never enough; any read failure keeps the original reply unchanged.
+    """
+    if not isinstance(details, dict) or details.get("status") != "conflict" or not isinstance(request, dict):
+        return False
+    base, current = details.get("base"), details.get("current")
+    if not all(isinstance(pin, dict) and all(isinstance(pin.get(k), str) and pin[k] for k in _HEAD_KEYS)
+               for pin in (base, current)):
+        return False
+    base = {k: base[k] for k in _HEAD_KEYS}
+    current = {k: current[k] for k in _HEAD_KEYS}
+    if base == current:
+        return False
+    if base != {"revision_id": request.get("base_revision_id"),
+                "publication_id": request.get("base_publication_id")}:
+        return False
+    try:
+        head = commit_store.head(request["project_id"], request["timeline_id"])
+    except Exception:
+        return False
+    return isinstance(head, dict) and {k: head.get(k) for k in _HEAD_KEYS} == current
 
 
 class RequestCommitPort:
