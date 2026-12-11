@@ -374,10 +374,17 @@ def test_runtime_spawn_retains_owner_and_wires_escrow_before_seal(tmp_path, monk
             assert start_new_session
             return {"CUSTODY_TEST": "1"}
 
+        def bind_original_child(self, original, *, reap_guard):
+            assert original is child and boundary._process is child
+            assert reap_guard is child._runtime_retained_process.guard
+            assert child._runtime_native_reap_guard is reap_guard
+            facts["original_child"] = original
+
         def wait_until_sealed(self):
             assert boundary._process is child
             assert child._runtime_custody_broker is self
             assert child._runtime_boundary_owner is boundary
+            assert facts["original_child"] is child
             raise boundary_module.CustodyError("seal persistence failed")
 
     monkeypatch.setattr(boundary_module, "RoleBoundCustodyBroker", Broker)
@@ -484,7 +491,22 @@ def _detached_runtime(tmp_path, monkeypatch, *, release=True):
     monkeypatch.setattr(boundary, "_http_health_payload", lambda _: {"status": "ok", "runtime_instance_id": "instance"})
     monkeypatch.setattr(boundary, "endpoint_metadata", lambda **_: {"runtime_instance_id": "instance", "realm_id": "realm"})
     monkeypatch.setattr(module.platform, "process_group", lambda _: 103)
-    monkeypatch.setattr(module, "load_sealed_capability", lambda *a, **kw: {"reference": {"role_custody": sealed}, "owner_epoch": "runtime-A"})
+    # This fixture proves the portable role/transition behavior with a
+    # synthetic selected peer. Actual Darwin peer capture and delivery are
+    # covered separately by the native detached-owner controls.
+    from runtime_protocol import native_owner_peer
+    class Peer:
+        def verify(self, expected):
+            assert expected == identities[103]
+            return {"words": [103] * 8}
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            pass
+    monkeypatch.setattr(native_owner_peer, "retain_owner_peer", lambda *a, **kw: Peer())
+    monkeypatch.setattr(module, "load_sealed_capability", lambda *a, **kw: {
+        "reference": {"role_custody": sealed}, "owner_epoch": "runtime-A",
+        "registration": {"audit_token_words": [103] * 8}})
     monkeypatch.setattr(module, "RoleCustodyAuthority", lambda *args, **kwargs: authority)
     monkeypatch.setattr(module.AuthenticatedCleanupActor, "current", classmethod(lambda cls: actors[102]))
     signals = []
@@ -499,7 +521,7 @@ def _detached_runtime(tmp_path, monkeypatch, *, release=True):
 
 def test_detached_down_claims_before_signal_and_reports_only_nonchild_absence(tmp_path, monkeypatch):
     module, boundary, authority, _, identities, _, signals, kwargs = _detached_runtime(tmp_path, monkeypatch)
-    def deliver(words, signum):
+    def deliver(words, signum, **_):
         signals.append((words, signum))
         identities.pop(103)
     monkeypatch.setattr(module, "signal_audit_token", deliver)
@@ -526,7 +548,7 @@ def test_detached_presignal_failure_relinquishes_for_next_authenticated_claim(tm
 
 def test_detached_live_target_after_escalation_releases_and_reports_uncertainty(tmp_path, monkeypatch):
     module, boundary, authority, _, _, _, signals, kwargs = _detached_runtime(tmp_path, monkeypatch)
-    monkeypatch.setattr(module, "signal_audit_token", lambda words, signum: signals.append(signum))
+    monkeypatch.setattr(module, "signal_audit_token", lambda words, signum, **_: signals.append(signum))
     ticks = iter(range(0, 1000, 10))
     monkeypatch.setattr(module.time, "monotonic", lambda: next(ticks))
     with pytest.raises(BootstrapError, match="uncertain"):
@@ -614,7 +636,9 @@ def test_retained_stop_owner_reclaims_release_before_term_kill_and_positive_wait
 @pytest.mark.parametrize("replacement", [False, True, "invalid"])
 def test_postterm_escalation_allows_withdrawal_but_rejects_replacement(tmp_path, monkeypatch, replacement):
     module, boundary, authority, _, identities, _, signals, kwargs = _detached_runtime(tmp_path, monkeypatch)
-    def deliver(words, signum):
+    def deliver(words, signum, *, authority=None):
+        if module.sys.platform == "darwin":
+            assert authority is not None
         signals.append(signum)
         if signum == signal.SIGTERM:
             Path(kwargs["discovery_path"]).unlink()

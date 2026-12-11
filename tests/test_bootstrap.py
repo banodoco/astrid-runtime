@@ -1095,25 +1095,29 @@ class BootstrapTests(unittest.TestCase):
                                          len(self.boundary.provisions), len(self.boundary.handshakes),
                                          self.boundary.restart_calls))
 
-    def test_source_identity_is_the_loaded_file_manifest_for_up_and_connect(self):
+    def _source_identity_manifest_fixture(self):
         import hashlib
-        with patch.dict(os.environ):
-            os.environ.pop("ASTRID_INSTALL_RELEASE", None)
-            os.environ.pop("ASTRID_INSTALL_MANAGED_BY", None)
-            runtime = Path(self.temp.name) / "source-runtime"
-            agent = Path(self.temp.name) / "source-agent"
-            self._git_checkout(runtime)
-            self._git_checkout(agent)
-            (agent / "untracked.txt").write_text("dirty", encoding="utf-8")
-            source_profile = SourceProfile(
-                profile="astrid", runtime_checkout=str(runtime), source_checkout=str(agent),
-                capability_digest="caps-v1",
-            )
-            from astrid_runtime.identity import requested_startup_identity
+        os.environ.pop("ASTRID_INSTALL_RELEASE", None)
+        os.environ.pop("ASTRID_INSTALL_MANAGED_BY", None)
+        runtime = Path(self.temp.name) / "source-runtime"
+        agent = Path(self.temp.name) / "source-agent"
+        self._git_checkout(runtime)
+        self._git_checkout(agent)
+        (agent / "untracked.txt").write_text("dirty", encoding="utf-8")
+        source_profile = SourceProfile(
+            profile="astrid", runtime_checkout=str(runtime), source_checkout=str(agent),
+            capability_digest="caps-v1",
+        )
+        from astrid_runtime.identity import requested_startup_identity
 
-            expected = requested_startup_identity(source_profile)
-            digest = hashlib.sha256(b"baseline").hexdigest()
-            manifest = {"runtime:tracked.txt": digest, "agent:tracked.txt": digest}
+        expected = requested_startup_identity(source_profile)
+        digest = hashlib.sha256(b"baseline").hexdigest()
+        manifest = {"runtime:tracked.txt": digest, "agent:tracked.txt": digest}
+        return source_profile, expected, manifest, digest
+
+    def test_source_identity_is_the_loaded_file_manifest_for_up_and_connect(self):
+        with patch.dict(os.environ):
+            source_profile, expected, manifest, _ = self._source_identity_manifest_fixture()
             # Whole-tree fields are no longer part of the source match.
             drifted = (
                 {**expected, "runtime_head": "f" * 40}, {**expected, "agent_head": "e" * 40},
@@ -1131,6 +1135,12 @@ class BootstrapTests(unittest.TestCase):
                         bootstrap(self.paths, self.boundary, self.config)
                         self.boundary.live_identity = observed
                         {"up": bootstrap, "connect": connect}[path](self.paths, self.boundary, self.config)
+
+    def test_source_identity_fields_are_compared_for_up_and_connect(self):
+        # Preserve the baseline test ID for the refusal half of the source identity
+        # contract; the compared fields are now the loaded-file manifest.
+        with patch.dict(os.environ):
+            source_profile, expected, manifest, digest = self._source_identity_manifest_fixture()
             cases = (
                 ("no-manifest", None),
                 ("empty-manifest", {}),
