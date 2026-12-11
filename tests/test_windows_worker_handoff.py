@@ -345,9 +345,8 @@ def _mock_windows_role_broker(monkeypatch, *, failure="token", capture_error=Non
     return case
 
 
-@pytest.mark.parametrize("provider", ["mock", "windows"])
-@pytest.mark.parametrize("failure", ["token", "lineage"])
-def test_windows_role_broker_rejects_rogue_then_seals_real_child(native_peer, monkeypatch, failure, provider):
+def _assert_rogue_is_rejected_then_child_sealed(native_peer, monkeypatch, *, provider, failure):
+    """The broker refuses the rogue connection, then seals the real child under retained authority."""
     from astrid_runtime import custody_broker as custody
     case = _mock_windows_role_broker(monkeypatch, failure=failure, provider=provider)
     broker, events, selected, rogue, child = case.broker, case.events, case.selected, case.rogue, case.child
@@ -376,6 +375,15 @@ def test_windows_role_broker_rejects_rogue_then_seals_real_child(native_peer, mo
     assert case.cleanup == ["unlink", "rmdir", "scope", "actor"]
     broker.close()
     assert case.peer.close_calls == 1
+
+
+# One axis with explicit ids: "token" and "lineage" are the ids the landing branch's base run
+# reports, so the CI comparison still sees them; the Windows-provider cases keep their own ids.
+@pytest.mark.parametrize("failure,provider",
+                         [("token", "mock"), ("lineage", "mock"), ("token", "windows"), ("lineage", "windows")],
+                         ids=["token", "lineage", "token-windows", "lineage-windows"])
+def test_windows_role_broker_rejects_rogue_then_seals_real_child(native_peer, monkeypatch, failure, provider):
+    _assert_rogue_is_rejected_then_child_sealed(native_peer, monkeypatch, provider=provider, failure=failure)
 
 
 def test_windows_role_broker_capture_refusal_closes_admission(native_peer, monkeypatch):
@@ -580,7 +588,7 @@ def test_one_venv_locator_preserves_lexical_environment(monkeypatch, tmp_path, s
     assert platform.venv_python(tmp_path) == tmp_path / suffix
 
 
-def test_windows_creation_token_roundtrip_requires_retained_signal_authority(native_peer, monkeypatch):
+def test_windows_creation_token_roundtrip_and_safe_signal(native_peer, monkeypatch):
     token = platform.handoff_token(PEER["pid"])
     assert platform.handoff_token_details(token["words"]) == {key: token[key] for key in ("pid", "uid", "pidversion", "sha256")}
     monkeypatch.setattr(platform, "signal_process", lambda *args: pytest.fail("token must not reopen a PID"))
@@ -1058,7 +1066,7 @@ def test_windows_role_broker_seals_the_same_child_creation_identity(tmp_path):
         broker.close()
 
 
-def test_windows_peer_token_uses_verified_retained_identity_without_pid_reopen(monkeypatch):
+def test_windows_peer_token_brackets_creation_time_observation(monkeypatch):
     observations = []
     def verify(channel):
         observations.append("verify")

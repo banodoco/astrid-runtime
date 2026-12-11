@@ -61,6 +61,18 @@ def _poll_runtime_child(process):
     return retained.poll() if retained is not None else process.poll()
 
 
+def _foreign_reaped_child(process) -> bool:
+    """This controller's child after another waiter reaped it; the sole waiter can never report it.
+
+    The retained waiter refuses such a child permanently, by design. Only the
+    child's own recorded exit code distinguishes it from a child whose wait was
+    lost without proof; that is not a dead child.
+    """
+    retained = getattr(process, "_runtime_retained_process", None)
+    return (retained is not None and retained.exit_code is None
+            and process.returncode is not None)
+
+
 def _wait_runtime_child(process, timeout):
     retained = getattr(process, "_runtime_retained_process", None)
     if retained is None:
@@ -73,14 +85,22 @@ def _wait_runtime_child(process, timeout):
 
 
 def _close_runtime_child(process):
-    """Close both retained references only after the sole waiter proved exit."""
+    """Close the retained references only after the child's exit is on record.
+
+    A child another waiter reaped is released without the sole waiter's own
+    proof: that proof is permanently unavailable, and holding custody forever
+    would only block the next launch for the same controller.
+    """
     retained = getattr(process, "_runtime_retained_process", None)
     if retained is None:
         return
-    if retained.exit_code is None:
+    foreign = _foreign_reaped_child(process)
+    if retained.exit_code is None and not foreign:
         raise CustodyError("Runtime child exit remains unresolved")
+    # The retained waiter cannot close a child whose wait it lost; the broker can.
+    owners = () if foreign else (retained,)
     primary = None
-    for owner in (retained, getattr(process, "_runtime_custody_broker", None)):
+    for owner in (*owners, getattr(process, "_runtime_custody_broker", None)):
         if owner is None:
             continue
         try:
@@ -550,15 +570,19 @@ class LocalRuntimeBoundary:
             previous = self._process
             guard = getattr(previous, "_runtime_native_reap_guard", None)
             if sys.platform == "darwin":
-                if _poll_runtime_child(previous) is None:
-                    raise BootstrapError("runtime boundary already owns a live daemon")
-                # A reaped parent from an uncertain admission is not proof
-                # that its possibly running descendants were ever cleaned.
-                if (getattr(previous, "_runtime_admission_failed", False)
-                        or getattr(getattr(previous, "_runtime_custody_broker", None), "error", None) is not None):
-                    self._terminate(previous)
-                else:
+                if _foreign_reaped_child(previous):
+                    # Reaped by another waiter: dead; its custody is released without the waiter's proof.
                     _close_runtime_child(previous)
+                else:
+                    if _poll_runtime_child(previous) is None:
+                        raise BootstrapError("runtime boundary already owns a live daemon")
+                    # A reaped parent from an uncertain admission is not proof
+                    # that its possibly running descendants were ever cleaned.
+                    if (getattr(previous, "_runtime_admission_failed", False)
+                            or getattr(getattr(previous, "_runtime_custody_broker", None), "error", None) is not None):
+                        self._terminate(previous)
+                    else:
+                        _close_runtime_child(previous)
             elif guard is not None:
                 with guard:
                     if not platform.tree_exited(previous):
@@ -1064,7 +1088,7 @@ class LocalRuntimeBoundary:
                     raise CustodyError("Runtime failed admission may have released user code; cleanup unresolved")
                 _close_runtime_child(process)
                 return
-            if _poll_runtime_child(process) is not None:
+            if _foreign_reaped_child(process) or _poll_runtime_child(process) is not None:
                 _close_runtime_child(process)
                 return
             if not isinstance(broker, RoleBoundCustodyBroker):
