@@ -22,6 +22,7 @@ from .seam_intent import (
     relevant_intent_owners,
 )
 from .seam_intent import cue_identity as portable_cue_identity
+from .timeline_status import output_renders
 from .util import canonical_json
 from .visual_boundary import (
     DISCLOSURE_VERSION,
@@ -226,6 +227,44 @@ def _strip_derived(value):
     return value
 
 
+def _merge_placed_status_declarations(config, parent_rows, children):
+    """Carry document-owned status definitions into the detached flattened config."""
+    def records(timeline):
+        meta = timeline.get("meta")
+        if meta is None:
+            return {}
+        output_renders(meta)
+        return {row["id"]: row for row in meta.get("astrid", {}).get("statuses", [])}
+
+    parent = records(config)
+    merged = dict(parent)
+    local_registries = [(child, records(child)) for child in children]
+    fields = ("label", "colour", "renders", "description")
+    for _, local in local_registries:
+        for status, row in local.items():
+            previous = merged.get(status)
+            if previous is not None and any(previous[field] != row[field] for field in fields):
+                raise ValidationError(f"conflicting timeline status declaration: {status}")
+            merged.setdefault(status, row)
+
+    # A newly imported child-only definition must not grant output permission
+    # to an undeclared status on the parent or an unrelated child.
+    imported = {status for status, row in merged.items() if status not in parent and row["renders"]}
+
+    def check_owner(rows, local):
+        for row in rows:
+            status = row.get("status") if isinstance(row, dict) else None
+            if isinstance(status, str) and status in imported and status not in local:
+                raise ValidationError(f"conflicting timeline status ownership: {status}")
+
+    check_owner(parent_rows, parent)
+    for child, local in local_registries:
+        check_owner([*child.get("tracks", []), *child.get("clips", child.get("local_clips", []))], local)
+
+    if len(merged) != len(parent):
+        config.setdefault("meta", {}).setdefault("astrid", {})["statuses"] = copy.deepcopy(list(merged.values()))
+
+
 def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False):
     """Authored geometry plus effective spans. No mutable heads or clipping loss."""
     config = parent.get("config", {})
@@ -242,6 +281,7 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
     picture_lanes = continuity if authored_continuity else {o["track"] for o in parent.get("occurrences", [])}
     spans, occurrences, structural = [], [], []
     render_config = copy.deepcopy(config) if materialize else None
+    placed_timelines = []
     render_registry = copy.deepcopy(parent.get("registry", {})) if materialize else None
     if materialize:
         render_config["clips"] = []
@@ -390,6 +430,8 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
         if child is None:
             raise NotFoundError("canonical internal closure is incomplete")
         body = child["payload"]
+        if materialize:
+            placed_timelines.append(body)
         # Resolve aliases from their nearest pinned owner, as inspection does.
         # A child may reference a shot asset or an inherited parent asset;
         # qualifying that reference must not replace its metadata with {}.
@@ -504,6 +546,8 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
         if isinstance(e, dict):
             add({**e, "id": e.get("id", str(i)), "clipType": e.get("type", "unknown"), "hold": e.get("hold", max((s["endFrame"] / fps for s in spans), default=1)), "track": e.get("track", "fx")},
                 parent.get("registry", {}), ["parent", timeline_id, "effect", str(e.get("id", i))], render=False)
+    if materialize:
+        _merge_placed_status_declarations(render_config, [*config.get("tracks", []), *parent_clips(parent), *parent.get("occurrences", [])], placed_timelines)
     if len(spans) > MAX_METADATA_CLIPS:
         raise ValidationError("visual seam metadata exceeds the bounded clip limit")
     return {"fps": fps, "policy": policy, "continuity": continuity, "spans": spans, "occurrences": occurrences, "structural": structural,
