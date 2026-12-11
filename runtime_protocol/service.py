@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from . import platform, store as runtime_store
 
+from .timeline_status import validate_row_status
 from .cas import ContentAddressedStore, StagedObject, DEFAULT_MAX_OBJECT_BYTES, file_identity
 from .canonical_schema import generation_tag_expression
 from .backup import create_backup, restore_backup, structured_export
@@ -3056,7 +3057,7 @@ class RuntimeService:
         defaults = {"tracks": [], "clips": [], "effects": [], "audio": [], "layout": {}, "registry": {}, "assets": []}
         for key, default in defaults.items():
             result.setdefault(key, default)
-        RuntimeService._validate_timeline_track_roles(result)
+        RuntimeService._validate_timeline_statuses(result)
         effects = result["effects"]
         if not isinstance(effects, list):
             raise ValidationError("internal timeline effects must be a list")
@@ -3066,18 +3067,14 @@ class RuntimeService:
         return result
 
     @staticmethod
-    def _validate_timeline_track_roles(config):
-        tracks = config.get("tracks", []) if isinstance(config, dict) else []
-        if not isinstance(tracks, list):
+    def _validate_timeline_statuses(config):
+        if not isinstance(config, dict):
             return
-        for track in tracks:
-            if not isinstance(track, dict) or "role" not in track:
-                continue
-            if track["role"] not in ("output", "source"):
-                raise ValidationError(
-                    "timeline track role must be 'output' or 'source'",
-                    details={"track_id": track.get("id"), "role": track["role"]},
-                )
+        for key, kind in (("tracks", "track"), ("clips", "clip")):
+            rows = config.get(key, [])
+            if isinstance(rows, list):
+                for row in rows:
+                    validate_row_status(row, kind)
 
     @staticmethod
     def _complete_shot_payload(payload, internal_revision_id):
@@ -3110,9 +3107,11 @@ class RuntimeService:
             result.setdefault(key, default)
         if not isinstance(result["config"], dict) or not isinstance(result["registry"], dict):
             raise ValidationError("parent composition config and registry must be objects")
-        RuntimeService._validate_timeline_track_roles(result["config"])
+        RuntimeService._validate_timeline_statuses(result["config"])
         if not isinstance(result["clips"], list) or not isinstance(result["occurrences"], list):
             raise ValidationError("parent composition clips and occurrences must be lists")
+        for occurrence in result["occurrences"]:
+            validate_row_status(occurrence, "occurrence")
         for clip in result["clips"]:
             if not isinstance(clip, dict):
                 raise ValidationError("ordinary clips must be objects")

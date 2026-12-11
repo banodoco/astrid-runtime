@@ -28,6 +28,7 @@ from . import cancellation
 from .errors import CapabilityUnavailableError, ConflictError, IntegrityDeadlineExceeded, InvalidRequestError, LeaseError, NotFoundError, OwnerBusyError, RealmAdmissionError, ValidationError
 from .canonical_schema import CANONICAL_FORMAT_ID, CANONICAL_SCHEMA_SQL
 from .cas import ContentAddressedStore
+from .timeline_status import output_renders, validate_row_status
 from .dirfd import remove_tree_at, open_directory_chain
 from .snapshot_refs import check_working_copy_base, parent_revision_row, prepare_snapshot, publish_snapshot, rewrite_spec_snapshots, source_kind_of, validate_capture_scope, working_copy_binding
 from .sqlite_uri import sqlite_file_uri
@@ -2308,36 +2309,65 @@ class RealmStore:
 
     @staticmethod
     def _project_output_timeline(config, registry):
-        """Project authored source lanes away only at the immutable render boundary."""
+        """Project non-rendering material away only at the immutable render boundary."""
         tracks = config.get("tracks", []) if isinstance(config, dict) else []
-        source_track_ids = set()
+        authored_clips = config.get("clips", []) if isinstance(config, dict) else []
+        # Built-ins and the document's own meta.astrid.statuses grant rendering.
+        rendering = output_renders(config.get("meta") if isinstance(config, dict) else None)
+
+        def renders(row, track=None):
+            # A valid custom status the document does not declare is not
+            # rendering material, as in the Agent and App projections.
+            status = row.get("status", (track or {}).get("status", "output"))
+            return rendering.get(status, False)
+
+        by_id = {}
+        rendering_tracks = set()
         if isinstance(tracks, list):
             for track in tracks:
                 if not isinstance(track, dict):
                     continue
-                role = track.get("role")
-                if "role" in track and role not in ("output", "source"):
-                    raise ValidationError(
-                        "timeline track role must be 'output' or 'source'",
-                        details={"track_id": track.get("id"), "role": role},
-                    )
-                if role == "source" and isinstance(track.get("id"), str):
-                    source_track_ids.add(track["id"])
+                validate_row_status(track, "track")
+                if isinstance(track.get("id"), str):
+                    by_id[track["id"]] = track
+                    if renders(track):
+                        rendering_tracks.add(track["id"])
 
-        authored_clips = config.get("clips", []) if isinstance(config, dict) else []
+        assets = registry.get("assets") if isinstance(registry, dict) else None
         source_clips = []
         output_clips = []
         source_asset_ids = set()
         output_asset_ids = set()
         for clip in authored_clips:
-            if isinstance(clip, dict) and isinstance(clip.get("track"), str) and clip["track"] in source_track_ids:
+            if not isinstance(clip, dict):
+                output_clips.append(clip)
+                continue
+            validate_row_status(clip, "clip")
+            track_id = clip.get("track")
+            track = by_id.get(track_id) if isinstance(track_id, str) else None
+            asset_id = clip.get("asset") or clip.get("asset_id")
+            if not renders(clip, track):
                 source_clips.append(clip)
-                if isinstance(clip.get("asset"), str) and clip["asset"]:
-                    source_asset_ids.add(clip["asset"])
+                if isinstance(asset_id, str) and asset_id:
+                    source_asset_ids.add(asset_id)
+                    # Materialization qualifies inherited parent assets. Drop
+                    # the original alias too, but only when it is the very
+                    # same entry and no retained clip uses it directly.
+                    app = clip.get("app")
+                    canonical = app.get("canonical") if isinstance(app, dict) else None
+                    occurrence_id = canonical.get("occurrenceId") if isinstance(canonical, dict) else None
+                    if isinstance(occurrence_id, str) and asset_id.startswith(occurrence_id + ":"):
+                        original_id = asset_id[len(occurrence_id) + 1:]
+                        if (isinstance(assets, dict) and original_id in assets
+                                and asset_id in assets and assets[original_id] == assets[asset_id]):
+                            source_asset_ids.add(original_id)
                 continue
             output_clips.append(clip)
-            if isinstance(clip, dict) and isinstance(clip.get("asset"), str) and clip["asset"]:
-                output_asset_ids.add(clip["asset"])
+            # An explicitly rendering clip overrides its inherited lane status.
+            if isinstance(track_id, str):
+                rendering_tracks.add(track_id)
+            if isinstance(asset_id, str) and asset_id:
+                output_asset_ids.add(asset_id)
         if source_clips and not output_clips:
             raise ValidationError("source-only timeline has no output clips to render")
 
@@ -2346,10 +2376,10 @@ class RealmStore:
         if isinstance(tracks, list):
             projected_config["tracks"] = [
                 track for track in tracks
-                if not (isinstance(track, dict) and track.get("role") == "source")
+                if not isinstance(track, dict) or track.get("id") in rendering_tracks
             ]
         if isinstance(authored_clips, list):
-            projected_config["clips"] = output_clips
+            projected_config["clips"] = copy.deepcopy(output_clips)
         assets = projected_registry.get("assets") if isinstance(projected_registry, dict) else None
         if isinstance(assets, dict):
             projected_registry["assets"] = {

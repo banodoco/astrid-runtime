@@ -10,8 +10,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "conformance/fixtures/shot-layering-v1.json"
-FIXTURE_SHA256 = "4900be369f31bd03736b7eadaf2f8595a7ce48df5218296d405162cb13cfc16c"
+FIXTURE_SHA256 = "60fda3c26cedc5319a0e80d07348594d33eda0e79675c7c3523658fdf686ba03"
 REQUIRED_CASES = {
+    "audio-status-inheritance",
     "child-audio-parent-visual",
     "child-visual-parent-audio",
     "film-picture-over-type",
@@ -180,7 +181,9 @@ def test_shared_fixture_groups_source_role_visual_track() -> None:
     film = next(case for case in fixture["cases"] if case["id"] == "film-picture-over-type")
     timeline = film["input"]["shot_revisions"][0]["internal_timeline_revision"]["timeline"]
 
-    assert {"id": "source-plate", "kind": "visual", "role": "source"} in timeline["tracks"]
+    assert {"id": "source-plate", "kind": "visual", "status": "guide"} in timeline["tracks"]
+    assert {"id": "plate", "kind": "visual", "status": "output"} in timeline["tracks"]
+    assert film["input"]["occurrences"][0]["status"] == "output"
     source_clip = next(clip for clip in timeline["clips"] if clip["id"] == "vision-source-plate")
     assert source_clip["track"] == "source-plate"
     assert source_clip["duration_ms"] > 0
@@ -190,10 +193,14 @@ def test_shared_fixture_groups_source_role_visual_track() -> None:
     assert "occ-vision~source-plate" in expected["track_order"]
     assert {
         "id": "occ-vision~source-plate",
-        "role": "output",
+        "status": "guide",
         "app": {"group": {"id": "occ-vision", "sourceTrack": "source-plate"}},
     } in expected["group_tracks"]
     assert expected["clip_tracks"][source_clip["id"]] == "occ-vision~source-plate"
+    assert {"id": "occ-vision~plate", "status": "output",
+            "app": {"group": {"id": "occ-vision", "sourceTrack": "plate"}}} in expected["group_tracks"]
+    assert {"id": "occ-vision~type", "status": "output",
+            "app": {"group": {"id": "occ-vision", "sourceTrack": "type"}}} in expected["group_tracks"]
 
 
 def test_shared_fixture_rejects_unknown_values_at_any_depth() -> None:

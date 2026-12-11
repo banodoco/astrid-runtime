@@ -2129,7 +2129,7 @@ these scenarios against the provider; fixture checks alone do not qualify them.
       "payload": {
         "config": {
           "output": {"fps": 30},
-          "tracks": [{"id": "picture", "kind": "visual", "role": "output", "label": "Picture"}]
+          "tracks": [{"id": "picture", "kind": "visual", "status": "output", "label": "Picture"}]
         },
         "registry": {},
         "clips": [],
@@ -2197,7 +2197,7 @@ these scenarios against the provider; fixture checks alone do not qualify them.
           "payload": {
             "config": {
               "output": {"fps": 30},
-              "tracks": [{"id": "picture", "kind": "visual", "role": "output", "label": "Picture"}]
+              "tracks": [{"id": "picture", "kind": "visual", "status": "output", "label": "Picture"}]
             },
             "registry": {},
             "clips": [],
@@ -2351,7 +2351,7 @@ these scenarios against the provider; fixture checks alone do not qualify them.
             "payload": {
               "config": {
                 "output": {"fps": 30},
-                "tracks": [{"id": "picture", "kind": "visual", "role": "output", "label": "Picture"}]
+                "tracks": [{"id": "picture", "kind": "visual", "status": "output", "label": "Picture"}]
               },
               "registry": {},
               "clips": [],
@@ -2530,7 +2530,7 @@ these scenarios against the provider; fixture checks alone do not qualify them.
           "payload": {
             "config": {
               "output": {"fps": 30},
-              "tracks": [{"id": "picture", "kind": "visual", "role": "output", "label": "Picture"}]
+              "tracks": [{"id": "picture", "kind": "visual", "status": "output", "label": "Picture"}]
             },
             "registry": {},
             "clips": [],
@@ -2635,7 +2635,7 @@ these scenarios against the provider; fixture checks alone do not qualify them.
             "payload": {
               "config": {
                 "output": {"fps": 30},
-                "tracks": [{"id": "picture", "kind": "visual", "role": "output", "label": "Picture"}]
+                "tracks": [{"id": "picture", "kind": "visual", "status": "output", "label": "Picture"}]
               },
               "registry": {},
               "clips": [],
@@ -2759,7 +2759,7 @@ these scenarios against the provider; fixture checks alone do not qualify them.
     "parent_payload": {
       "config": {
         "output": {"fps": 30},
-        "tracks": [{"id": "picture", "kind": "visual", "role": "output", "label": "Picture"}]
+        "tracks": [{"id": "picture", "kind": "visual", "status": "output", "label": "Picture"}]
       },
       "registry": {},
       "clips": [],
@@ -2925,7 +2925,7 @@ authorize retargeting.
         "payload": {
           "config": {
             "output": {"fps": 30},
-            "tracks": [{"id": "picture", "kind": "visual", "role": "output", "label": "Picture"}]
+            "tracks": [{"id": "picture", "kind": "visual", "status": "output", "label": "Picture"}]
           },
           "registry": {},
           "clips": [],
@@ -2946,7 +2946,7 @@ authorize retargeting.
         "payload": {
           "config": {
             "output": {"fps": 30},
-            "tracks": [{"id": "picture", "kind": "visual", "role": "output", "label": "Picture"}]
+            "tracks": [{"id": "picture", "kind": "visual", "status": "output", "label": "Picture"}]
           },
           "registry": {},
           "clips": [],
@@ -3012,7 +3012,7 @@ authorize retargeting.
         "payload": {
           "config": {
             "output": {"fps": 30},
-            "tracks": [{"id": "picture", "kind": "visual", "role": "output", "label": "Picture"}]
+            "tracks": [{"id": "picture", "kind": "visual", "status": "output", "label": "Picture"}]
           },
           "registry": {},
           "clips": [],
@@ -3113,7 +3113,7 @@ authorize retargeting.
         "payload": {
           "config": {
             "output": {"fps": 30},
-            "tracks": [{"id": "picture", "kind": "visual", "role": "output", "label": "Picture"}]
+            "tracks": [{"id": "picture", "kind": "visual", "status": "output", "label": "Picture"}]
           },
           "registry": {},
           "clips": [],
@@ -3214,7 +3214,7 @@ authorize retargeting.
         "payload": {
           "config": {
             "output": {"fps": 30},
-            "tracks": [{"id": "picture", "kind": "visual", "role": "output", "label": "Picture"}]
+            "tracks": [{"id": "picture", "kind": "visual", "status": "output", "label": "Picture"}]
           },
           "registry": {},
           "clips": [],
@@ -3350,7 +3350,7 @@ authorize retargeting.
         "payload": {
           "config": {
             "output": {"fps": 30},
-            "tracks": [{"id": "picture", "kind": "visual", "role": "output", "label": "Picture"}]
+            "tracks": [{"id": "picture", "kind": "visual", "status": "output", "label": "Picture"}]
           },
           "registry": {},
           "clips": [],

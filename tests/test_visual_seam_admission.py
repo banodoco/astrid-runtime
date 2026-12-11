@@ -21,7 +21,7 @@ from runtime_protocol.timeline_commit_store import (
 from runtime_protocol.timeline_commit_validation import validate_commit_value
 from runtime_protocol.util import canonical_json
 from runtime_protocol.visual_boundary import boundary_report
-from runtime_protocol.visual_seam import admit_closure, evaluate_closure
+from runtime_protocol.visual_seam import admit_closure, covers_frame, evaluate_closure, picture_clip
 from tests.astrid_checkout import astrid_checkout
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -852,7 +852,7 @@ def test_visual_picture_lane_never_counts_auxiliary_or_inactive_content(change):
 
 
 @pytest.mark.parametrize("track", [{"id": "plate", "kind": "audio"},
-                                   {"id": "plate", "kind": "visual", "role": "source"}])
+                                   {"id": "plate", "kind": "visual", "status": "reference"}])
 def test_declared_custom_picture_requires_a_visual_output_lane(track):
     parent, shots, internal = _custom_picture_closure()
     parent["config"]["app"] = {"visualSeamContract": {"continuityTracks": ["v"]}}
@@ -879,13 +879,41 @@ def test_source_only_child_tail_does_not_extend_rendered_picture_coverage():
     parent, shots, internal = _custom_picture_closure()
     parent["config"]["app"] = {"visualSeamContract": {"continuityTracks": ["v"]}}
     child = internal["ir-1"]["payload"]
-    child["tracks"].append({"id": "reference", "kind": "visual", "role": "source"})
+    child["tracks"].append({"id": "reference", "kind": "visual", "status": "reference"})
     child["clips"].append({"id": "unused-reference", "clipType": "media", "asset": "picture", "track": "reference", "at": 10, "hold": 5})
     report, metadata = admit_closure(parent, shots, internal, timeline_id="main")
     assert not report["blocked"]
     assert metadata["occurrences"][-1]["endFrame"] == 60
     # Authored source metadata is retained; it does not create output time.
     assert child["clips"][-1]["hold"] == 5
+
+
+
+@pytest.mark.parametrize("status", ["reference", "guide", "draft", "previs", "x-review"])
+@pytest.mark.parametrize("status_owner", ["track", "clip"])
+def test_non_output_status_cannot_supply_picture_or_extend_shot(status, status_owner):
+    track = {"id": "tail", "kind": "visual", "status": "output"}
+    clip = {"id": "unused-tail", "clipType": "media", "asset": "picture", "track": "tail",
+            "at": 10, "hold": 5, "status": "output"}
+    parent, shots, internal = _custom_picture_closure()
+    config = parent["config"]
+    config["app"] = {"visualSeamContract": {"continuityTracks": ["v"], "pictureTracks": ["tail"]}}
+
+    assert covers_frame(clip, track, config)
+    assert picture_clip(clip, track)
+    (track if status_owner == "track" else clip)["status"] = status
+    assert not covers_frame(clip, track, config)
+    assert not picture_clip(clip, track)
+
+    child = internal["ir-1"]["payload"]
+    child["tracks"].append(track)
+    child["clips"].append(clip)
+    original = copy.deepcopy(child)
+    report, metadata = admit_closure(parent, shots, internal, timeline_id="main")
+    assert not report["blocked"]
+    assert metadata["occurrences"][-1]["endFrame"] == 60
+    assert metadata["occurrences"][-1]["rawEndFrame"] == 60
+    assert child == original
 
 
 def test_custom_picture_does_not_warn_about_auxiliary_overlay_activation():

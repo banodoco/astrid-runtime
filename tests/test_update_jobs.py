@@ -1309,7 +1309,7 @@ OBSERVED_OPERATION_ID = "3" * 32
 # Generated from the versioned contract after I18 added the stuck-task and
 # stop-confirmation schemas. Update status sits outside the contract, so
 # observed_job must leave this schema digest unchanged.
-BASE_SCHEMA_DIGEST = "sha256:b34b4e1b7efeab23c7c85508a5b5249a0da496863babe7dd982bacd96b4abd22"
+BASE_SCHEMA_DIGEST = "sha256:33402e4e4e20d3d7700c990841257d2e96ff8a964d60222c6db5a8d2cc769408"
 
 
 def _observed(state="failed", **fields):

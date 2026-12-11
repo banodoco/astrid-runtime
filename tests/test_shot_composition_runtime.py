@@ -371,8 +371,8 @@ def test_parent_track_role_survives_immutable_publication_and_read(tmp_path):
     try:
         body = _publication(project_id)
         body["parent_composition"]["config"]["tracks"] = [
-            {"id": "output", "kind": "visual", "label": "Output", "role": "output"},
-            {"id": "source", "kind": "visual", "label": "Source", "role": "source"},
+            {"id": "output", "kind": "visual", "label": "Output", "status": "output"},
+            {"id": "source", "kind": "visual", "label": "Source", "status": "reference"},
         ]
         published = _accept_composition_source(
             service, project_id, body, idempotency_key="publish-track-roles"
@@ -395,7 +395,7 @@ def test_invalid_track_role_is_rejected_when_publishing_timeline_payload(tmp_pat
         commits = _validation_baseline(service, project_id)
         assert service.store.conn.execute("SELECT COUNT(*) FROM parent_composition_revisions").fetchone()[0] == 1
         body = _publication(project_id, parent_revision_id=f"invalid-role-{location}")
-        tracks = [{"id": "bad-role", "kind": "visual", "label": "Bad", "role": "draft"}]
+        tracks = [{"id": "bad-role", "kind": "visual", "label": "Bad", "status": "draft-ish"}]
         if location == "parent":
             body["parent_composition"]["config"]["tracks"] = tracks
         else:
@@ -408,16 +408,16 @@ def test_invalid_track_role_is_rejected_when_publishing_timeline_payload(tmp_pat
             assert caught.value.failure["http_status"] == 422
             assert caught.value.failure["details"]["reason"] == "invalid_prepared"
             # Acceptance masks schema details. Check the actual codec's cause
-            # names this role enum, rather than accepting an unrelated failure.
+            # names this status vocabulary, rather than accepting an unrelated failure.
             from runtime_protocol.timeline_commit_validation import validate_commit_value
 
             with pytest.raises(ValidationError) as invalid_role:
                 validate_commit_value(prepared, "PreparedCommit")
             cause = invalid_role.value.__cause__
-            assert cause.validator == "enum"
-            assert cause.instance == "draft"
-            assert list(cause.absolute_path) == (["canonical_document", "parent_revision", "payload", "config", "tracks", 0, "role"]
-                if location == "parent" else ["canonical_document", "internal_timeline_revisions", 0, "payload", "tracks", 0, "role"])
+            assert cause.validator == "anyOf"
+            assert cause.instance == "draft-ish"
+            assert list(cause.absolute_path) == (["canonical_document", "parent_revision", "payload", "config", "tracks", 0, "status"]
+                if location == "parent" else ["canonical_document", "internal_timeline_revisions", 0, "payload", "tracks", 0, "status"])
         assert service.store.conn.execute(
             "SELECT COUNT(*) FROM parent_composition_revisions"
         ).fetchone()[0] == 1

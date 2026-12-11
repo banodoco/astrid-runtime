@@ -113,7 +113,7 @@ def _prepare_timeline(service, commits, project, timeline):
 
         _submit(service, project, timeline, [capture_track_create(
             _bundle(commits, service, project, timeline), "parent",
-            {"id": "picture", "kind": "visual", "role": "output"},
+            {"id": "picture", "kind": "visual", "status": "output"},
         )], f"{timeline}-track")
 
 
