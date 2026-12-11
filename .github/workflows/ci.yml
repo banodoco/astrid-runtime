@@ -322,7 +322,30 @@ jobs:
       - name: Installed host spawn and source custody controls
         if: runner.os != 'Windows'
         shell: bash
-        run: python -m pytest -q -rA -m "" tests/test_host_only_spawn.py tests/test_installed_pack_custody_spawn.py
+        run: mkdir -p "$TEST_RESULTS_DIR" && python -m pytest -vv -rA -m "" --tb=long --junitxml="$TEST_RESULTS_DIR/host-spawn.xml" tests/test_host_only_spawn.py tests/test_installed_pack_custody_spawn.py
+        env:
+          TEST_RESULTS_DIR: ${{ runner.temp }}/test-results-host-spawn-${{ matrix.os }}
+      - name: Keep each spawn test's runtime.log beside its JUnit (38-L6 diagnostic)
+        if: always() && runner.os != 'Windows'
+        shell: bash
+        env:
+          TEST_RESULTS_DIR: ${{ runner.temp }}/test-results-host-spawn-${{ matrix.os }}
+        run: |
+          root="$(python -c 'import tempfile; print(tempfile.gettempdir())')"
+          n=0
+          while IFS= read -r f; do
+            d="$TEST_RESULTS_DIR/log-$n"; mkdir -p "$d"
+            cp "$f" "$d/runtime.log"; n=$((n+1))
+          done < <(find "$root" -name runtime.log 2>/dev/null)
+          echo "runtime.log files kept: $n" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload host-spawn test results and runtime log (38-L6 diagnostic)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-host-spawn-${{ matrix.os }}
+          path: ${{ runner.temp }}/test-results-host-spawn-${{ matrix.os }}/
+          retention-days: 90
+          if-no-files-found: warn
       - name: Installed measured-root source custody controls (Windows)
         if: runner.os == 'Windows'
         shell: bash
