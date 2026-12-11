@@ -73,7 +73,7 @@
     "generators/release.json": "sha256:77e8d969c93fc4edf89df26b045a35ea260c871b28113acff629523b37f2f457",
     "packages/python/astrid_runtime_client/__init__.py": "sha256:3892dbf37a38b4fb8222056a41bfed477c35345aa7f85e21c25ec65248247787",
     "packages/python/astrid_runtime_client/contract_metadata.py": "sha256:63b43aecf11065b9067d917fb72fd1c3a9e1a3cbb8eda08d7d7c363adf31bee7",
-    "packages/python/astrid_runtime_client/generated.py": "sha256:d53361d91d16571ec27b91c660553ae0620c1985a947857bb3cb1a95a25c1f7c",
+    "packages/python/astrid_runtime_client/generated.py": "sha256:b152b5297e66d779bb1dea55507fa9e8fc42053dc8e69f438d5816a153d249d2",
     "packages/python/astrid_runtime_client/timeline_commit_types.py": "sha256:8a6156cf5bf04be3c59957aebc8211fd13605618244a84ba2edc5ccc38099e06",
     "packages/python/pyproject.toml": "sha256:be666a986009beac6c241e5aae1cafff9903204a7c458a6498c1fb73523b7d1d",
     "packages/typescript/package-lock.json": "sha256:ae3609374722174be3f233d2227acecdb4cc7bb1d006f2046aeceffcf8424459",
@@ -88,5 +88,5 @@
     "runtime_protocol/schemas/timeline-commit-bundle.json": "sha256:ce5490aedf1b2932f01219c0e317468ecf397cd9c1f715152faa62d3fa0694f2"
   },
   "producer": "astrid-runtime",
-  "version": "sha256:7ecaafc397b8c86026df9f1e8d6f6adfcee4dbb5978cd750e3385d07f0091f74"
+  "version": "sha256:e57a3f5ab8949921668ccda9d1351ee2f2a207ca57fc83a1121d89a5e24fb18f"
 }
