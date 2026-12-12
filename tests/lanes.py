@@ -227,15 +227,6 @@ DECLARED_XFAILS = {
         owner="R14 Lead",
         expires="2026-12-12",
     ),
-    "38-l9-admission-freeze": DeclaredXfail(
-        "38-l9-admission-freeze",
-        ("tests/test_l9a_interruption_matrix.py::test_b4_shutdown_during_launch_freezes_admission",),
-        _xfail_reason("38-l9-admission-freeze", "admission is not frozen atomically: a shutdown that begins after _attempt's stop check still lets spawn_tree launch a new child"),
-        "builtins.AssertionError",
-        issue="https://github.com/banodoco/astrid-dev/issues/810",
-        owner="R17 Lead",
-        expires="2026-12-19",
-    ),
     "38-l9-owner-loss": DeclaredXfail(
         "38-l9-owner-loss",
         ("tests/test_l9a_interruption_matrix.py::test_b6_owner_loss_leaves_no_unowned_survivor",),
@@ -248,7 +239,7 @@ DECLARED_XFAILS = {
 }
 
 # Release 14 quarantine ceiling. Lower it as quarantines are retired.
-MAX_DECLARED_XFAIL_TESTS = 20
+MAX_DECLARED_XFAIL_TESTS = 19
 MAX_XFAIL_DAYS = 14
 
 

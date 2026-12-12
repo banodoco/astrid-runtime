@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -68,19 +69,13 @@ helper = subprocess.Popen([sys.executable, "-I", "-c", code, str(root / "go"), s
     start_new_session=True)
 (root / "helper.pid").write_text(str(helper.pid))
 (root / "ready").touch()
-try:
-    while True:
-        line = stream.readline()
-        if not line:
-            break
-        command = json.loads(line)
-        if command[0] == "freeze":
-            send("sealed", attempt, command[2])
-finally:
-    try:
-        helper.kill()
-    except OSError:
-        pass
+while True:
+    line = stream.readline()
+    if not line:
+        break
+    command = json.loads(line)
+    if command[0] == "freeze":
+        send("sealed", attempt, command[2])
 """
 
 
@@ -102,17 +97,25 @@ def _launch_escaped(root):
 def test_uncovered_descendant_is_killed_and_cannot_publish_the_marker(tmp_path):
     supervisor = _launch_escaped(tmp_path)
     helper_pid = int((tmp_path / "helper.pid").read_text())
-    with pytest.raises(RuntimeError):
-        supervisor.stop()
-    (tmp_path / "go").write_text("go")
-    deadline = time.monotonic() + 1.5
-    while time.monotonic() < deadline and not (tmp_path / "ready").exists():
-        time.sleep(0.02)
-    assert not (tmp_path / "ready").exists()
-    deadline = time.monotonic() + 2
-    while time.monotonic() < deadline and platform.process_identity(helper_pid) is not None:
-        time.sleep(0.02)
-    assert platform.process_identity(helper_pid) is None
+    try:
+        # The peer no longer cleans up its own helper on channel EOF: only the
+        # product's sweep can prove this descendant was killed.
+        with pytest.raises(RuntimeError):
+            supervisor.stop()
+        (tmp_path / "go").write_text("go")
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and not (tmp_path / "ready").exists():
+            time.sleep(0.02)
+        assert not (tmp_path / "ready").exists()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and platform.process_identity(helper_pid) is not None:
+            time.sleep(0.02)
+        assert platform.process_identity(helper_pid) is None
+    finally:
+        try:
+            os.kill(helper_pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 def test_fresh_instance_refuses_a_live_prior_registration(tmp_path):

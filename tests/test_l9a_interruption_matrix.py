@@ -27,7 +27,7 @@ import time
 
 import pytest
 
-from runtime_protocol import platform, services
+from runtime_protocol import platform, process_binding, services
 from tests.lanes import requires_linux_tree_custody
 
 
@@ -299,23 +299,45 @@ def test_b3_retried_drain_removes_the_marker(rig, monkeypatch):
     assert not rig.ready.exists(), "readiness marker survived the drain"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "[declared-xfail:38-l9-admission-freeze] admission is not frozen atomically: a shutdown that begins after _attempt's "
-    "stop check still lets spawn_tree launch a new child"))
 def test_b4_shutdown_during_launch_freezes_admission(rig, monkeypatch):
-    real, admitted_after_freeze = platform.spawn_tree, []
-    holder = {}
-    def racing(*args, **kwargs):
-        holder["supervisor"].begin_shutdown()       # the freeze lands inside the launch window
+    """b4: admission freeze is atomic with the stop check and spawn_tree.
+
+    Redefined after review. The previous b4 called ``begin_shutdown`` inside
+    the patched ``spawn_tree`` on the same thread and demanded the opposite of
+    b5. This cross-thread race pauses the attempt inside the launch window,
+    after its stop check and admission and before the real spawn, then freezes
+    from another thread. Either ``begin_shutdown`` blocks until the in-flight
+    spawn is admitted and drained (b5's branch) or nothing is spawned; in both
+    cases no ``spawn_tree`` call may begin after ``begin_shutdown`` returned.
+    """
+    real, launched, began_after_freeze = platform.spawn_tree, [], []
+    entered, release, frozen = threading.Event(), threading.Event(), threading.Event()
+
+    def paused(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        if frozen.is_set():                       # the real spawn must not follow the freeze
+            began_after_freeze.append(threading.get_ident())
         process = real(*args, **kwargs)
-        admitted_after_freeze.append(process.pid)
+        launched.append(process.pid)
         rig.reaper.append(process.pid)
         return process
-    monkeypatch.setattr(platform, "spawn_tree", racing)
-    holder["supervisor"] = supervisor = rig.supervisor("sleep")
+
+    monkeypatch.setattr(platform, "spawn_tree", paused)
+    supervisor = rig.supervisor("sleep")
     supervisor.start()
+    assert entered.wait(10), "attempt did not reach the launch window"
+    freezer = threading.Thread(target=lambda: (supervisor.begin_shutdown(), frozen.set()))
+    freezer.start()
+    freezer.join(0.3)
+    release.set()                                  # let the in-flight launch finish
+    freezer.join(10)
+    assert not freezer.is_alive()
     supervisor._services[0].thread.join(10)
-    assert admitted_after_freeze == [], "a child was spawned after shutdown began"
+    assert began_after_freeze == [], "a spawn began after begin_shutdown returned"
+    item = supervisor._services[0]
+    assert item.process is None
+    assert not launched or _wait_gone(launched[0]), "in-flight child was not drained"
 
 
 def test_b5_child_launched_across_a_freeze_is_still_stopped(rig, monkeypatch):
@@ -424,6 +446,55 @@ def test_c2_no_writer_publishes_marker_after_stop_returns(rig):
     while time.monotonic() < deadline and not rig.ready.exists():
         time.sleep(0.02)
     assert not rig.ready.exists(), "marker was written after stop completed"
+
+
+def _member_tree(rig):
+    """A real leader with one real group member, outside any supervisor."""
+    process = platform.spawn_tree([sys.executable, str(rig.script), "member", str(rig.work),
+        str(rig.ready)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    rig.reaper.append(process.pid)
+    _wait(lambda: (rig.work / "leader.pid").exists(), what="leader")
+    return process, process.pid, rig.pid("grand.pid")
+
+
+def test_descendant_coverage_ignores_unknown_rows_outside_the_subtree(rig, monkeypatch):
+    """A partial census elsewhere must not block or enlarge the subtree sweep."""
+    process, leader, member = _member_tree(rig)
+    supervisor = rig.supervisor("sleep")
+    real_census = process_binding.census
+
+    def synthetic(*, include_topology=False):
+        sample = real_census(include_topology=True)
+        sample.status = "partial"
+        sample.unknown[999_999] = "permission denied"           # opaque, elsewhere
+        sample.topology[999_998] = {"pid": 999_998, "parent_pid": 999_997,
+            "process_group": 999_998, "session_id": 999_998, "start_ticks": "1", "kind": "live"}
+        return sample
+
+    monkeypatch.setattr(process_binding, "census", synthetic)
+    found = supervisor._linux_descendants(process)
+    assert set(found) == {member}, found
+
+
+def test_descendant_coverage_refuses_an_unknown_row_that_may_be_a_descendant(rig, monkeypatch):
+    """Unknown parentage is ignored only when birth order excludes descent."""
+    process, leader, _member = _member_tree(rig)
+    supervisor = rig.supervisor("sleep")
+    leader_ticks = int(process_binding.birth_ticks(leader))
+    real_census = process_binding.census
+
+    def synthetic(*, include_topology=False):
+        sample = real_census(include_topology=True)
+        sample.status = "partial"
+        sample.unknown[os.getpid()] = "permission denied"
+        sample.topology[os.getpid()] = {"pid": os.getpid(), "parent_pid": 999_997,
+            "process_group": os.getpid(), "session_id": os.getpid(),
+            "start_ticks": str(leader_ticks + 1000), "kind": "live"}
+        return sample
+
+    monkeypatch.setattr(process_binding, "census", synthetic)
+    with pytest.raises(RuntimeError, match="ambiguous"):
+        supervisor._linux_descendants(process)
 
 
 # --- (d) rollback of a registration or marker -----------------------------------------------

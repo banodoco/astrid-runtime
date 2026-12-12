@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -496,7 +496,7 @@ class ServiceSupervisor:
         self.grace = grace
         self._stop = threading.Event()
         self._settle = threading.Lock()
-        self._admission = threading.Lock()
+        self._admission = threading.RLock()
         self._lock = threading.Lock()
         self._services = [_Service(spec) for spec in config.services]
 
@@ -562,25 +562,34 @@ class ServiceSupervisor:
             info = os.fstat(descriptor)
             if not stat.S_ISREG(info.st_mode) or not platform.is_owner_only(info) \
                     or info.st_uid != os.geteuid():
-                raise OSError(errno.EPERM, "pack-host registration is not private")
+                raise OSError(errno.EPERM,
+                              "pack-host registration is not private; remove it to recover")
             raw = handle.read(4097)
         if len(raw) > 4096:
-            raise OSError(errno.EINVAL, "pack-host registration is oversized")
+            raise OSError(errno.EINVAL,
+                          "pack-host registration is oversized; remove it to recover")
         try:
             record = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
-            raise OSError(errno.EINVAL, "pack-host registration is invalid") from exc
+            raise OSError(errno.EINVAL,
+                          "pack-host registration is invalid; remove it to recover") from exc
         if (not isinstance(record, dict) or set(record) != _REGISTRATION_KEYS
                 or record["version"] != 1 or record["service_name"] != "pack-host"
-                or record["support_root"] != str(self.support.resolve())
+                or not isinstance(record["support_root"], str) or not record["support_root"]
                 or type(record["pid"]) is not int or record["pid"] <= 1
                 or not isinstance(record["process_birth_id"], str) or not record["process_birth_id"]
                 or not isinstance(record["runtime_instance_id"], str)
                 or not isinstance(record["runtime_service_launch_id"], str)):
-            raise OSError(errno.EINVAL, "pack-host registration is invalid")
+            raise OSError(errno.EINVAL,
+                          "pack-host registration is invalid; remove it to recover")
         return record
 
+    def _registration_lock(self):
+        """Serialize refuse/spawn/write/clear across instances."""
+        return platform.file_lock(self.support / ".pack-host-registration.lock", blocking=True)
+
     def _clear_registration(self):
+        """Remove the launch record; the caller holds the registration lock."""
         self._registration_path().unlink(missing_ok=True)
 
     def _write_registration(self, process, launch_id):
@@ -606,14 +615,26 @@ class ServiceSupervisor:
             temporary.unlink(missing_ok=True)
 
     def _refuse_linux_survivor(self):
-        """Never launch a fresh pack-host over a previous instance's survivor."""
+        """Never launch a fresh pack-host over a previous instance's survivor.
+
+        Called with the registration lock held. A corrupt or non-private record
+        is refused with a clear message; a relocated record is recovered only
+        once its recorded process is provably gone.
+        """
         record = self._read_registration()
         if record is None:
             return
         observed = platform.process_identity(record["pid"])
-        if observed is None or observed.get("birth_id") != record["process_birth_id"]:
+        match = None if observed is None else platform.process_birth_matches(
+            record["process_birth_id"], observed.get("birth_id"))
+        if observed is None or match is False:
             self._clear_registration()
             return
+        if match is None:
+            raise OSError(errno.EEXIST, "pack-host survivor identity cannot be verified")
+        if record["support_root"] != str(self.support.resolve()):
+            raise OSError(errno.EEXIST,
+                          "a pack-host registered for another support root is still running")
         if observed.get("uid") != os.geteuid():
             raise OSError(errno.EPERM, "pack-host survivor identity changed")
         raise OSError(errno.EEXIST, "a previous pack-host survivor is still running")
@@ -647,38 +668,169 @@ class ServiceSupervisor:
             return
         raise OSError(errno.EEXIST, "a previous pack-host survivor is still running")
 
-    def _linux_descendants(self, leader_pid):
-        """Enumerate live descendants by observed parent edges, never by group."""
-        sample = process_binding.census()
-        if sample.status != "complete":
-            raise RuntimeError("Service tree coverage is incomplete")
-        children = {}
+    def _linux_chain(self, pid, leader_pid, leader_birth):
+        """Re-read a parent chain; return it only if it reaches the retained leader.
+
+        Census parent edges are never kill authority. Every node is re-read on
+        its own pid and birth; a gone, changed or disconnected chain is None.
+        """
+        chain, seen, current = [], set(), pid
+        for _ in range(128):
+            if current in seen:
+                return None
+            seen.add(current)
+            row = platform.process_identity(current)
+            if row is None:
+                return None
+            chain.append((current, row["birth_id"]))
+            if current == leader_pid:
+                return chain if row["birth_id"] == leader_birth else None
+            current = row["parent_pid"]
+            if not current:
+                return None
+        return None
+
+    def _linux_descendants(self, process):
+        """Snapshot the retained leader's live subtree from observed parent edges.
+
+        Global census completeness is not required. A row matters only when it
+        is, or may be, below the retained leader; unknown rows elsewhere never
+        block coverage. A row whose parentage is unknown can be ignored only
+        when its start ticks precede the leader's birth, so it cannot be a
+        descendant. Any other unknown parentage refuses the drain.
+        """
+        leader_pid = process.pid
+        leader = platform.process_identity(leader_pid)
+        if leader is None or not isinstance(leader.get("birth_id"), str):
+            # The leader has already exited: its children were reparented at
+            # exit, so no retained subtree is observable by parent edges. The
+            # group itself is still handled by the normal stop_tree path.
+            return {}
+        leader_birth = leader["birth_id"]
+        sample = process_binding.census(include_topology=True)
+        rows = {}
         for pid, row in sample.live.items():
-            children.setdefault(row["parent_pid"], []).append(pid)
+            rows[pid] = dict(row)
+        for pid, topology in sample.topology.items():
+            row = rows.setdefault(pid, {"pid": pid})
+            row["parent_pid"] = topology["parent_pid"]
+            row["start_ticks"] = topology["start_ticks"]
+            row["kind"] = topology["kind"]
+        leader_ticks = rows.get(leader_pid, {}).get("start_ticks")
+        if leader_ticks is None:
+            try:
+                leader_ticks = process_binding.birth_ticks(leader_pid)
+            except OSError:
+                leader_ticks = None
+        children = {}
+        for pid, row in rows.items():
+            parent = row.get("parent_pid")
+            if parent is not None:
+                children.setdefault(parent, set()).add(pid)
         found = {}
         stack = [leader_pid]
         while stack:
             for pid in children.get(stack.pop(), ()):
                 if pid not in found:
-                    found[pid] = sample.live[pid]
+                    found[pid] = rows[pid]
                     stack.append(pid)
-        return found
+        descendants = {}
+        for pid in found:
+            identity = platform.process_identity(pid)
+            if identity is None:
+                continue  # Already gone or an unreaped zombie: nothing to signal.
+            chain = self._linux_chain(pid, leader_pid, leader_birth)
+            if chain is None:
+                raise RuntimeError("Service descendant parentage changed during coverage")
+            # Keep the full pidfd-checked identity: signal_process compares
+            # pid, uid and birth, never a bare pid.
+            descendants[pid] = {**identity, "chain": chain}
 
-    def _cover_linux_descendants(self, process):
-        """Kill and prove the exit of every live descendant, group or not."""
-        for _ in range(4):
-            descendants = self._linux_descendants(process.pid)
-            if not descendants:
-                return
-            for row in descendants.values():
+        def parentage_known(pid):
+            seen = set()
+            while True:
+                row = rows.get(pid)
+                if row is None or row.get("parent_pid") is None:
+                    return False
+                parent = row["parent_pid"]
+                if parent == 0 or parent == leader_pid:
+                    return True
+                if parent in seen:
+                    return False
+                seen.add(parent)
+                pid = parent
+
+        opaque = set(sample.unknown) | {pid for pid in rows if pid not in found}
+        for pid in sorted(opaque):
+            if pid in found or parentage_known(pid):
+                continue
+            row = rows.get(pid)
+            ticks = row.get("start_ticks") if row else None
+            if ticks is None:
                 try:
-                    platform.signal_process(row, platform.KILL)
+                    ticks = process_binding.birth_ticks(pid)
+                except OSError:
+                    ticks = None
+            if ticks is None:
+                if not os.path.exists(f"/proc/{pid}"):
+                    continue  # The row vanished: it is not a live descendant.
+                raise RuntimeError(
+                    "Service tree coverage is ambiguous: a process may be an uncovered descendant")
+            if leader_ticks is not None and int(ticks) < int(leader_ticks):
+                continue  # Born before the leader: cannot be its descendant.
+            raise RuntimeError(
+                "Service tree coverage is ambiguous: a process may be an uncovered descendant")
+        return descendants
+
+    @staticmethod
+    def _descendant_alive(expected):
+        """True only for the same live pid and birth; a zombie or recycle is gone."""
+        try:
+            observed = platform.process_identity(expected["pid"])
+        except OSError:
+            return True  # An unknown observation cannot prove the descendant gone.
+        return observed is not None and observed.get("birth_id") == expected["birth_id"]
+
+    def _cover_linux_descendants(self, process, descendants):
+        """Kill and prove the exit of every snapshotted descendant, group or not.
+
+        The snapshot's parent chains were re-read against the retained leader
+        immediately before the normal TERM path. At signal time only the same
+        pid and birth may be signalled; a recycled or vanished incarnation is
+        not ours and is never signalled.
+        """
+        leader_birth = next(iter(descendants.values()))["chain"][-1][1] if descendants else None
+        for _ in range(4):
+            remaining = [row for row in descendants.values() if self._descendant_alive(row)]
+            if not remaining:
+                return
+            # If the retained leader is still live, re-verify the whole chain
+            # now. A mismatch is not ours and is never signalled.
+            try:
+                leader = platform.process_identity(process.pid)
+            except OSError:
+                leader = None
+            leader_live = leader is not None and leader.get("birth_id") == leader_birth
+            for expected in remaining:
+                if leader_live and self._linux_chain(
+                        expected["pid"], process.pid, leader_birth) != expected["chain"]:
+                    continue
+                try:
+                    platform.signal_process(expected, platform.KILL)
                 except ProcessLookupError:
-                    pass
+                    continue
+                except OSError as exc:
+                    if "incarnation changed" not in str(exc):
+                        raise
+                    # A zombie between observation and signal is already gone.
+                    if self._descendant_alive(expected):
+                        raise
             deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and self._linux_descendants(process.pid):
+            while time.monotonic() < deadline:
+                if not any(self._descendant_alive(row) for row in descendants.values()):
+                    return
                 time.sleep(0.02)
-        if self._linux_descendants(process.pid):
+        if any(self._descendant_alive(row) for row in descendants.values()):
             raise RuntimeError("Service tree retains an uncovered descendant")
 
     def _cover_darwin_descendants(self, process):
@@ -710,6 +862,8 @@ class ServiceSupervisor:
         process = item.process
         if process is None:
             return
+        pack_host = item.spec.name == "pack-host"
+        descendants = None
         if sys.platform == "linux" and isinstance(process, subprocess.Popen):
             if process.returncode is not None:
                 # An external waitpid or poll consumed the only group authority.
@@ -719,11 +873,17 @@ class ServiceSupervisor:
             except ChildProcessError as exc:
                 raise RuntimeError(
                     "Service shutdown lost the sole wait on its process group") from exc
-            if item.spec.name == "pack-host":
-                self._cover_linux_descendants(process)
+            if pack_host:
+                # Snapshot and chain-verify while the retained leader is live.
+                descendants = self._linux_descendants(process)
         platform.stop_tree(process, grace=self.grace, stop_channel=True)
+        if pack_host and descendants:
+            # Only now, after the normal TERM and grace, kill what remains.
+            self._cover_linux_descendants(process, descendants)
         self._remove_ready(item.spec)
-        self._clear_registration()
+        if pack_host:
+            with self._registration_lock():
+                self._clear_registration()
         self._update(item, process=None, last_exit=getattr(process, "returncode", None))
 
     def _retry_cleanup_receipt(self, item):
@@ -783,8 +943,12 @@ class ServiceSupervisor:
         except (TimeoutError, BlockingIOError):
             raise
         except BaseException:
-            self._cover_darwin_descendants(owner.process)
-            owner.reject()
+            try:
+                self._cover_darwin_descendants(owner.process)
+            finally:
+                owner.reject()
+                # The sweep is the last chance to fence a late marker writer.
+                self._remove_ready(item.spec)
             raise
         self._remove_ready(item.spec)
         self._update(item, process=None, last_exit=owner.exit_code, darwin_host=None)
@@ -799,10 +963,6 @@ class ServiceSupervisor:
         argv = [self.values.get(arg, arg) for arg in spec.argv]
         linux_host = sys.platform == "linux" and spec.name == "pack-host"
         darwin_host = sys.platform == "darwin" and spec.name == "pack-host"
-        if linux_host:
-            self._refuse_linux_survivor()
-        if darwin_host:
-            self._refuse_darwin_survivor()
         launch_id = uuid.uuid4().hex if sys.platform == "win32" or linux_host or darwin_host else None
         sender = receiver = binding = None
         if linux_host or darwin_host:
@@ -815,51 +975,63 @@ class ServiceSupervisor:
                 sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             else:
                 sender, receiver = socket.socketpair()
-        try:
-            with self._admission if darwin_host else nullcontext():
-                if darwin_host and self._stop.is_set():
-                    sender.close()
-                    return None, 0.0, "stopped"
-                process = platform.spawn_tree(argv, hidden=True, cwd=self.config.source_checkout,
-                    env=self._environment(spec, launch_id=launch_id, launch_fd=receiver.fileno() if receiver else None),
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, close_fds=True,
-                    **({"linux_service_channel": receiver} if linux_host else
-                       {"pass_fds": (receiver.fileno(),)} if darwin_host else {}))
-        except BaseException:
-            if sender is not None:
-                sender.close()
-            raise
-        finally:
-            if receiver is not None:
-                receiver.close()
-        process_identity = None
-        if sys.platform == "win32":
-            try:
-                observed = platform.process_identity(process.pid)
-                if observed and observed.get("pid") == process.pid and isinstance(observed.get("birth_id"), str):
-                    process_identity = (process.pid, observed["birth_id"], launch_id)
-            except OSError:
-                pass
-        self._update(item, process=process, launch_binding=(*binding, process) if binding else None)
-        if sys.platform == "win32":
-            self._update(item, cleanup_identity=process_identity or (None, None, launch_id))
-        if process_identity is not None:
-            self._update(item, cleanup_identity=process_identity)
+        process = None
         reader = None
-        if darwin_host:
-            owner = _DarwinHost(process)
-            self._update(item, darwin_host=owner)
-            try:
-                owner.bind(self, item, launch_id, sender)
-            except BaseException:
-                owner.reject()
-                raise
         try:
-            if linux_host:
-                with sender:
-                    item.deliver_launch(sender, support=self.support,
-                        instance=self.runtime_instance_id, attempt=launch_id, reap_guard=self._lock)
-                self._write_registration(process, launch_id)
+            with ExitStack() as stack:
+                if linux_host:
+                    # Serialize refuse -> spawn -> registration write across instances.
+                    stack.enter_context(self._registration_lock())
+                    self._refuse_linux_survivor()
+                if darwin_host:
+                    self._refuse_darwin_survivor()
+                try:
+                    with self._admission if (darwin_host or linux_host) else nullcontext():
+                        if self._stop.is_set():
+                            if sender is not None:
+                                sender.close()
+                            return None, 0.0, "stopped"
+                        process = platform.spawn_tree(argv, hidden=True, cwd=self.config.source_checkout,
+                            env=self._environment(spec, launch_id=launch_id, launch_fd=receiver.fileno() if receiver else None),
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, close_fds=True,
+                            **({"linux_service_channel": receiver} if linux_host else
+                               {"pass_fds": (receiver.fileno(),)} if darwin_host else {}))
+                except BaseException:
+                    if sender is not None:
+                        sender.close()
+                    raise
+                finally:
+                    if receiver is not None:
+                        receiver.close()
+                process_identity = None
+                if sys.platform == "win32":
+                    try:
+                        observed = platform.process_identity(process.pid)
+                        if observed and observed.get("pid") == process.pid and isinstance(observed.get("birth_id"), str):
+                            process_identity = (process.pid, observed["birth_id"], launch_id)
+                    except OSError:
+                        pass
+                self._update(item, process=process, launch_binding=(*binding, process) if binding else None)
+                if sys.platform == "win32":
+                    self._update(item, cleanup_identity=process_identity or (None, None, launch_id))
+                if process_identity is not None:
+                    self._update(item, cleanup_identity=process_identity)
+                if darwin_host:
+                    owner = _DarwinHost(process)
+                    self._update(item, darwin_host=owner)
+                    try:
+                        owner.bind(self, item, launch_id, sender)
+                    except BaseException:
+                        owner.reject()
+                        raise
+                if linux_host:
+                    # Record the spawn before the launch acknowledgement, so an
+                    # owner killed after the ack cannot leave an unregistered
+                    # survivor. The lock is held across this whole sequence.
+                    self._write_registration(process, launch_id)
+                    with sender:
+                        item.deliver_launch(sender, support=self.support,
+                            instance=self.runtime_instance_id, attempt=launch_id, reap_guard=self._lock)
             log_errors = threading.Event()
             reader = threading.Thread(target=self._pipe_log, args=(process.stdout, log, log_errors), name="log-" + spec.name, daemon=True)
             started, running_since, reason = time.monotonic(), None, None
@@ -895,20 +1067,22 @@ class ServiceSupervisor:
                 self._stop.wait(0.1)
         finally:
             ended = time.monotonic()
-            if darwin_host:
-                if owner.phase != "failed":
-                    self._drain_darwin(item)
-            else:
-                self._drain_linux(item)
-                if sys.platform == "win32":
-                    self._update(item, cleanup_drained=(item.cleanup_identity is not None))
-            if reader is not None and reader.ident is not None:
-                reader.join(2.0)
-                if reader.is_alive():
-                    raise RuntimeError("Service log pipe did not close after tree shutdown")
-            else:
-                process.stdout.close()
-            self._remove_ready(spec)
+            try:
+                if darwin_host:
+                    if item.darwin_host is not None and item.darwin_host.phase != "failed":
+                        self._drain_darwin(item)
+                else:
+                    self._drain_linux(item)
+                    if sys.platform == "win32":
+                        self._update(item, cleanup_drained=(item.cleanup_identity is not None))
+                if reader is not None and reader.ident is not None:
+                    reader.join(2.0)
+                    if reader.is_alive():
+                        raise RuntimeError("Service log pipe did not close after tree shutdown")
+                elif process is not None:
+                    process.stdout.close()
+            finally:
+                self._remove_ready(spec)
         stable_for = ended - running_since if running_since is not None else 0.0
         if sys.platform == "win32" and item.cleanup_identity is not None:
             outcome = (process.returncode, stable_for, reason)
@@ -1010,7 +1184,7 @@ class ServiceSupervisor:
                                 break
                     try:
                         code, stable_for, reason = self._attempt(item, log)
-                    except OSError:
+                    except OSError as exc:
                         if item.cleanup_identity is not None:
                             code, stable_for, reason = item.last_exit, 0.0, "cleanup_failed"
                             if item.cleanup_drained and item.cleanup_result is not None:
@@ -1018,6 +1192,9 @@ class ServiceSupervisor:
                         elif item.process is not None:
                             raise
                         else:
+                            # Never loop on a corrupt or non-private registration
+                            # without saying why.
+                            log.write(f"Service launch refused: {exc}\n")
                             code, stable_for, reason = None, 0.0, "launch_failed"
                     if self._stop.is_set():
                         break
