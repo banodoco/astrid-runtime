@@ -153,7 +153,13 @@ finally:
 
 
 def launch(root, mode, instance="a" * 32):
-    spec = services.ServiceSpec("pack-host", (sys.executable, "-I", "-c", PEER, str(root), instance, mode),
+    # DIAGNOSTIC ONLY (38-L9, round 2): a python.org framework build's bin/python is a
+    # launcher that may exec the real interpreter in place, which would invalidate the
+    # task port the Runtime retained right after spawn. Launch the real binary instead
+    # when it exists; every assertion below is unchanged.
+    app_python = Path(sys.base_prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+    peer_python = str(app_python) if app_python.exists() else sys.executable
+    spec = services.ServiceSpec("pack-host", (peer_python, "-I", "-c", PEER, str(root), instance, mode),
         "always", ready_file="ready", ready_timeout=5)
     config = services.ServiceConfiguration((spec,), sys.executable, Path(__file__).resolve().parents[1])
     supervisor = services.ServiceSupervisor(config, support_root=root, realm_root=root, realm_id="realm",
