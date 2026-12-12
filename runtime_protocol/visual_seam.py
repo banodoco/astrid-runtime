@@ -379,9 +379,9 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
             if isinstance(asset_id, str) and asset_id.strip():
                 asset_key = asset_id
                 clip["asset"] = asset_id
-        # Status reads the lane export reads through the status stamped onto
-        # each materialized clip: the authored child lane, else the parent's.
-        status_lane = (child_status_tracks if track in (child_status_tracks or {}) else tracks).get(track, {})
+        # A child lane owns status even when it leaves status unset. Without
+        # one, use the same parent lane that classified the clip.
+        status_lane = child_status_tracks.get(track, definition) if child_status_tracks else definition
         primary = render and (track in picture_lanes or definition.get("kind") == "visual") and picture_clip(clip, definition, rendering=rendering, occurrence=occurrence, status_lane=status_lane)
         covered = render and covers_frame(clip, definition, config, rendering=rendering, status_lane=status_lane, occurrence=occurrence)
         if not authored_continuity and primary and covered:

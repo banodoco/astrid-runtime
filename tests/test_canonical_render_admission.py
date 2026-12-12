@@ -792,6 +792,57 @@ def test_managed_render_freezes_only_effective_output_statuses(canonical_scene, 
     }
 
 
+def test_managed_render_prunes_child_audio_on_parent_guide_lane(canonical_scene):
+    from test_shot_layering_fixture import film_with_parent_audio
+    from test_visual_seam_admission import _unsafe_publication
+
+    f = canonical_scene
+    service = f["service"]
+    film = film_with_parent_audio()
+    config = film["parent_composition"]["config"]
+    occurrence = film["occurrences"][0]
+    publication = _unsafe_publication(f["project"])
+    parent = publication["parent_composition"]
+    parent["config"]["tracks"] = config["tracks"]
+    parent["clips"] = config["clips"]
+    parent["occurrences"][0].update(
+        occurrence_id=occurrence["occurrence_id"], track=occurrence["track"], status=occurrence["status"],
+        placement={"start_ms": occurrence["at_ms"]}, duration_ms=occurrence["duration_ms"],
+    )
+    child = publication["internal_timeline_revisions"][0]["payload"]
+    child.update(film["shot_revisions"][0]["internal_timeline_revision"]["timeline"])
+
+    def managed_asset(name, media_type):
+        media = service.ingest(f["project"], name.encode(), media_type=media_type,
+                               idempotency_key=name)["data"]["object_id"]
+        return {"media_id": media, "content_sha256": media, "type": media_type}
+
+    parent["registry"] = {"assets": {
+        "otter-crate": managed_asset("otter-crate", "image/png"),
+        "parent-audio": managed_asset("parent-audio", "audio/wav"),
+    }}
+    child["registry"] = {"assets": {
+        "vision-footage": managed_asset("vision-footage", "video/mp4"),
+        "vision-audio": managed_asset("vision-audio", "audio/wav"),
+    }}
+    _accept_visual_publication(service, publication, idempotency_key="publish-film-audio")
+    request = _request(f, head=publication["parent_revision_id"])
+    request["spec"]["params"]["canonical_occurrence_ids"] = ["occ-vision"]
+    spec = service.create_task(request)["task"]["spec"]
+    frozen = _snapshot(service, spec)
+    assert [clip["id"] for clip in frozen["config"]["clips"]] == [
+        "clip-0", "loose-audio", "occ-vision:vision-plate", "occ-vision:vision-title",
+    ]
+    assert {"id": "audio", "kind": "audio", "status": "guide"} in frozen["config"]["tracks"]
+    assert set(frozen["registry"]["assets"]) == {"otter-crate", "parent-audio", "occ-vision:vision-footage"}
+    assert set(spec["input_object_ids"]) == {
+        parent["registry"]["assets"]["otter-crate"]["media_id"],
+        parent["registry"]["assets"]["parent-audio"]["media_id"],
+        child["registry"]["assets"]["vision-footage"]["media_id"],
+        spec["spec"]["timeline_snapshot_ref"]["digest"],
+    }
+
+
 @pytest.mark.parametrize("status", ["reference", "draft", "previs", "guide"])
 def test_nonempty_nonoutput_status_only_projection_is_refused(status):
     config = {"tracks": [{"id": "v", "status": "output"}],

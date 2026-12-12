@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -201,6 +202,68 @@ def test_shared_fixture_groups_source_role_visual_track() -> None:
             "app": {"group": {"id": "occ-vision", "sourceTrack": "plate"}}} in expected["group_tracks"]
     assert {"id": "occ-vision~type", "status": "output",
             "app": {"group": {"id": "occ-vision", "sourceTrack": "type"}}} in expected["group_tracks"]
+
+
+def film_with_parent_audio(parent_status: str | None = "guide") -> dict[str, Any]:
+    cases = load_shot_layering_fixture()["cases"]
+    film = next(case["input"] for case in cases if case["id"] == "film-picture-over-type")
+    child = film["shot_revisions"][0]["internal_timeline_revision"]["timeline"]
+    child["tracks"] = [track for track in child["tracks"] if track["id"] != "audio"]
+    next(clip for clip in child["clips"] if clip["id"] == "vision-audio")["clip_type"] = "audio"
+
+    parent = film["parent_composition"]["config"]
+    if parent_status is not None:
+        next(track for track in parent["tracks"] if track["id"] == "audio")["status"] = parent_status
+    parent["clips"].append({
+        "id": "loose-audio", "track": "audio", "clip_type": "audio", "status": "output",
+        "asset_id": "parent-audio", "at_ms": 0, "duration_ms": 1000,
+    })
+    parent["registry"]["assets"]["parent-audio"] = {"media_id": "object-parent-audio", "type": "audio/wav"}
+    return film
+
+
+@pytest.mark.parametrize("parent_status,child_lane,clip_status,occurrence_status,expected", [
+    pytest.param("guide", None, None, "output", "guide", id="parent-guide"),
+    pytest.param("output", None, None, "draft", "output", id="parent-output"),
+    pytest.param("guide", None, "output", "draft", "output", id="explicit-clip"),
+    pytest.param("guide", {"status": "output"}, None, "draft", "output", id="child-output"),
+    pytest.param("output", {"status": "guide"}, None, "output", "guide", id="child-guide"),
+    pytest.param("guide", {}, None, "draft", "draft", id="unstamped-child-owns-lane"),
+    pytest.param(None, None, None, "draft", "draft", id="occurrence-fallback"),
+])
+def test_film_audio_status_and_output_assets(parent_status, child_lane, clip_status, occurrence_status, expected):
+    from runtime_protocol.store import RealmStore
+    from test_visual_seam_shared_cases import _status_placement_projection
+
+    film = film_with_parent_audio(parent_status)
+    child = film["shot_revisions"][0]["internal_timeline_revision"]["timeline"]
+    if child_lane is not None:
+        child["tracks"].append({"id": "audio", "kind": "audio", **child_lane})
+    if clip_status is not None:
+        next(clip for clip in child["clips"] if clip["id"] == "vision-audio")["status"] = clip_status
+    film["occurrences"][0]["status"] = occurrence_status
+    before = copy.deepcopy(film)
+
+    projection = _status_placement_projection(film)
+    config = projection["render_config"]
+    assert {c["id"]: c["status"] for c in config["clips"] if c["track"] == "audio"} == {
+        "loose-audio": "output", "occ-vision:vision-audio": expected,
+    }
+    assert "occ-vision:vision-audio" in projection["render_registry"]["assets"]
+    output, registry = RealmStore._project_output_timeline(config, projection["render_registry"])
+    kept = ["clip-0", "loose-audio", "occ-vision:vision-plate"]
+    assets = {"otter-crate", "parent-audio", "occ-vision:vision-footage"}
+    if occurrence_status == "output":
+        kept.append("occ-vision:vision-title")
+    if expected == "output":
+        kept.append("occ-vision:vision-audio")
+        assets.add("occ-vision:vision-audio")
+    assert [clip["id"] for clip in output["clips"]] == kept
+    assert set(registry["assets"]) == assets
+    assert [t for t in output["tracks"] if t["id"] == "audio"] == [
+        t for t in before["parent_composition"]["config"]["tracks"] if t["id"] == "audio"
+    ]
+    assert film == before
 
 
 def test_shared_fixture_rejects_unknown_values_at_any_depth() -> None:
