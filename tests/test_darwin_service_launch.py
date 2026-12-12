@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -158,11 +159,28 @@ def launch(root, mode, instance="a" * 32):
     supervisor = services.ServiceSupervisor(config, support_root=root, realm_root=root, realm_id="realm",
         runtime_endpoint="http://localhost", log_directory=root, grace=2)
     supervisor.runtime_instance_id = instance
-    supervisor.start()
-    deadline = time.monotonic() + 6
-    while supervisor.snapshot()[0]["state"] == "starting" and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert supervisor.snapshot()[0]["state"] == "running", (root / "service-pack-host.log").read_text()
+    # DIAGNOSTIC ONLY (38-L9): record, never alter, the Runtime-side exception
+    # that reaches _DarwinHost.reject while the launch is still starting.
+    rejected, original_reject = [], services._DarwinHost.reject
+    def recording_reject(self):
+        exc = sys.exc_info()[1]
+        rejected.append("phase=%s exc=%r attrs=%r\n%s" % (getattr(self, "phase", None), exc,
+            getattr(exc, "capture_failure", None), traceback.format_exc()))
+        return original_reject(self)
+    services._DarwinHost.reject = recording_reject
+    try:
+        supervisor.start()
+        deadline = time.monotonic() + 6
+        while supervisor.snapshot()[0]["state"] == "starting" and time.monotonic() < deadline:
+            time.sleep(0.02)
+    finally:
+        services._DarwinHost.reject = original_reject
+    import sysconfig
+    assert supervisor.snapshot()[0]["state"] == "running", "\n".join([
+        (root / "service-pack-host.log").read_text(), "DIAG snapshot=%r" % supervisor.snapshot(),
+        "DIAG executable=%s realpath=%s framework=%r" % (sys.executable, os.path.realpath(sys.executable),
+            sysconfig.get_config_var("PYTHONFRAMEWORK")),
+        "DIAG Runtime-side rejects:", *rejected])
     return supervisor, supervisor._services[0].darwin_host
 
 
