@@ -330,6 +330,11 @@ requires_case_sensitive_filesystem = _declare(
     "case-sensitive-filesystem", "sys_platform in ('darwin', 'win32')",
     "the collision can't exist on a case-insensitive filesystem; it still runs on Linux", ("unit",),
 ).mark()
+requires_case_insensitive_filesystem = _declare(
+    "case-insensitive-filesystem", "sys_platform == 'linux'",
+    "a case-only difference names a different directory on a case-sensitive filesystem; it still runs on macOS and Windows",
+    ("unit", "portability-lifecycle", "windows-realm-publication"),
+).mark()
 requires_posix_inherited_descriptors = _declare(
     "posix-inherited-descriptors", "os_name == 'nt'",
     "relay integration requires POSIX inherited descriptors", ("integration",),

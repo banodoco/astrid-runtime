@@ -64,6 +64,12 @@ worker execution through this declaration. Services own their child protocols.
 Chat continues to use the existing support-folder `chat.json` handshake, with no
 registration API. An agent may declare `chat.json` as its readiness file.
 
+A second Runtime started on the same install with a different `--data-root`
+refuses to start (exit status 1 with a clear message) when a declared service is
+bound to another workspace's data root through `ASTRID_RUNTIME_DATA_ROOT`,
+`ASTRID_SUPPORT_ROOT`, `--support-root <path>` or `--support-root=<path>`; it
+does not start without services.
+
 `always` restarts any exit; `on-failure` restarts nonzero exits, launch errors and
 readiness timeouts. A successful `on-failure` exit is terminal (`failed`, last
 exit `0`). Three consecutive failures before completing two seconds of running
