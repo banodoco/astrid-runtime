@@ -55,7 +55,7 @@ def launch(tmp_path, monkeypatch):
     identity = dict(leader, birth_id=birth, uid=os.geteuid())
     sample = SimpleNamespace(status="complete", unknown={}, unverified_parents=(), exited={},
         live={pid: identity.copy()}, topology_scope=scope, topology_clock=clock.copy(),
-        topology={pid: dict(leader, start_ticks=1000, kind="live")})
+        topology={pid: dict(leader, start_ticks="1000", kind="live")})
     item = _supervisor(tmp_path, ["host"])._services[0]
     item.process = SimpleNamespace(pid=pid)
     item.launch_binding = (tmp_path, INSTANCE, ATTEMPT, item.process)
@@ -97,6 +97,27 @@ def test_launch_attests_only_the_retained_leader(launch):
     with pytest.raises(OSError, match="spent"):
         f.item.deliver_launch(f.channel, **f.arguments)
     f.channel.send.assert_called_once()
+
+
+def test_launch_preserves_census_tick_text(launch):
+    f = launch
+    f.sample.topology[f.pid]["start_ticks"] = "001000"
+    birth = f.birth.replace("1000", "001000")
+    for identity in (*f.identities, f.sample.live[f.pid]):
+        identity["birth_id"] = birth
+    f.item.deliver_launch(f.channel, **f.arguments)
+    f.channel.send.assert_called_once()
+    assert json.loads(f.channel.send.call_args.args[0])["process_birth_id"] == birth
+
+
+@pytest.mark.parametrize("ticks", [1000, b"1000", True, None, "", "+1000", "-1000", " 1000", "1000 ", "１０００"],
+    ids=["int", "bytes", "bool", "missing", "empty", "plus", "minus", "leading-space", "trailing-space", "non-ascii"])
+def test_launch_rejects_malformed_census_ticks(launch, ticks):
+    f = launch
+    f.sample.topology[f.pid]["start_ticks"] = ticks
+    with pytest.raises(OSError, match="lacks live topology"):
+        f.item.deliver_launch(f.channel, **f.arguments)
+    f.channel.send.assert_not_called()
 
 
 @pytest.mark.parametrize("damage", [
@@ -156,7 +177,7 @@ def test_no_launch_packet_when_evidence_is_ineligible(launch, damage, monkeypatc
     elif damage == "departed":
         f.sample.topology[f.pid]["observation"] = "before-disappearance"
     elif damage == "reused":
-        f.sample.topology[f.pid]["start_ticks"] += 1
+        f.sample.topology[f.pid]["start_ticks"] = "1001"
     elif damage == "custody":
         f.held.verify.side_effect = process_binding.ProcessBindingError("lost")
     elif damage == "lost":

@@ -190,11 +190,11 @@ class _Service:
             with process_binding.retain_child(process, reap_guard=reap_guard, expected=identity) as held:
                 sample = process_binding.census(include_topology=True)
                 row = sample.topology.get(pid)
-                if (not isinstance(row, dict) or type(row.get("start_ticks")) is not int
-                        or row["start_ticks"] < 0):
+                ticks = row.get("start_ticks") if isinstance(row, dict) else None
+                if not isinstance(ticks, str) or not ticks.isascii() or not ticks.isdecimal():
                     raise OSError("Linux service launch lacks live topology")
                 scope = {"boot_id": before["boot_id"], "pidns_inode": before["pidns_inode"]}
-                birth = platform.linux_birth_id(str(row["start_ticks"]), **scope)
+                birth = platform.linux_birth_id(ticks, **scope)
                 leader = {"pid": pid, "parent_pid": os.getpid(), "process_group": pid, "session_id": pid}
                 expected = {**leader, "birth_id": birth, "uid": os.geteuid()}
                 # Other rows may be unknown. Only this live, retained leader is
@@ -202,7 +202,7 @@ class _Service:
                 if (sample.status not in ("complete", "partial") or pid in sample.unknown
                         or pid in sample.exited or pid in sample.unverified_parents
                         or sample.topology_scope != scope or self._launch_clock(sample.topology_clock) != before
-                        or row != {**leader, "kind": "live", "start_ticks": row["start_ticks"]}
+                        or row != {**leader, "kind": "live", "start_ticks": ticks}
                         or identity != expected or sample.live.get(pid) != expected
                         or process_binding.identity(pid) != expected):
                     raise OSError("Linux service launch identity or private session changed")
