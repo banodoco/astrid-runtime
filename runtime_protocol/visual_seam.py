@@ -259,8 +259,8 @@ def _strip_derived(value):
     return value
 
 
-def _merge_placed_status_declarations(config, parent_rows, children):
-    """Carry document-owned status definitions into the detached flattened config."""
+def _merge_placed_status_declarations(config, parent_rows, children, *, render_config=None):
+    """Validate placed declarations before rendering; carry them into the detached config."""
     def records(timeline):
         meta = timeline.get("meta")
         if meta is None:
@@ -293,8 +293,9 @@ def _merge_placed_status_declarations(config, parent_rows, children):
     for child, local in local_registries:
         check_owner([*child.get("tracks", []), *child.get("clips", child.get("local_clips", []))], local)
 
-    if len(merged) != len(parent):
-        config.setdefault("meta", {}).setdefault("astrid", {})["statuses"] = copy.deepcopy(list(merged.values()))
+    if render_config is not None and len(merged) != len(parent):
+        render_config.setdefault("meta", {}).setdefault("astrid", {})["statuses"] = copy.deepcopy(list(merged.values()))
+    return {status: row["renders"] for status, row in merged.items()}
 
 
 def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False):
@@ -314,14 +315,30 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
     spans, occurrences, structural = [], [], []
     rendering = render_statuses(config)
     render_config = copy.deepcopy(config) if materialize else None
-    placed_timelines = []
     render_registry = copy.deepcopy(parent.get("registry", {})) if materialize else None
     if materialize:
         render_config["clips"] = []
         render_registry.setdefault("assets", {})
+    # Resolve the placed closure and its declaration ownership before any
+    # parent or child status is used for coverage or rendering-only extent.
+    parent_rows = parent_clips(parent)
+    placements = []
     occurrence_groups = defaultdict(list)
     for o in parent.get("occurrences", []):
+        shot = shots.get((o["shot_id"], o["shot_revision_id"]))
+        if shot is None:
+            raise NotFoundError("canonical shot closure is incomplete")
+        pin = shot["internal_timeline_revision_id"]
+        child = internal.get(pin)
+        if child is None:
+            raise NotFoundError("canonical internal closure is incomplete")
+        placements.append((o, shot, child["payload"]))
         occurrence_groups[o["track"]].append(o)
+    if materialize or placements:
+        rendering.update(_merge_placed_status_declarations(
+            config, [*config.get("tracks", []), *parent_rows, *parent.get("occurrences", [])],
+            [body for _, _, body in placements], render_config=render_config,
+        ))
     next_start = {}
     for group in occurrence_groups.values():
         ordered = sorted(group, key=lambda o: seconds(o, "at", finite(o.get("placement", {}).get("start_ms"), 0) / 1000))
@@ -448,19 +465,9 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
             spans.append({"path": effect_path, "track": track, "startFrame": start, "endFrame": end, "rawStartFrame": raw_start, "rawEndFrame": raw_end,
                           "primary": False, "coversFrame": covered, "source": source, "clip": effect_clip, "disclosure": d})
 
-    for raw in parent_clips(parent):
+    for raw in parent_rows:
         add(raw, parent.get("registry", {}), ["parent", timeline_id, "clip", str(raw.get("id", "?"))])
-    for o in parent.get("occurrences", []):
-        shot = shots.get((o["shot_id"], o["shot_revision_id"]))
-        if shot is None:
-            raise NotFoundError("canonical shot closure is incomplete")
-        pin = shot["internal_timeline_revision_id"]
-        child = internal.get(pin)
-        if child is None:
-            raise NotFoundError("canonical internal closure is incomplete")
-        body = child["payload"]
-        if materialize:
-            placed_timelines.append(body)
+    for o, shot, body in placements:
         # Resolve aliases from their nearest pinned owner, as inspection does.
         # A child may reference a shot asset or an inherited parent asset;
         # qualifying that reference must not replace its metadata with {}.
@@ -575,8 +582,6 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
         if isinstance(e, dict):
             add({**e, "id": e.get("id", str(i)), "clipType": e.get("type", "unknown"), "hold": e.get("hold", max((s["endFrame"] / fps for s in spans), default=1)), "track": e.get("track", "fx")},
                 parent.get("registry", {}), ["parent", timeline_id, "effect", str(e.get("id", i))], render=False)
-    if materialize:
-        _merge_placed_status_declarations(render_config, [*config.get("tracks", []), *parent_clips(parent), *parent.get("occurrences", [])], placed_timelines)
     if len(spans) > MAX_METADATA_CLIPS:
         raise ValidationError("visual seam metadata exceeds the bounded clip limit")
     return {"fps": fps, "policy": policy, "continuity": continuity, "spans": spans, "occurrences": occurrences, "structural": structural,
