@@ -28,6 +28,7 @@ TRUSTED_LOCAL_MODE = "trusted-local-isolated-source/v1"
 LIMIT = 64 * 1024 * 1024
 ENV_KEYS = frozenset({"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TEMP", "TMP", "XDG_RUNTIME_DIR", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "ASTRID_EXECUTION_TARGET_JSON"})
 TIMELINE_OBSERVER_FD_ENV = "ASTRID_TIMELINE_OBSERVER_FD"
+WINDOWS_BINDING_READY = b"\x01"
 # Runtime-owned (never ambient, never profile-selected): no pack-host child may
 # write bytecode into an installed pack tree.
 BYTECODE_ENV_KEYS = frozenset({"PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"})
@@ -45,11 +46,21 @@ class HostLaunchError(RuntimeError):
 
 def _validate_timeline_observer_fd(value) -> None:
     """Accept only Runtime's live nonblocking FIFO write endpoint."""
-    if os.name == "nt" or not isinstance(value, str) or not value.isdecimal():
+    if not isinstance(value, str) or not value.isdecimal():
         raise HostLaunchError("host environment timeline observer descriptor is invalid")
     descriptor = int(value)
     if descriptor < 3 or str(descriptor) != value:
         raise HostLaunchError("host environment timeline observer descriptor is invalid")
+    if os.name == "nt":
+        from runtime_protocol.errors import ConflictError
+        from runtime_protocol.render_observer import validate_windows_observer_write
+        try:
+            validate_windows_observer_write(descriptor)
+        except (OSError, OverflowError, ValueError) as exc:
+            raise HostLaunchError("host environment timeline observer descriptor is unavailable") from exc
+        except ConflictError as exc:
+            raise HostLaunchError("host environment timeline observer descriptor is not an admitted write pipe") from exc
+        return
     try:
         import fcntl
         observed = os.fstat(descriptor)
@@ -139,7 +150,7 @@ def read_source(path, expected):
     path = _absolute(str(path)); _no_alias(path)
     if not _raw(expected):
         raise HostLaunchError("import source pin is invalid")
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
     try:
         before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode) or before.st_size > LIMIT:
@@ -469,8 +480,15 @@ class HostLaunchVerifier:
                     raise HostLaunchError("external source capture changed after verification")
             record["lease"].verify()
             self._read(Path(record["launcher"]["path"]), record["launcher"]["sha256"])
+            argv = [host_argv[0], "-X", "utf8", "-I", "-S", record["launcher"]["path"], "--binding-fd", str(binding_fd)]
+            if os.name == "nt":
+                # The same-PID Windows transition admits only this Runtime's
+                # exact launcher, with its retained pin, never a general script.
+                if Path(record["launcher"]["path"]) != Path(__file__).absolute():
+                    raise HostLaunchError("Windows isolated launcher differs from selected Runtime")
+                argv += ["--launcher-sha256", record["launcher"]["sha256"]]
             record["state"] = "claimed"
-            return ([host_argv[0], "-X", "utf8", "-I", "-S", record["launcher"]["path"], "--binding-fd", str(binding_fd)], record["payload"])
+            return argv, record["payload"]
 
     def bind_child(self, result, *, child, identity):
         with self._lock:
@@ -520,7 +538,7 @@ def _stream_member_digest(path, expected):
     path = _absolute(str(path)); _no_alias(path)
     if not _raw(expected):
         raise HostLaunchError("installed inventory pin is invalid")
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
     try:
         before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode) or before.st_size > INVENTORY_MEMBER_LIMIT:
@@ -866,13 +884,33 @@ def _main():
     if not sys.flags.isolated or not sys.flags.no_site or len(sys.argv) != 3 or sys.argv[1] != "--binding-fd":
         raise HostLaunchError("launcher requires the exact isolated binding descriptor mode")
     fd = int(sys.argv[2]); payload = bytearray()
+    channel = peer = None
+    if os.name == "nt":
+        from runtime_protocol import platform, process_binding
+        channel = platform.handoff_adopt_socket(fd)
     try:
+        if channel is not None:
+            peer = process_binding.retain_peer(channel)
+            # The sender keeps its endpoint established until adoption has
+            # captured the original owner. EOF may follow this one-byte ACK.
+            channel.sendall(WINDOWS_BINDING_READY)
         while True:
-            chunk = os.read(fd, min(1024 * 1024, LIMIT + 1 - len(payload)))
+            size = min(1024 * 1024, LIMIT + 1 - len(payload))
+            chunk = channel.recv(size) if channel is not None else os.read(fd, size)
             if not chunk: break
             payload.extend(chunk)
             if len(payload) > LIMIT: raise HostLaunchError("launcher binding exceeds its bound")
-    finally: os.close(fd)
+        if peer is not None:
+            peer.verify()
+    finally:
+        if channel is not None:
+            try:
+                if peer is not None:
+                    peer.close()
+            finally:
+                channel.close()
+        else:
+            os.close(fd)
     value = json.loads(bytes(payload))
     if canonical(value) != bytes(payload): raise HostLaunchError("launcher binding is not exact canonical JSON")
     launch_from_binding(value)

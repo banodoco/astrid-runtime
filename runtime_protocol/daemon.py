@@ -368,17 +368,21 @@ class RuntimeDaemon:
             except Exception:
                 self._shutdown_http()
                 raise
-        if self.owner_lock and sys.platform == "linux":
+        if self.owner_lock and sys.platform in ("linux", "darwin"):
             from . import process_binding
             from .native_owner_peer import OwnerPeerListener
-            # The denied-pidfd sandbox still has no native custody. Do not
-            # advertise or attempt a PID-based substitute there.
+            # The denied-pidfd sandbox still has no native custody. The
+            # Darwin listener is daemon-origin, never inherited or a PID
+            # signal fallback. Publish readiness only after it binds.
             if process_binding.supported():
                 try:
                     self._native_owner_listener = OwnerPeerListener(self.instance_id)
-                except OSError as exc:
+                except (OSError, process_binding.ProcessBindingError) as exc:
+                    if sys.platform == "linux" and not isinstance(exc, OSError):
+                        raise
                     self._shutdown_http()
-                    raise ConflictError(f"native Linux Runtime owner listener unavailable: {exc}") from exc
+                    name = "Darwin" if sys.platform == "darwin" else "Linux"
+                    raise ConflictError(f"native {name} Runtime owner listener unavailable: {exc}") from exc
         try:
             owner = self.service.catalog_admission(self.instance_id)
             # Persist the observed epoch before readiness publication.  A restored

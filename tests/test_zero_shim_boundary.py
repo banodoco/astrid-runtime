@@ -108,11 +108,19 @@ def test_start_does_not_inject_checkout_into_child(monkeypatch, tmp_path, host, 
             captured["runtime_argv"] = list(argv)
             return {"ASTRID_RUNTIME_CUSTODY_ROLE": "runtime_owner"}
 
-        def wait_until_sealed(self):
-            pass
+        def bind_original_child(self, process, *, reap_guard):
+            assert process is captured["process"]
+            assert process._runtime_boundary_sole_reaper
+            assert reap_guard is process._runtime_native_reap_guard
+            assert process._runtime_retained_process.child is process
+            self.child = process
 
-        def bind_ready_token(self, **_kwargs):
-            pass
+        def wait_until_sealed(self):
+            assert self.child is captured["process"]
+
+        def bind_ready_token(self, *, expected_pid, expected_identity):
+            assert expected_pid == self.child.pid
+            assert expected_identity == fake_identity(expected_pid)
 
     boundary = LocalRuntimeBoundary()
     monkeypatch.setattr(module, "sys", SimpleNamespace(
