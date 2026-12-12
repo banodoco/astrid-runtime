@@ -177,28 +177,53 @@ class ServiceSupervisor:
         with a different ``--data-root`` it would run that install's services (and
         replace the ones the other Runtime supervises), so refuse it.
         """
-        def same(value, expected):
-            declared = os.path.normcase(os.path.realpath(os.path.expanduser(self._substitute(value))))
-            return any(declared == os.path.normcase(os.path.realpath(str(root))) for root in expected)
+        def same(value, expected, name, label):
+            # The child receives the value literally: whole values are substituted
+            # before this check, embedded text is not. A relative or `~` value is
+            # resolved against the child's working directory, not this Runtime's.
+            if not Path(value).is_absolute():
+                raise ValidationError(
+                    f"Service {name!r} is declared for another workspace ({label}={value}); it is not an "
+                    "absolute path, so the child resolves it against its own working directory "
+                    f"{self.config.source_checkout} and not this Runtime's data root. Declare services with "
+                    "placeholders or generate the declaration for this data root.")
+            declared = os.path.normcase(os.path.realpath(value))
+            for root in expected:
+                if declared == os.path.normcase(os.path.realpath(str(root))):
+                    return True
+                # On a case-insensitive filesystem realpath and normcase may leave
+                # two spellings of one directory different (macOS does), so when
+                # both exist compare the entries themselves. A symlink to another
+                # folder is still a different entry and is refused.
+                try:
+                    if os.path.samefile(value, root):
+                        return True
+                except OSError:
+                    continue
+            return False
 
         data_root = self.support.parent
         for spec in self.config.services:
             for key, roots in (("ASTRID_RUNTIME_DATA_ROOT", (data_root, Path(self.values["{realm_root}"]))),
                                ("ASTRID_SUPPORT_ROOT", (self.support, data_root))):
-                if key in spec.env and not same(spec.env[key], roots):
+                if key in spec.env and not same(self._substitute(spec.env[key]), roots, spec.name, key):
                     raise ValidationError(
                         f"Service {spec.name!r} is declared for another workspace ({key}={spec.env[key]}); "
                         f"this Runtime's data root is {data_root}. Declare services with placeholders "
                         "or generate the declaration for this data root.")
             for index, arg in enumerate(spec.argv):
-                if arg == "--support-root" and index + 1 < len(spec.argv) and not same(spec.argv[index + 1], (self.support,)):
+                if arg == "--support-root" and index + 1 < len(spec.argv) and not same(
+                        self._substitute(spec.argv[index + 1]), (self.support,), spec.name, "--support-root"):
                     raise ValidationError(
                         f"Service {spec.name!r} is declared for another workspace (--support-root "
                         f"{spec.argv[index + 1]}); this Runtime's support root is {self.support}.")
-                if arg.startswith("--support-root=") and not same(arg.split("=", 1)[1], (self.support,)):
-                    raise ValidationError(
-                        f"Service {spec.name!r} is declared for another workspace (--support-root "
-                        f"{arg.split('=', 1)[1]}); this Runtime's support root is {self.support}.")
+                if arg.startswith("--support-root="):
+                    # The child receives this one argument as written: only whole
+                    # argv elements are substituted, so judge the text after "=".
+                    if not same(arg.split("=", 1)[1], (self.support,), spec.name, "--support-root"):
+                        raise ValidationError(
+                            f"Service {spec.name!r} is declared for another workspace ({arg}); "
+                            f"this Runtime's support root is {self.support}.")
 
     def _substitute(self, value):
         return self.values.get(value, value)
