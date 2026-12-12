@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import codecs
 import errno
+import hashlib
 import json
 import math
 import os
 import re
+import select
 import socket
 import stat
 import subprocess
@@ -15,6 +17,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -142,6 +145,262 @@ def load_service_configuration(declaration, *, python, source_checkout):
     return ServiceConfiguration(specs, str(python), source)
 
 
+class _DarwinHost:
+    """One foreground attempt. Neither Popen.poll nor Popen.wait proves a reap.
+
+    Both can translate ECHILD into returncode 0. Keep the original Popen and
+    its wait lock, and record only the exact consuming waitpid transition.
+    """
+
+    def __init__(self, process):
+        self.process = process
+        self.pid = process.pid
+        self.guard = threading.RLock()
+        self.wait_guard = getattr(process, "_waitpid_lock", None)
+        self.exit_code = self.handle = None
+        self.phase = "starting"
+
+    def retain(self):
+        self.handle = process_binding.retain_child(self.process, reap_guard=self.guard)
+        self.identity = self.handle.identity
+
+    def reject(self):
+        """Withdraw a failed exchange, never convert its exit into settlement.
+
+        A cooperating launch must abort on disconnect, including before bind.
+        Only the original guarded waiter can collect its voluntary exit. Leave
+        a live or unprovable child attached to the failed item on every retry.
+        """
+        self.phase = "failed"
+        self.channel.close()
+        if self.exit_code is None:
+            try:
+                self.wait(min(1.0, self.supervisor.grace))
+            except (OSError, RuntimeError):
+                return
+        if self.handle is not None:
+            self.handle.close()
+        self.process.stdin.close()
+        self.process.stdout.close()
+
+    def verify_live(self):
+        with self.guard:
+            self.handle.verify(self.identity)
+            if (self.process.pid != self.pid or self.identity["parent_pid"] != os.getpid()
+                    or self.identity["uid"] != os.geteuid()
+                    or os.getpgid(self.pid) != self.pid or os.getsid(self.pid) != self.pid):
+                raise RuntimeError("Darwin foreground host lost its private session")
+            self.handle.verify(self.identity)
+
+    def collect_exit(self):
+        process = self.process
+        if self.wait_guard is None:
+            raise RuntimeError("Darwin foreground host has no wait guard")
+        with self.guard, self.wait_guard:
+            if (platform.validate_child_reaper(process) is not self.wait_guard
+                    or process.pid != self.pid or process.returncode is not None
+                    or getattr(process, "_runtime_retained_wait_ownership_lost", False)
+                    or self.exit_code is not None):
+                raise RuntimeError("Darwin foreground host wait ownership lost")
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            if not pid:
+                return None
+            if pid != self.pid or not (os.WIFEXITED(status) or os.WIFSIGNALED(status)):
+                raise RuntimeError("Darwin foreground host wait did not settle the original child")
+            self.exit_code = process.returncode = os.waitstatus_to_exitcode(status)
+            return self.exit_code
+
+    def wait(self, timeout):
+        deadline = time.monotonic() + timeout
+        while (code := self.collect_exit()) is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Darwin foreground host remains live")
+            time.sleep(min(remaining, 0.02))
+        return code
+
+    def bind(self, supervisor, item, attempt, channel):
+        self.supervisor, self.item, self.channel = supervisor, item, channel
+        self.support, self.instance, self.attempt = supervisor.support, supervisor.runtime_instance_id, attempt
+        self.pending = bytearray()
+        self.registration = self.lock_id = self.nonce = None
+        self.admissions, self.waits = {}, {}
+        self.retain()
+        self.check_owner()
+        self.coverage({self.pid})
+
+    def check_owner(self):
+        if (self.item.darwin_host is not self or self.item.process is not self.process
+                or self.item.spec.name != "pack-host" or not any(row is self.item for row in self.supervisor._services)
+                or self.supervisor.runtime_instance_id != self.instance or self.supervisor.support != self.support
+                or self.support.resolve(strict=True) != self.support or not self.support.is_dir()):
+            raise RuntimeError("Darwin foreground host owner changed")
+        if self.exit_code is None:
+            self.verify_live()
+        elif self.exit_code != self.process.returncode:
+            raise RuntimeError("Darwin foreground host exit record changed")
+
+    def coverage(self, expected):
+        """Require complete private-group and known-lineage coverage.
+
+        The measured parent must gate every launch and own every helper wait.
+        No census can reconstruct a previously escaped, reparented descendant.
+        Only direct, admitted helpers in the private session are supported.
+        """
+        from . import darwin_process_binding as darwin
+        sample = darwin._darwin_process_records()
+        rows = {r["pid"]: r for r in sample}
+        known = {self.pid, *self.admissions}
+        scope = {pid for pid, row in rows.items()
+                 if row["pgid"] == self.pid or pid in known or row["parent_pid"] in known}
+        if not rows or len(rows) != len(sample) or scope != expected:
+            raise RuntimeError("Darwin foreground host membership is incomplete or a member survives")
+        for pid in expected:
+            row = rows[pid]
+            if (row["status"] not in (1, 2, 3, 4) or row["pgid"] != self.pid
+                    or row["uid"] != os.geteuid() or os.getsid(pid) != self.pid):
+                raise RuntimeError("Darwin foreground host group changed")
+            if pid == self.pid:
+                if darwin._public_identity(row) != self.identity:
+                    raise RuntimeError("Darwin foreground leader changed")
+            elif self.admissions[pid] != [row[k] for k in ("pid", "parent_pid", "start_sec", "start_usec")]:
+                raise RuntimeError("Darwin foreground member changed")
+
+    def locked_registration(self, *, removed=False):
+        """Called only under generic-host.lock. Never wait for the peer here."""
+        path = self.support / "generic-host.json"
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            if removed and self.registration is not None:
+                return
+            raise
+        with os.fdopen(fd, "rb") as file:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or not platform.is_owner_only(st) or st.st_uid != os.geteuid():
+                raise RuntimeError("Darwin foreground registration is not private")
+            raw = file.read(262145)
+        if removed or len(raw) > 262144:
+            raise RuntimeError("Darwin foreground registration unexpectedly present or oversized")
+        record = json.loads(raw)
+        expected = {"version": 2, "pid": self.pid, "process_birth_id": self.identity["birth_id"],
+                    "runtime_instance_id": self.instance, "runtime_service_launch_id": self.attempt,
+                    "support_root": str(self.support)}
+        if (not isinstance(record, dict) or any(type(record.get(k)) is not type(v) or record[k] != v
+                                               for k, v in expected.items())
+                or not isinstance(record.get("boot_manifest_hash"), str)
+                or not re.fullmatch("[0-9a-f]{64}", record["boot_manifest_hash"])):
+            raise RuntimeError("Darwin foreground registration differs from launch")
+        return (st.st_dev, st.st_ino, hashlib.sha256(raw).hexdigest())
+
+    def check_registration(self, *, initial=None, removed=False, final=False):
+        self.check_owner()
+        with platform.file_lock(self.support / "generic-host.lock", blocking=False) as fd:
+            st = os.fstat(fd)
+            lock_id = (st.st_dev, st.st_ino)
+            observed = self.locked_registration(removed=removed)
+            if initial is not None:
+                if self.registration is not None or observed[2] != initial:
+                    raise RuntimeError("Darwin foreground registration binding differs")
+                self.registration, self.lock_id = observed, lock_id
+            elif (self.lock_id != lock_id or self.registration is None
+                    or (not removed and self.registration != observed)):
+                raise RuntimeError("Darwin foreground registration or lock changed")
+            self.check_owner()
+            if final:
+                self.coverage(set())
+
+    def send(self, command):
+        self.channel.sendall(json.dumps(command, separators=(",", ":")).encode() + b"\n")
+
+    def receive(self, deadline):
+        while b"\n" not in self.pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Darwin foreground exchange timed out")
+            self.channel.settimeout(remaining)
+            block = self.channel.recv(4096)
+            if not block or len(self.pending) + len(block) > 65536:
+                raise RuntimeError("Darwin foreground exchange lost or oversized")
+            self.pending.extend(block)
+        line, _, self.pending = self.pending.partition(b"\n")
+        return json.loads(line)
+
+    def event(self, message):
+        self.check_owner()
+        if not isinstance(message, list) or len(message) != 3 or message[1] != self.attempt:
+            raise RuntimeError("Darwin foreground attempt changed")
+        kind, _, value = message
+        if kind == "bind" and self.phase == "starting" and isinstance(value, str):
+            self.check_registration(initial=value)
+            self.phase = "running"
+        elif kind == "admit" and self.phase == "running":
+            if (not isinstance(value, list) or len(value) != 4 or any(type(v) is not int for v in value)
+                    or value[0] <= 1 or value[0] == self.pid or value[0] in self.admissions
+                    or value[1] != self.pid):
+                raise RuntimeError("Darwin foreground admission is not an original child")
+            self.admissions[value[0]] = value
+        elif kind == "wait" and self.phase in ("running", "draining"):
+            if (not isinstance(value, list) or len(value) != 5 or any(type(v) is not int for v in value)
+                    or value[0] in self.waits or self.admissions.get(value[0]) != value[:4]):
+                raise RuntimeError("Darwin foreground wait missing or repeated")
+            self.waits[value[0]] = value
+        else:
+            raise RuntimeError("Darwin foreground exchange out of order")
+        self.coverage({self.pid} | (self.admissions.keys() - self.waits.keys()))
+        self.check_owner()
+        self.send(["ack", self.attempt, kind])
+
+    def drain(self, grace):
+        """Single private exchange with the original measured foreground parent.
+
+        No file authorizes cleanup. A timed-out consume can resume in place,
+        without resending the request or accepting a second result.
+        """
+        with self.guard:
+            deadline = time.monotonic() + max(grace, 0.1)
+            if self.phase == "running":
+                self.check_registration()
+                self.nonce = uuid.uuid4().hex
+                self.phase = "freezing"
+                self.send(["freeze", self.attempt, self.nonce, self.registration[2]])
+            if self.phase == "freezing":
+                if self.receive(deadline) != ["sealed", self.attempt, self.nonce]:
+                    raise RuntimeError("Darwin foreground admission was not sealed")
+                self.phase = "sealed"
+            if self.phase == "sealed":
+                self.check_registration()
+                self.coverage({self.pid} | (self.admissions.keys() - self.waits.keys()))
+                self.phase = "draining"
+                self.process.stdin.close()
+            while self.phase == "draining":
+                message = self.receive(deadline)
+                if isinstance(message, list) and message[:1] == ["wait"]:
+                    self.event(message)
+                    continue
+                if (not isinstance(message, list) or len(message) != 5 or type(message[-1]) is not bool
+                        or message[:4] != ["settled", self.attempt, self.nonce, self.registration[2]]
+                        or self.admissions.keys() != self.waits.keys()):
+                    raise RuntimeError("Darwin foreground result is stale or lacks waits")
+                self.removed = message[-1]
+                self.phase = "settled"
+            if self.phase == "settled":
+                self.check_registration(removed=self.removed)
+                self.coverage({self.pid})
+                self.phase = "waiting"
+                self.send(["exit", self.attempt, self.nonce])
+            if self.phase == "waiting":
+                if self.wait(max(0, deadline - time.monotonic())) != 0:
+                    raise RuntimeError("Darwin foreground exit unsuccessful")
+                self.phase = "reaped"
+            if self.phase != "reaped":
+                raise RuntimeError("Darwin foreground drain is unavailable or spent")
+            self.check_registration(removed=self.removed, final=True)
+            self.handle.close()
+            self.channel.close()
+            self.phase = "complete"
+
+
 @dataclass
 class _Service:
     spec: ServiceSpec
@@ -154,6 +413,7 @@ class _Service:
     cleanup_identity: tuple[int | None, str | None, str] | None = None
     cleanup_drained: bool = False
     cleanup_result: tuple[int | None, float, str | None] | None = None
+    darwin_host: _DarwinHost | None = None
     launch_binding: tuple[Path, str, str, object] | None = None
 
     @staticmethod
@@ -232,6 +492,8 @@ class ServiceSupervisor:
         self.initial_backoff, self.max_backoff, self.stable_seconds = initial_backoff, max_backoff, stable_seconds
         self.grace = grace
         self._stop = threading.Event()
+        self._settle = threading.Lock()
+        self._admission = threading.Lock()
         self._lock = threading.Lock()
         self._services = [_Service(spec) for spec in config.services]
 
@@ -256,7 +518,10 @@ class ServiceSupervisor:
             raise
 
     def begin_shutdown(self):
-        self._stop.set()
+        # Serialize the fence with a Darwin foreground spawn or admission.
+        # Never hold it while waiting for a peer or consuming a child exit.
+        with self._admission:
+            self._stop.set()
 
     def stop(self):
         self.begin_shutdown()
@@ -269,8 +534,13 @@ class ServiceSupervisor:
         # Retain and retry a tree whose cleanup failed; never launch over it.
         for item in self._services:
             if item.process is not None:
-                platform.stop_tree(item.process, grace=self.grace, stop_channel=True)
-                self._update(item, process=None)
+                if sys.platform == "darwin" and item.spec.name == "pack-host":
+                    with self._settle:
+                        if item.process is not None:
+                            self._drain_darwin(item)
+                else:
+                    platform.stop_tree(item.process, grace=self.grace, stop_channel=True)
+                    self._update(item, process=None)
                 if sys.platform == "win32" and item.cleanup_identity is not None:
                     self._update(item, cleanup_drained=True)
             if sys.platform == "win32" and item.cleanup_identity is not None and item.cleanup_drained:
@@ -296,7 +566,7 @@ class ServiceSupervisor:
         env["VIRTUAL_ENV"] = str(Path(scripts).parent)
         env.update({k: self.values.get(v, v) for k, v in spec.env.items()})
         env["ASTRID_RUNTIME_SERVICE_NAME"] = spec.name
-        if sys.platform == "linux" and launch_fd is not None:
+        if sys.platform in ("linux", "darwin") and launch_fd is not None:
             env[_LAUNCH_FD] = str(launch_fd)
         if launch_id is not None and (sys.platform == "win32" or launch_fd is not None):
             env["ASTRID_RUNTIME_SERVICE_LAUNCH_ID"] = launch_id
@@ -324,26 +594,51 @@ class ServiceSupervisor:
         finally:
             pipe.close()
 
+    def _drain_darwin(self, item):
+        owner = item.darwin_host
+        if owner is None:
+            raise RuntimeError("Darwin foreground host has no original owner")
+        try:
+            owner.drain(self.grace)
+        except (TimeoutError, BlockingIOError):
+            raise
+        except BaseException:
+            owner.reject()
+            raise
+        self._update(item, process=None, last_exit=owner.exit_code, darwin_host=None)
+
     def _attempt(self, item, log):
         spec = item.spec
+        if sys.platform == "darwin" and spec.name == "pack-host" and item.process is not None:
+            raise RuntimeError("Darwin foreground attempt is not settled")
         self._remove_ready(spec)
         if self._stop.is_set():
             return None, 0.0, "stopped"
         argv = [self.values.get(arg, arg) for arg in spec.argv]
         linux_host = sys.platform == "linux" and spec.name == "pack-host"
-        launch_id = uuid.uuid4().hex if sys.platform == "win32" or linux_host else None
+        darwin_host = sys.platform == "darwin" and spec.name == "pack-host"
+        launch_id = uuid.uuid4().hex if sys.platform == "win32" or linux_host or darwin_host else None
         sender = receiver = binding = None
-        if linux_host:
+        if linux_host or darwin_host:
             instance = getattr(self, "runtime_instance_id", None)
             if not isinstance(instance, str) or not re.fullmatch("[0-9a-f]{32}", instance):
-                raise OSError("Linux service launch requires the Runtime instance")
-            binding = (self.support, instance, launch_id)
-            sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                raise OSError("Linux service launch requires the Runtime instance" if linux_host else
+                              "Darwin service launch requires the Runtime instance")
+            if linux_host:
+                binding = (self.support, instance, launch_id)
+                sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            else:
+                sender, receiver = socket.socketpair()
         try:
-            process = platform.spawn_tree(argv, hidden=True, cwd=self.config.source_checkout,
-                env=self._environment(spec, launch_id=launch_id, launch_fd=receiver.fileno() if receiver else None),
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, close_fds=True,
-                **({"linux_service_channel": receiver} if receiver else {}))
+            with self._admission if darwin_host else nullcontext():
+                if darwin_host and self._stop.is_set():
+                    sender.close()
+                    return None, 0.0, "stopped"
+                process = platform.spawn_tree(argv, hidden=True, cwd=self.config.source_checkout,
+                    env=self._environment(spec, launch_id=launch_id, launch_fd=receiver.fileno() if receiver else None),
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, close_fds=True,
+                    **({"linux_service_channel": receiver} if linux_host else
+                       {"pass_fds": (receiver.fileno(),)} if darwin_host else {}))
         except BaseException:
             if sender is not None:
                 sender.close()
@@ -365,8 +660,16 @@ class ServiceSupervisor:
         if process_identity is not None:
             self._update(item, cleanup_identity=process_identity)
         reader = None
+        if darwin_host:
+            owner = _DarwinHost(process)
+            self._update(item, darwin_host=owner)
+            try:
+                owner.bind(self, item, launch_id, sender)
+            except BaseException:
+                owner.reject()
+                raise
         try:
-            if sender is not None:
+            if linux_host:
                 with sender:
                     item.deliver_launch(sender, support=self.support,
                         instance=self.runtime_instance_id, attempt=launch_id, reap_guard=self._lock)
@@ -379,11 +682,24 @@ class ServiceSupervisor:
                 if log_errors.is_set():
                     reason = "log_failed"
                     break
-                if platform.tree_exited(process):
-                    break
+                if darwin_host and (owner.pending or select.select([sender], [], [], 0)[0]):
+                    try:
+                        message = owner.receive(time.monotonic() + self.grace)
+                        with self._admission:
+                            if self._stop.is_set() and message[:1] == ["admit"]:
+                                raise RuntimeError("Darwin foreground admission is closed")
+                            owner.event(message)
+                    except BaseException:
+                        owner.reject()
+                        raise
+                with owner.guard if darwin_host else nullcontext():
+                    if platform.tree_exited(process):
+                        break
                 current = time.monotonic()
                 ready = ready_path is not None and ready_path.is_file() and not ready_path.is_symlink()
-                if running_since is None and (ready or (ready_path is None and current - started >= _STARTUP_STABLE_SECONDS)):
+                bound = not darwin_host or owner.phase == "running"
+                if running_since is None and bound and (ready or (
+                        ready_path is None and current - started >= _STARTUP_STABLE_SECONDS)):
                     running_since = current if ready else started
                     self._update(item, state="running")
                 if ready_path is not None and running_since is None and current - started >= spec.ready_timeout:
@@ -392,9 +708,13 @@ class ServiceSupervisor:
                 self._stop.wait(0.1)
         finally:
             ended = time.monotonic()
-            platform.stop_tree(process, grace=self.grace, stop_channel=True)
-            self._update(item, process=None, last_exit=process.returncode,
-                cleanup_drained=(sys.platform == "win32" and item.cleanup_identity is not None))
+            if darwin_host:
+                if owner.phase != "failed":
+                    self._drain_darwin(item)
+            else:
+                platform.stop_tree(process, grace=self.grace, stop_channel=True)
+                self._update(item, process=None, last_exit=process.returncode,
+                    cleanup_drained=(sys.platform == "win32" and item.cleanup_identity is not None))
             if reader is not None and reader.ident is not None:
                 reader.join(2.0)
                 if reader.is_alive():
