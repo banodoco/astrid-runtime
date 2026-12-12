@@ -135,11 +135,6 @@ _PINNED_XFAILS = {
         'tests.test_runtime_domains._RetiredTimelineUpdate',
         '[declared-xfail:runtime-domains-update] direct timeline update writer remains retired',
     ),
-    'second-client-core': (
-        ('tests/test_second_client_e2e.py::test_second_client_core_journey_is_executable',),
-        'subprocess.CalledProcessError',
-        '[declared-xfail:second-client-core] RT02/D04 held: direct shot writes and legacy timeline publication are retired (410); the actor is ported with their replacements',
-    ),
     'snapshot-legacy-certification': (
         ('tests/test_snapshot_legacy_certification.py::test_already_admitted_capture_after_upgrade[genuine-ref]',
          'tests/test_snapshot_legacy_certification.py::test_already_admitted_capture_after_upgrade[genuine-inline]'),
