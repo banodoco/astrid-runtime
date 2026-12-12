@@ -34,6 +34,9 @@ _RESERVED_ENV = {"PYTHONPATH", "PYTHONHOME", "ASTRID_RUNTIME_JOB_HANDLE", "ASTRI
 _LAUNCH_FD = "ASTRID_RUNTIME_CUSTODY_SERVICE_LAUNCH_FD"
 _STARTUP_STABLE_SECONDS = 2.0
 _FAST_FAILURE_LIMIT = 3
+_LINUX_REGISTRATION = "pack-host-registration.json"
+_REGISTRATION_KEYS = {"version", "service_name", "support_root", "runtime_instance_id",
+    "runtime_service_launch_id", "pid", "process_birth_id"}
 
 
 @dataclass(frozen=True)
@@ -539,12 +542,189 @@ class ServiceSupervisor:
                         if item.process is not None:
                             self._drain_darwin(item)
                 else:
-                    platform.stop_tree(item.process, grace=self.grace, stop_channel=True)
-                    self._update(item, process=None)
+                    self._drain_linux(item)
                 if sys.platform == "win32" and item.cleanup_identity is not None:
                     self._update(item, cleanup_drained=True)
             if sys.platform == "win32" and item.cleanup_identity is not None and item.cleanup_drained:
                 self._retry_cleanup_receipt(item)
+
+    def _registration_path(self):
+        return self.support / _LINUX_REGISTRATION
+
+    def _read_registration(self):
+        """Read the Linux pack-host launch record; refuse anything not private."""
+        path = self._registration_path()
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(descriptor, "rb") as handle:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or not platform.is_owner_only(info) \
+                    or info.st_uid != os.geteuid():
+                raise OSError(errno.EPERM, "pack-host registration is not private")
+            raw = handle.read(4097)
+        if len(raw) > 4096:
+            raise OSError(errno.EINVAL, "pack-host registration is oversized")
+        try:
+            record = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise OSError(errno.EINVAL, "pack-host registration is invalid") from exc
+        if (not isinstance(record, dict) or set(record) != _REGISTRATION_KEYS
+                or record["version"] != 1 or record["service_name"] != "pack-host"
+                or record["support_root"] != str(self.support.resolve())
+                or type(record["pid"]) is not int or record["pid"] <= 1
+                or not isinstance(record["process_birth_id"], str) or not record["process_birth_id"]
+                or not isinstance(record["runtime_instance_id"], str)
+                or not isinstance(record["runtime_service_launch_id"], str)):
+            raise OSError(errno.EINVAL, "pack-host registration is invalid")
+        return record
+
+    def _clear_registration(self):
+        self._registration_path().unlink(missing_ok=True)
+
+    def _write_registration(self, process, launch_id):
+        """Publish one live Linux pack-host incarnation for a later instance."""
+        identity = process_binding.identity(process.pid)
+        if identity is None or not isinstance(identity.get("birth_id"), str):
+            return
+        record = {"version": 1, "service_name": "pack-host", "support_root": str(self.support.resolve()),
+            "runtime_instance_id": self.runtime_instance_id, "runtime_service_launch_id": launch_id,
+            "pid": process.pid, "process_birth_id": identity["birth_id"]}
+        data = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        temp_fd, temp_name = platform.private_temporary(self.support, ".pack-host-registration.")
+        temporary = Path(temp_name)
+        try:
+            platform.owner_only(temp_fd)
+            with os.fdopen(temp_fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            platform.durable_replace(temporary, self._registration_path())
+            platform.owner_only(self._registration_path())
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _refuse_linux_survivor(self):
+        """Never launch a fresh pack-host over a previous instance's survivor."""
+        record = self._read_registration()
+        if record is None:
+            return
+        observed = platform.process_identity(record["pid"])
+        if observed is None or observed.get("birth_id") != record["process_birth_id"]:
+            self._clear_registration()
+            return
+        if observed.get("uid") != os.geteuid():
+            raise OSError(errno.EPERM, "pack-host survivor identity changed")
+        raise OSError(errno.EEXIST, "a previous pack-host survivor is still running")
+
+    def _refuse_darwin_survivor(self):
+        """Never launch a fresh foreground host over a prior live registration."""
+        path = self.support / "generic-host.json"
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return
+        with os.fdopen(descriptor, "rb") as handle:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or not platform.is_owner_only(info) \
+                    or info.st_uid != os.geteuid():
+                raise OSError(errno.EPERM, "Darwin foreground registration is not private")
+            raw = handle.read(262145)
+        if len(raw) > 262144:
+            raise OSError(errno.EINVAL, "Darwin foreground registration is oversized")
+        try:
+            record = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise OSError(errno.EINVAL, "Darwin foreground registration is invalid") from exc
+        if (not isinstance(record, dict) or record.get("version") != 2
+                or record.get("support_root") != str(self.support.resolve())
+                or type(record.get("pid")) is not int or record["pid"] <= 1
+                or not isinstance(record.get("process_birth_id"), str)):
+            raise OSError(errno.EINVAL, "Darwin foreground registration is invalid")
+        observed = platform.process_identity(record["pid"])
+        if observed is None or observed.get("birth_id") != record["process_birth_id"]:
+            return
+        raise OSError(errno.EEXIST, "a previous pack-host survivor is still running")
+
+    def _linux_descendants(self, leader_pid):
+        """Enumerate live descendants by observed parent edges, never by group."""
+        sample = process_binding.census()
+        if sample.status != "complete":
+            raise RuntimeError("Service tree coverage is incomplete")
+        children = {}
+        for pid, row in sample.live.items():
+            children.setdefault(row["parent_pid"], []).append(pid)
+        found = {}
+        stack = [leader_pid]
+        while stack:
+            for pid in children.get(stack.pop(), ()):
+                if pid not in found:
+                    found[pid] = sample.live[pid]
+                    stack.append(pid)
+        return found
+
+    def _cover_linux_descendants(self, process):
+        """Kill and prove the exit of every live descendant, group or not."""
+        for _ in range(4):
+            descendants = self._linux_descendants(process.pid)
+            if not descendants:
+                return
+            for row in descendants.values():
+                try:
+                    platform.signal_process(row, platform.KILL)
+                except ProcessLookupError:
+                    pass
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and self._linux_descendants(process.pid):
+                time.sleep(0.02)
+        if self._linux_descendants(process.pid):
+            raise RuntimeError("Service tree retains an uncovered descendant")
+
+    def _cover_darwin_descendants(self, process):
+        """Best-effort sweep of an unadmitted Darwin subtree before rejection."""
+        from . import darwin_process_binding as darwin
+        try:
+            rows = darwin._darwin_process_records()
+        except Exception:
+            return
+        children = {}
+        for row in rows:
+            children.setdefault(row["parent_pid"], []).append(row)
+        found = {}
+        stack = [process.pid]
+        while stack:
+            for row in children.get(stack.pop(), ()):
+                if row["pid"] not in found:
+                    found[row["pid"]] = row
+                    stack.append(row["pid"])
+        for row in found.values():
+            try:
+                identity = process_binding.identity(row["pid"])
+                if identity is not None:
+                    platform.signal_process(identity, platform.KILL)
+            except (OSError, RuntimeError, ProcessLookupError):
+                pass
+
+    def _drain_linux(self, item):
+        process = item.process
+        if process is None:
+            return
+        if sys.platform == "linux" and isinstance(process, subprocess.Popen):
+            if process.returncode is not None:
+                # An external waitpid or poll consumed the only group authority.
+                raise RuntimeError("Service shutdown lost the sole wait on its process group")
+            try:
+                os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError as exc:
+                raise RuntimeError(
+                    "Service shutdown lost the sole wait on its process group") from exc
+            if item.spec.name == "pack-host":
+                self._cover_linux_descendants(process)
+        platform.stop_tree(process, grace=self.grace, stop_channel=True)
+        self._remove_ready(item.spec)
+        self._clear_registration()
+        self._update(item, process=None, last_exit=getattr(process, "returncode", None))
 
     def _retry_cleanup_receipt(self, item):
         identity = item.cleanup_identity
@@ -603,8 +783,10 @@ class ServiceSupervisor:
         except (TimeoutError, BlockingIOError):
             raise
         except BaseException:
+            self._cover_darwin_descendants(owner.process)
             owner.reject()
             raise
+        self._remove_ready(item.spec)
         self._update(item, process=None, last_exit=owner.exit_code, darwin_host=None)
 
     def _attempt(self, item, log):
@@ -617,6 +799,10 @@ class ServiceSupervisor:
         argv = [self.values.get(arg, arg) for arg in spec.argv]
         linux_host = sys.platform == "linux" and spec.name == "pack-host"
         darwin_host = sys.platform == "darwin" and spec.name == "pack-host"
+        if linux_host:
+            self._refuse_linux_survivor()
+        if darwin_host:
+            self._refuse_darwin_survivor()
         launch_id = uuid.uuid4().hex if sys.platform == "win32" or linux_host or darwin_host else None
         sender = receiver = binding = None
         if linux_host or darwin_host:
@@ -673,6 +859,7 @@ class ServiceSupervisor:
                 with sender:
                     item.deliver_launch(sender, support=self.support,
                         instance=self.runtime_instance_id, attempt=launch_id, reap_guard=self._lock)
+                self._write_registration(process, launch_id)
             log_errors = threading.Event()
             reader = threading.Thread(target=self._pipe_log, args=(process.stdout, log, log_errors), name="log-" + spec.name, daemon=True)
             started, running_since, reason = time.monotonic(), None, None
@@ -712,9 +899,9 @@ class ServiceSupervisor:
                 if owner.phase != "failed":
                     self._drain_darwin(item)
             else:
-                platform.stop_tree(process, grace=self.grace, stop_channel=True)
-                self._update(item, process=None, last_exit=process.returncode,
-                    cleanup_drained=(sys.platform == "win32" and item.cleanup_identity is not None))
+                self._drain_linux(item)
+                if sys.platform == "win32":
+                    self._update(item, cleanup_drained=(item.cleanup_identity is not None))
             if reader is not None and reader.ident is not None:
                 reader.join(2.0)
                 if reader.is_alive():

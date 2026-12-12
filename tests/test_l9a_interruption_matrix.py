@@ -216,9 +216,6 @@ def test_a1_launch_ack_is_one_packet_and_not_readiness_or_exit_proof(rig):
 
 
 @pytest.mark.parametrize("mode", ["escape-setsid", "escape-setpgid"])
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "stop() returns as complete while a descendant outside the leader's process group "
-    "survives: no independent full-coverage census or exit proof backs completion"))
 def test_a2_stop_completion_requires_coverage_of_every_descendant(rig, mode):
     supervisor = rig.supervisor(mode)
     supervisor.start()
@@ -243,9 +240,6 @@ def test_a3_group_member_that_ignores_term_is_drained(rig):
 # --- (b) controller or daemon loss mid-stop and mid-launch -----------------------------------
 
 @pytest.mark.parametrize("loss", ["external-waitpid", "popen-poll"])
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "loss of the sole wait on the group leader is not rejected: stop_tree returns "
-    "silently and a live group member survives a completed stop"))
 def test_b1_loss_of_sole_wait_is_rejected(rig, loss):
     supervisor = rig.supervisor("member-exit")
     item = supervisor._services[0]
@@ -288,9 +282,6 @@ def test_b2_mid_stop_fault_retains_tree_and_retry_drains_it(rig, monkeypatch, fa
     assert item.process is None and _wait_gone(leader)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "after a failed drain is retried successfully by stop(), the readiness marker "
-    "written by the drained attempt is left present"))
 def test_b3_retried_drain_removes_the_marker(rig, monkeypatch):
     real, calls = platform.stop_tree, []
     def flaky(process, *args, **kwargs):
@@ -309,7 +300,7 @@ def test_b3_retried_drain_removes_the_marker(rig, monkeypatch):
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "admission is not frozen atomically: a shutdown that begins after _attempt's "
+    "[declared-xfail:38-l9-admission-freeze] admission is not frozen atomically: a shutdown that begins after _attempt's "
     "stop check still lets spawn_tree launch a new child"))
 def test_b4_shutdown_during_launch_freezes_admission(rig, monkeypatch):
     real, admitted_after_freeze = platform.spawn_tree, []
@@ -388,15 +379,12 @@ def owner_lost(rig):
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "loss of the owning supervisor process leaves its pack-host running unowned: "
+    "[declared-xfail:38-l9-owner-loss] loss of the owning supervisor process leaves its pack-host running unowned: "
     "nothing binds the private group's lifetime to the original owner"))
 def test_b6_owner_loss_leaves_no_unowned_survivor(owner_lost):
     assert _wait_gone(owner_lost, 2.0), "pack-host survived the loss of its owner"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "a fresh instance on the same support root launches a new pack-host while the "
-    "previous instance's survivor is still running; restart does not reject the survivor"))
 def test_b7_restart_rejects_or_drains_previous_survivor(rig, owner_lost):
     work = rig.tmp / "work-b"
     work.mkdir()
@@ -422,9 +410,6 @@ def test_c1_in_group_delayed_marker_writer_is_fenced_by_drain(rig):
     assert _wait_gone(leader) and not rig.ready.exists()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "a descendant outside the private group can publish the readiness marker after "
-    "stop() has returned; drain does not cover it"))
 def test_c2_no_writer_publishes_marker_after_stop_returns(rig):
     supervisor = rig.supervisor("escape-setsid")
     supervisor.start()
