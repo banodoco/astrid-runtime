@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import socket
 import stat
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import platform
+from . import platform, process_binding
 from .errors import ValidationError
 from .logs import RotatingLog
 
@@ -27,6 +28,7 @@ _ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _READY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\Z")
 _RESERVED_ENV = {"PYTHONPATH", "PYTHONHOME", "ASTRID_RUNTIME_JOB_HANDLE", "ASTRID_RUNTIME_SERVICE_NAME",
     "ASTRID_RUNTIME_SERVICE_LAUNCH_ID"}
+_LAUNCH_FD = "ASTRID_RUNTIME_CUSTODY_SERVICE_LAUNCH_FD"
 _STARTUP_STABLE_SECONDS = 2.0
 _FAST_FAILURE_LIMIT = 3
 
@@ -152,6 +154,70 @@ class _Service:
     cleanup_identity: tuple[int | None, str | None, str] | None = None
     cleanup_drained: bool = False
     cleanup_result: tuple[int | None, float, str | None] | None = None
+    launch_binding: tuple[Path, str, str, object] | None = None
+
+    @staticmethod
+    def _launch_clock(value):
+        keys = {"boot_id", "pidns_inode", "time_ns_inode", "clock_ticks_per_second", "boottime_offset_ns"}
+        if (not isinstance(value, dict) or set(value) != keys
+                or not isinstance(value["boot_id"], str)
+                or not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", value["boot_id"])
+                or type(value["boottime_offset_ns"]) is not int or value["boottime_offset_ns"] != 0
+                or any(type(value[k]) is not int or value[k] <= 0
+                       for k in ("pidns_inode", "time_ns_inode", "clock_ticks_per_second"))):
+            raise OSError("Linux service launch clock unavailable")
+        return dict(value)
+
+    def deliver_launch(self, channel, *, support, instance, attempt, reap_guard):
+        """One original positive observation. It never certifies later group absence."""
+        # Spend the pre-spawn binding even on refusal. A retry needs a new child.
+        with reap_guard:
+            binding, self.launch_binding = self.launch_binding, None
+            process = self.process
+        if (binding is None or binding[:3] != (support, instance, attempt)
+                or process is None or binding[3] is not process):
+            raise OSError("Linux service launch binding missing, changed or already spent")
+        pid = process.pid
+        if (self.spec.name != "pack-host" or type(pid) is not int or pid <= 1
+                or not support.is_absolute() or support.resolve(strict=True) != support
+                or not support.is_dir()
+                or any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{32}", v)
+                       for v in (instance, attempt))):
+            raise OSError("Linux service launch lacks an owner or attempt")
+        before = self._launch_clock(process_binding.observation_clock())
+        identity = process_binding.identity(pid)
+        try:
+            with process_binding.retain_child(process, reap_guard=reap_guard, expected=identity) as held:
+                sample = process_binding.census(include_topology=True)
+                row = sample.topology.get(pid)
+                if (not isinstance(row, dict) or type(row.get("start_ticks")) is not int
+                        or row["start_ticks"] < 0):
+                    raise OSError("Linux service launch lacks live topology")
+                scope = {"boot_id": before["boot_id"], "pidns_inode": before["pidns_inode"]}
+                birth = platform.linux_birth_id(str(row["start_ticks"]), **scope)
+                leader = {"pid": pid, "parent_pid": os.getpid(), "process_group": pid, "session_id": pid}
+                expected = {**leader, "birth_id": birth, "uid": os.geteuid()}
+                # Other rows may be unknown. Only this live, retained leader is
+                # attested here. Group coverage still needs a separate census.
+                if (sample.status not in ("complete", "partial") or pid in sample.unknown
+                        or pid in sample.exited or pid in sample.unverified_parents
+                        or sample.topology_scope != scope or self._launch_clock(sample.topology_clock) != before
+                        or row != {**leader, "kind": "live", "start_ticks": row["start_ticks"]}
+                        or identity != expected or sample.live.get(pid) != expected
+                        or process_binding.identity(pid) != expected):
+                    raise OSError("Linux service launch identity or private session changed")
+                held.verify(expected)
+                if (self.process is not process or platform.tree_exited(process)
+                        or self._launch_clock(process_binding.observation_clock()) != before):
+                    raise OSError("Linux service launch lost custody or clock")
+                receipt = {"version": 1, "service_name": self.spec.name, "support_root": str(support),
+                           "runtime_instance_id": instance, "runtime_service_launch_id": attempt,
+                           "pid": pid, "process_birth_id": birth, "clock": before, "pgid": pid, "sid": pid}
+                payload = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("ascii")
+                if len(payload) > 16384 or channel.send(payload) != len(payload):
+                    raise OSError("Linux service launch packet could not be delivered")
+        except process_binding.ProcessBindingError as exc:
+            raise OSError("Linux service launch lacks retained child authority") from exc
 
 
 class ServiceSupervisor:
@@ -222,7 +288,7 @@ class ServiceSupervisor:
         self._record_service_cleanup(item.spec.name, *identity)
         self._update(item, cleanup_identity=None, cleanup_drained=False, cleanup_result=None)
 
-    def _environment(self, spec, *, launch_id=None):
+    def _environment(self, spec, *, launch_id=None, launch_fd=None):
         env = {k: v for k, v in os.environ.items() if k.upper() not in _RESERVED_ENV
             and not k.upper().startswith("ASTRID_RUNTIME_CUSTODY_")}
         scripts = str(Path(self.config.python).parent)
@@ -230,7 +296,9 @@ class ServiceSupervisor:
         env["VIRTUAL_ENV"] = str(Path(scripts).parent)
         env.update({k: self.values.get(v, v) for k, v in spec.env.items()})
         env["ASTRID_RUNTIME_SERVICE_NAME"] = spec.name
-        if sys.platform == "win32" and launch_id is not None:
+        if sys.platform == "linux" and launch_fd is not None:
+            env[_LAUNCH_FD] = str(launch_fd)
+        if launch_id is not None and (sys.platform == "win32" or launch_fd is not None):
             env["ASTRID_RUNTIME_SERVICE_LAUNCH_ID"] = launch_id
         if sys.platform == "win32" and "HOME" not in env and env.get("USERPROFILE"):
             env["HOME"] = env["USERPROFILE"]
@@ -262,10 +330,27 @@ class ServiceSupervisor:
         if self._stop.is_set():
             return None, 0.0, "stopped"
         argv = [self.values.get(arg, arg) for arg in spec.argv]
-        launch_id = uuid.uuid4().hex if sys.platform == "win32" else None
-        process = platform.spawn_tree(argv, hidden=True, cwd=self.config.source_checkout,
-            env=self._environment(spec, launch_id=launch_id),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, close_fds=True)
+        linux_host = sys.platform == "linux" and spec.name == "pack-host"
+        launch_id = uuid.uuid4().hex if sys.platform == "win32" or linux_host else None
+        sender = receiver = binding = None
+        if linux_host:
+            instance = getattr(self, "runtime_instance_id", None)
+            if not isinstance(instance, str) or not re.fullmatch("[0-9a-f]{32}", instance):
+                raise OSError("Linux service launch requires the Runtime instance")
+            binding = (self.support, instance, launch_id)
+            sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            process = platform.spawn_tree(argv, hidden=True, cwd=self.config.source_checkout,
+                env=self._environment(spec, launch_id=launch_id, launch_fd=receiver.fileno() if receiver else None),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, close_fds=True,
+                **({"linux_service_channel": receiver} if receiver else {}))
+        except BaseException:
+            if sender is not None:
+                sender.close()
+            raise
+        finally:
+            if receiver is not None:
+                receiver.close()
         process_identity = None
         if sys.platform == "win32":
             try:
@@ -274,13 +359,17 @@ class ServiceSupervisor:
                     process_identity = (process.pid, observed["birth_id"], launch_id)
             except OSError:
                 pass
-        self._update(item, process=process)
+        self._update(item, process=process, launch_binding=(*binding, process) if binding else None)
         if sys.platform == "win32":
             self._update(item, cleanup_identity=process_identity or (None, None, launch_id))
         if process_identity is not None:
             self._update(item, cleanup_identity=process_identity)
         reader = None
         try:
+            if sender is not None:
+                with sender:
+                    item.deliver_launch(sender, support=self.support,
+                        instance=self.runtime_instance_id, attempt=launch_id, reap_guard=self._lock)
             log_errors = threading.Event()
             reader = threading.Thread(target=self._pipe_log, args=(process.stdout, log, log_errors), name="log-" + spec.name, daemon=True)
             started, running_since, reason = time.monotonic(), None, None

@@ -775,7 +775,7 @@ def _resume_process(pid):
         kernel.CloseHandle(snapshot)
 
 
-def spawn_tree(argv, *, detached=False, hidden=False, **kwargs):
+def spawn_tree(argv, *, detached=False, hidden=False, linux_service_channel=None, **kwargs):
     """Spawn a session/Job, assigning Windows children before their first instruction.
 
     Detached Windows daemons and retained Workers inherit their Job handles,
@@ -783,6 +783,14 @@ def spawn_tree(argv, *, detached=False, hidden=False, **kwargs):
     """
     if kwargs.get("stdin") is None:
         kwargs["stdin"] = subprocess.DEVNULL
+    if linux_service_channel is not None:
+        import socket
+        if (sys.platform != "linux" or kwargs.get("pass_fds") or linux_service_channel.fileno() <= 2
+                or not kwargs.get("close_fds", True) or not kwargs.get("start_new_session", True)):
+            raise ValueError("Linux service launch requires a private session and descriptor")
+        # Enable sender credentials before the owner can enqueue the one packet.
+        linux_service_channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        kwargs["pass_fds"] = (linux_service_channel.fileno(),)
     if sys.platform != "win32":
         kwargs.setdefault("start_new_session", True)
         return subprocess.Popen(argv, **kwargs)
