@@ -24,6 +24,12 @@ from .cas import IO_CHUNK_BYTES
 from .store import PACK_ID_RE, PACK_DIGEST_RE, pack_asset_path
 
 REPLY_PIECE_BYTES = 64 * 1024
+# A started /v1/objects body waits at most this long for the reader to make
+# progress (per send, never for the whole transfer). It must outlive the
+# door idle timeout (60 s): media readers pause while buffered. It must
+# stay finite: a reader that never resumes is cut off, releasing the
+# handler thread, the socket and the CAS stream.
+OBJECT_STALL_TIMEOUT_SECONDS = 300.0
 
 
 PROJECT_ID_TEXT = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
@@ -222,9 +228,22 @@ class _ReplyWriter:
     propagates unchanged.
     """
 
+    @staticmethod
+    def _checked_timeout(timeout):
+        value = float(timeout)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("reply timeout must be a finite positive number of seconds")
+        return value
+
     def __init__(self, sock, timeout):
         self._sock = sock
-        self._timeout = timeout or 30
+        self._timeout = self._checked_timeout(timeout or 30)
+
+    def set_timeout(self, timeout):
+        """Set the per-progress write timeout; return the previous value."""
+        previous = self._timeout
+        self._timeout = self._checked_timeout(timeout)
+        return previous
 
     def write(self, data):
         view = memoryview(data)
@@ -600,13 +619,30 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             if self.command != "HEAD":
                 stream.seek(start)
                 remaining = length
-                while remaining:
-                    chunk = stream.read(min(remaining, IO_CHUNK_BYTES))
-                    if not chunk:
-                        self.close_connection = True
-                        return
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
+                # A started file response must outlive the idle timeout: media
+                # readers pause while buffered, longer than the idle bound.
+                # The wait is still bounded per send/progress by the stall
+                # timeout, on both the socket and the reply writer, so a
+                # reader that never resumes is cut off and the handler
+                # thread, socket and stream are released. The idle timeout
+                # returns for the next request on a kept-alive socket.
+                stall_timeout = OBJECT_STALL_TIMEOUT_SECONDS
+                previous_timeout = self.connection.gettimeout()
+                set_timeout = getattr(self.wfile, "set_timeout", None)
+                previous_reply_timeout = set_timeout(stall_timeout) if callable(set_timeout) else None
+                self.connection.settimeout(stall_timeout)
+                try:
+                    while remaining:
+                        chunk = stream.read(min(remaining, IO_CHUNK_BYTES))
+                        if not chunk:
+                            self.close_connection = True
+                            return
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+                finally:
+                    self.connection.settimeout(previous_timeout)
+                    if callable(set_timeout) and previous_reply_timeout is not None:
+                        set_timeout(previous_reply_timeout)
         finally:
             stream.close()
 

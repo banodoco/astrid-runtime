@@ -446,6 +446,10 @@ class _CountingWriter:
             self.count += len(data)
         return written
 
+    def set_timeout(self, timeout):
+        setter = getattr(self.raw, "set_timeout", None)
+        return setter(timeout) if setter is not None else None
+
     def flush(self):
         return self.raw.flush()
 
