@@ -14,9 +14,9 @@ import time
 
 import pytest
 
-from runtime_protocol import upgrade, v33_manifest
+from runtime_protocol import platform, upgrade, v33_manifest
 from runtime_protocol.errors import ValidationError
-from runtime_protocol.store import RealmStore
+from runtime_protocol.store import RealmStore, _realm_snapshot_directory
 
 PREFIXES = ("astrid-runtime-realm-preflight-", "astrid-upgrade-observation-")
 STALE_AGE_SECONDS = 7200
@@ -122,3 +122,101 @@ def test_inspect_realm_schema_sweeps_stale_leftovers_and_keeps_fresh(systmp, rea
     assert _leftovers(systmp) == sorted(
         [d.name for d in seeded[1]] + [seeded[3].name]
     )
+
+
+def _age(directory, age_seconds=STALE_AGE_SECONDS):
+    when = time.time() - age_seconds
+    os.utime(directory, (when, when))
+
+
+def _seed_dir_with_lock(systmp, name, *, held):
+    directory = systmp / name
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "realm.sqlite3").write_bytes(b"stale-copy-bytes")
+    lock_path = directory / ".in-use"
+    lock_path.write_bytes(b"")
+    descriptor = os.open(lock_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+    if held:
+        platform.lock_file(descriptor, blocking=False)
+    _age(directory)
+    return directory, descriptor
+
+
+def _release(descriptor):
+    try:
+        platform.unlock_file(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
+def test_sweep_keeps_stale_dir_whose_lock_is_held(systmp, realm_root):
+    directory, descriptor = _seed_dir_with_lock(
+        systmp, f"{PREFIXES[0]}held", held=True)
+    try:
+        report = RealmStore.inspect_realm(realm_root)
+        assert report["ok"]
+        assert directory.exists()
+    finally:
+        _release(descriptor)
+
+
+def test_sweep_keeps_stale_observation_dir_whose_lock_is_held(systmp, realm_root):
+    directory, descriptor = _seed_dir_with_lock(
+        systmp, f"{PREFIXES[1]}held", held=True)
+    try:
+        result = upgrade.inspect_realm_schema(realm_root)
+        assert result["version"] == 33
+        assert directory.exists()
+    finally:
+        _release(descriptor)
+
+
+def test_sweep_removes_stale_unlocked_dir_with_lock_file(systmp, realm_root):
+    directory, descriptor = _seed_dir_with_lock(
+        systmp, f"{PREFIXES[0]}unlocked", held=False)
+    try:
+        report = RealmStore.inspect_realm(realm_root)
+        assert report["ok"]
+        assert not directory.exists()
+    finally:
+        os.close(descriptor)
+
+
+def test_sweep_skips_symlink_entry(systmp, realm_root):
+    target = systmp / "real-target"
+    target.mkdir()
+    (target / "keep.txt").write_bytes(b"keep")
+    link = systmp / f"{PREFIXES[0]}link"
+    link.symlink_to(target, target_is_directory=True)
+    when = time.time() - STALE_AGE_SECONDS
+    os.utime(link, (when, when), follow_symlinks=False)
+    report = RealmStore.inspect_realm(realm_root)
+    assert report["ok"]
+    assert link.is_symlink()
+    assert (target / "keep.txt").is_file()
+
+
+def test_sweep_skips_dir_whose_lock_file_is_a_symlink(systmp, realm_root):
+    target = systmp / "lock-target"
+    target.write_bytes(b"keep")
+    directory = systmp / f"{PREFIXES[0]}locklink"
+    directory.mkdir()
+    (directory / "realm.sqlite3").write_bytes(b"stale-copy-bytes")
+    (directory / ".in-use").symlink_to(target)
+    _age(directory)
+    report = RealmStore.inspect_realm(realm_root)
+    assert report["ok"]
+    assert directory.exists()
+    assert target.is_file()
+
+
+def test_live_snapshot_dir_survives_sweep_when_aged(systmp, realm_root):
+    with _realm_snapshot_directory(f"{PREFIXES[0]}live-") as live:
+        (live / "realm.sqlite3").write_bytes(b"live-copy-bytes")
+        _age(live)
+        report = RealmStore.inspect_realm(realm_root)
+        assert report["ok"]
+        assert live.exists()
+    assert not live.exists()
