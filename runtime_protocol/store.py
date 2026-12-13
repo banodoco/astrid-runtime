@@ -56,6 +56,9 @@ REALM_SNAPSHOT_TEMP_PREFIXES = (
 # lock, never by age alone -- a long deep inspection holds its copy for
 # far longer than any directory mtime stays fresh.
 REALM_SNAPSHOT_STALE_SECONDS = 5 * 60
+# Named by the storage refusal: the Agent command that lists failed/cancelled
+# attempt scratch and removes it only with --yes (banodoco/astrid-dev#1475).
+FAILED_ATTEMPT_RECLAIM_COMMAND = "astrid dev reclaim-attempts"
 REALM_SNAPSHOT_LOCK_NAME = ".in-use"
 
 
@@ -3559,13 +3562,26 @@ class RealmStore:
                         waiting_reason = "capability_unavailable"
                 storage_preflight = self.storage_preflight(capability, storage_estimate=storage_estimate)
                 if not storage_preflight["ok"]:
-                    raise ConflictError(
+                    message = (
                         f"task admission refused: needs {storage_preflight['required_bytes'] / 1e9:.2f} GB "
                         f"plus {storage_preflight['floor_bytes'] / 1e9:.2f} GB free-space reserve; "
                         f"{storage_preflight['available_bytes'] / 1e9:.2f} GB free. "
-                        "Free disk space and try again.",
-                        details=storage_preflight,
+                        "Free disk space and try again."
                     )
+                    # The Agent command that lists, and with --yes removes,
+                    # scratch kept by failed or cancelled attempts. The Runtime
+                    # does not inspect or delete that scratch itself.
+                    details = dict(storage_preflight)
+                    if self.conn.execute(
+                        "SELECT 1 FROM tasks WHERE status IN ('failed','cancelled') LIMIT 1"
+                    ).fetchone():
+                        details["reclaim_command"] = FAILED_ATTEMPT_RECLAIM_COMMAND
+                        message += (
+                            " Earlier failed or cancelled tasks may have left attempt scratch: "
+                            f"`{FAILED_ATTEMPT_RECLAIM_COMMAND}` lists it and "
+                            f"`{FAILED_ATTEMPT_RECLAIM_COMMAND} --yes` removes it."
+                        )
+                    raise ConflictError(message, details=details)
                 if predecessors:
                     self._validate_continuation_predecessors(predecessors, project_id)
                     waiting_reason = "waiting_for_dependencies"
