@@ -84,7 +84,16 @@ def _same_store_version(before, after, *, allow_checkpoint=False):
     for index, (old, new) in enumerate(zip(before[3], after[3])):
         if old is None or new is None:
             if old is not new:
-                return False
+                # A DB-only fresh copy lazily gains WAL/SHM sidecars on
+                # first access, and the baseline sample stats the files
+                # before its own data_version pragma creates them. An
+                # empty WAL (or any SHM, whose size never counts) appearing
+                # with unchanged counters cannot hide a committed write.
+                if not (allow_checkpoint and old is None and index in (1, 2)
+                        and new[-2] in (0, after[4])
+                        and (sys.platform == "win32" or not new[-1] & 0o022)
+                        and (index == 2 or new[2] == 0)):
+                    return False
             continue
         # Device/inode and owner/mode remain trust boundaries. SQLite may
         # rewrite DB bytes while checkpointing, and WAL can be reset in place.
