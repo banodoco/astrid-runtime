@@ -224,6 +224,9 @@ def test_launch_failure_closes_both_endpoints_and_stops_original_child(tmp_path,
     monkeypatch.setattr(platform, "spawn_tree", spawn)
     monkeypatch.setattr(platform, "stop_tree", stop)
     monkeypatch.setattr(process_binding, "observation_clock", lambda: None)
+    # The fake child's pid is not a real process; on Darwin the native observer refuses
+    # an unknown pid before the clock is read, so pin the observation the Linux path sees.
+    monkeypatch.setattr(platform, "process_identity", lambda *_a, **_k: None)
     item = supervisor._services[0]
     with pytest.raises(OSError, match="clock unavailable"):
         supervisor._attempt(item, io.StringIO())
