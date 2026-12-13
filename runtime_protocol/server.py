@@ -249,7 +249,7 @@ class _ReplyWriter:
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError("reply write timed out") from cause
-        select.select([], [self._sock], [], left)
+        select.select([], [self._sock], [], None if math.isinf(left) else left)
 
     closed = False
 
@@ -600,13 +600,30 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             if self.command != "HEAD":
                 stream.seek(start)
                 remaining = length
-                while remaining:
-                    chunk = stream.read(min(remaining, IO_CHUNK_BYTES))
-                    if not chunk:
-                        self.close_connection = True
-                        return
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
+                # A started file response must outlive the idle timeout: media
+                # readers pause while buffered, longer than the idle bound. Wait
+                # for the reader; a gone peer still fails the send. The idle
+                # timeout returns for the next request on a kept-alive socket.
+                previous_timeout = self.connection.gettimeout()
+                reply_writer = self.wfile
+                while hasattr(reply_writer, "raw"):
+                    reply_writer = reply_writer.raw
+                reply_timeout = reply_writer._timeout if isinstance(reply_writer, _ReplyWriter) else None
+                self.connection.settimeout(None)
+                if isinstance(reply_writer, _ReplyWriter):
+                    reply_writer._timeout = math.inf
+                try:
+                    while remaining:
+                        chunk = stream.read(min(remaining, IO_CHUNK_BYTES))
+                        if not chunk:
+                            self.close_connection = True
+                            return
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+                finally:
+                    self.connection.settimeout(previous_timeout)
+                    if isinstance(reply_writer, _ReplyWriter):
+                        reply_writer._timeout = reply_timeout
         finally:
             stream.close()
 
