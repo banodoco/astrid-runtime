@@ -948,7 +948,7 @@ class ServiceSupervisor:
         """
         from . import darwin_process_binding as darwin
         try:
-            row = darwin.read_process_info(expected["pid"])
+            row = darwin.read_process_info(expected["pid"], include_exit=True)
         except OSError:
             return True
         if row is None or row["status"] not in {1, 2, 3, 4}:

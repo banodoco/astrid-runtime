@@ -83,12 +83,20 @@ def _row(pid, parent_pid):
             "status": 1, "start_sec": 100, "start_usec": 5}
 
 
+def _observed(row, include_exit):
+    """What the real reader returns: `status` only when include_exit is requested."""
+    observed = dict(row)
+    if not include_exit:
+        observed.pop("status", None)
+    return observed
+
+
 def _sweep(monkeypatch, *, kill):
     supervisor = object.__new__(services.ServiceSupervisor)
     helper = _row(4242, 100)
     monkeypatch.setattr(darwin, "_darwin_process_records", lambda: [_row(100, 1), helper])
     monkeypatch.setattr(darwin, "read_process_info",
-                        lambda pid: dict(helper) if pid == 4242 else None)
+                        lambda pid, include_exit=False: _observed(helper, include_exit) if pid == 4242 else None)
     monkeypatch.setattr(darwin, "kill_observed", kill)
     clock = {"now": 0.0}
 
@@ -130,7 +138,7 @@ def test_darwin_sweep_returns_only_after_the_target_is_gone(monkeypatch):
 
     supervisor, helper = _sweep(monkeypatch, kill=kill)
     monkeypatch.setattr(darwin, "read_process_info",
-                        lambda pid: None if state["killed"] else dict(helper))
+                        lambda pid, include_exit=False: None if state["killed"] else _observed(helper, include_exit))
     assert supervisor._cover_darwin_descendants(SimpleNamespace(pid=100)) is None
 
 
@@ -143,3 +151,13 @@ def test_darwin_sweep_fails_closed_when_the_census_cannot_be_listed(monkeypatch)
     monkeypatch.setattr(darwin, "_darwin_process_records", unavailable)
     with pytest.raises(RuntimeError, match="census unavailable"):
         supervisor._cover_darwin_descendants(SimpleNamespace(pid=100))
+
+
+def test_a_zombie_descendant_counts_as_gone_and_is_not_signalled(monkeypatch):
+    killed = []
+    supervisor, helper = _sweep(monkeypatch, kill=lambda pid, expected: killed.append(pid))
+    zombie = dict(helper, status=5)
+    monkeypatch.setattr(darwin, "read_process_info",
+                        lambda pid, include_exit=False: _observed(zombie, include_exit))
+    assert supervisor._cover_darwin_descendants(SimpleNamespace(pid=100)) is None
+    assert killed == []
