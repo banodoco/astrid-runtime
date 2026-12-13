@@ -603,6 +603,12 @@ def process_birth_matches(expected: str, actual: str) -> bool | None:
 
     if not expected or not actual:
         return None
+    # The bootstrap synthetic fallback carries no OS birth evidence and a real
+    # boundary never emits it, so it matches only an identical synthetic
+    # string; against a real observation it is a different birth, as on
+    # non-Linux platforms where plain string comparison already decides this.
+    if expected.startswith("synthetic:") or actual.startswith("synthetic:"):
+        return expected == actual
     left, right = linux_birth(expected), linux_birth(actual)
     linux_like = lambda value: value.startswith("proc-start-ticks:") or bool(re.match(r"^[0-9a-fA-F-]{36}:", value))
     if left is None or right is None:
