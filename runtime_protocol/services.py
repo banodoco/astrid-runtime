@@ -163,11 +163,70 @@ class ServiceSupervisor:
         self.values = {"{python}": config.python, "{source_checkout}": str(config.source_checkout),
             "{support_root}": str(support_root), "{realm_root}": str(realm_root),
             "{realm_id}": str(realm_id), "{runtime_endpoint}": str(runtime_endpoint)}
+        self._refuse_foreign_support_root()
         self.initial_backoff, self.max_backoff, self.stable_seconds = initial_backoff, max_backoff, stable_seconds
         self.grace = grace
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._services = [_Service(spec) for spec in config.services]
+
+    def _refuse_foreign_support_root(self):
+        """Never start services that are bound to another workspace's data.
+
+        A declaration may hard-code its install's data root. Started by a Runtime
+        with a different ``--data-root`` it would run that install's services (and
+        replace the ones the other Runtime supervises), so refuse it.
+        """
+        def same(value, expected, name, label):
+            # The child receives the value literally: whole values are substituted
+            # before this check, embedded text is not. A relative or `~` value is
+            # resolved against the child's working directory, not this Runtime's.
+            if not Path(value).is_absolute():
+                raise ValidationError(
+                    f"Service {name!r} is declared for another workspace ({label}={value}); it is not an "
+                    "absolute path, so the child resolves it against its own working directory "
+                    f"{self.config.source_checkout} and not this Runtime's data root. Declare services with "
+                    "placeholders or generate the declaration for this data root.")
+            declared = os.path.normcase(os.path.realpath(value))
+            for root in expected:
+                if declared == os.path.normcase(os.path.realpath(str(root))):
+                    return True
+                # On a case-insensitive filesystem realpath and normcase may leave
+                # two spellings of one directory different (macOS does), so when
+                # both exist compare the entries themselves. A symlink to another
+                # folder is still a different entry and is refused.
+                try:
+                    if os.path.samefile(value, root):
+                        return True
+                except OSError:
+                    continue
+            return False
+
+        data_root = self.support.parent
+        for spec in self.config.services:
+            for key, roots in (("ASTRID_RUNTIME_DATA_ROOT", (data_root, Path(self.values["{realm_root}"]))),
+                               ("ASTRID_SUPPORT_ROOT", (self.support, data_root))):
+                if key in spec.env and not same(self._substitute(spec.env[key]), roots, spec.name, key):
+                    raise ValidationError(
+                        f"Service {spec.name!r} is declared for another workspace ({key}={spec.env[key]}); "
+                        f"this Runtime's data root is {data_root}. Declare services with placeholders "
+                        "or generate the declaration for this data root.")
+            for index, arg in enumerate(spec.argv):
+                if arg == "--support-root" and index + 1 < len(spec.argv) and not same(
+                        self._substitute(spec.argv[index + 1]), (self.support,), spec.name, "--support-root"):
+                    raise ValidationError(
+                        f"Service {spec.name!r} is declared for another workspace (--support-root "
+                        f"{spec.argv[index + 1]}); this Runtime's support root is {self.support}.")
+                if arg.startswith("--support-root="):
+                    # The child receives this one argument as written: only whole
+                    # argv elements are substituted, so judge the text after "=".
+                    if not same(arg.split("=", 1)[1], (self.support,), spec.name, "--support-root"):
+                        raise ValidationError(
+                            f"Service {spec.name!r} is declared for another workspace ({arg}); "
+                            f"this Runtime's support root is {self.support}.")
+
+    def _substitute(self, value):
+        return self.values.get(value, value)
 
     def snapshot(self):
         with self._lock:
@@ -228,7 +287,7 @@ class ServiceSupervisor:
         scripts = str(Path(self.config.python).parent)
         env["PATH"] = scripts + os.pathsep + env.get("PATH", "")
         env["VIRTUAL_ENV"] = str(Path(scripts).parent)
-        env.update({k: self.values.get(v, v) for k, v in spec.env.items()})
+        env.update({k: self._substitute(v) for k, v in spec.env.items()})
         env["ASTRID_RUNTIME_SERVICE_NAME"] = spec.name
         if sys.platform == "win32" and launch_id is not None:
             env["ASTRID_RUNTIME_SERVICE_LAUNCH_ID"] = launch_id
@@ -261,7 +320,7 @@ class ServiceSupervisor:
         self._remove_ready(spec)
         if self._stop.is_set():
             return None, 0.0, "stopped"
-        argv = [self.values.get(arg, arg) for arg in spec.argv]
+        argv = [self._substitute(arg) for arg in spec.argv]
         launch_id = uuid.uuid4().hex if sys.platform == "win32" else None
         process = platform.spawn_tree(argv, hidden=True, cwd=self.config.source_checkout,
             env=self._environment(spec, launch_id=launch_id),
