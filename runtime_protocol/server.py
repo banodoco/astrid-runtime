@@ -1728,6 +1728,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         timing = token = None
         dispatch_started_ns = time.monotonic_ns()
         store_lock_wait_ns = 0
+        store_lock_held_ns = 0
         wire_started = False
         if self._is_timeline_commit():
             from .timeline_commit_execution import start_commit_timing
@@ -1779,8 +1780,12 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                     self._prefetch_body()
                     lock_started_ns = time.monotonic_ns()
                     with self.runtime.store._mutex:
-                        store_lock_wait_ns = max(0, time.monotonic_ns() - lock_started_ns)
-                        self._route()
+                        lock_acquired_ns = time.monotonic_ns()
+                        store_lock_wait_ns = max(0, lock_acquired_ns - lock_started_ns)
+                        try:
+                            self._route()
+                        finally:
+                            store_lock_held_ns = max(0, time.monotonic_ns() - lock_acquired_ns)
             finally:
                 self._defer_response = False
             if self._pending_response is not None:
@@ -1831,9 +1836,9 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 from .timeline_commit_execution import finish_commit_timing
                 finish_commit_timing(timing, token)
             elapsed_ns = max(0, time.monotonic_ns() - dispatch_started_ns)
-            self._log_slow_request(elapsed_ns, store_lock_wait_ns)
+            self._log_slow_request(elapsed_ns, store_lock_wait_ns, store_lock_held_ns)
 
-    def _log_slow_request(self, elapsed_ns, store_lock_wait_ns):
+    def _log_slow_request(self, elapsed_ns, store_lock_wait_ns, store_lock_held_ns=0):
         """Emit bounded timing diagnostics without affecting request handling."""
         try:
             if store_lock_wait_ns <= _REQUEST_SLOW_THRESHOLD_NS and elapsed_ns <= _REQUEST_SLOW_THRESHOLD_NS:
@@ -1846,6 +1851,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 "path": request_path,
                 "total_ms": min(_REQUEST_LOG_MAX_MS, int(round(elapsed_ns / 1_000_000))),
                 "store_lock_wait_ms": min(_REQUEST_LOG_MAX_MS, int(round(store_lock_wait_ns / 1_000_000))),
+                "store_lock_held_ms": min(_REQUEST_LOG_MAX_MS, int(round(store_lock_held_ns / 1_000_000))),
             }
             if isinstance(public_id, str):
                 record["request_id_sha256"] = hashlib.sha256(public_id.encode("utf-8", "replace")).hexdigest()
