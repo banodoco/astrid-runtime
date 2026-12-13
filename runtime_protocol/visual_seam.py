@@ -311,7 +311,10 @@ def normalize_closure(parent, shots, internal, *, timeline_id, materialize=False
             clip["hold"] = duration * effective_speed
             clip.pop("duration_ms", None)
             clip.pop("duration", None)
-        applied_source_offset = 0 if is_audio else source_offset
+        # Occurrence source_offset moves the child source window for picture and
+        # linked audio alike (Plan 136 audio rule 1); occurrence speed stays
+        # picture-only (projected_speed above).
+        applied_source_offset = source_offset
         if "from" in clip or "from_ms" in clip or applied_source_offset:
             clip["from"] = seconds(raw, "from") + applied_source_offset
             clip.pop("from_ms", None)
