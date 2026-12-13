@@ -2088,7 +2088,8 @@ class TimelineCommitStore:
             row = self.conn.execute("SELECT project_id FROM project_shots WHERE id=?", (image["shot_id"],)).fetchone()
             if row is not None:
                 if row["project_id"] != project:
-                    reject("destination_occupied")
+                    reject("destination_occupied",
+                           f"destination_occupied: conflicting shot id: {image['shot_id']}")
                 occupied.add(image["shot_id"])
         allocations = self._materializations(context, prepared, inputs)
         if not writes and not claims:
@@ -2099,7 +2100,8 @@ class TimelineCommitStore:
         for shot in fresh:
             for row in self.conn.execute("SELECT project_id FROM shot_revisions WHERE shot_id=?", (shot,)):
                 if row["project_id"] != project:
-                    reject("destination_occupied")
+                    reject("destination_occupied",
+                           f"destination_occupied: conflicting shot id: {shot}")
                 occupied.add(shot)
         heads = {shot: self.conn.execute("SELECT revision_id FROM shot_revision_heads WHERE shot_id=? AND project_id=?",
                                         (shot, project)).fetchone() for shot in occupied}
@@ -2122,7 +2124,8 @@ class TimelineCommitStore:
             requested = [p for c in command_leaves(context["request"]["commands"])
                          if c["op"] == "timeline.inverse" for p in c["args"]["publications"]]
             if requested != prepared["records"]["undo_of"]:
-                reject("destination_occupied")
+                reject("destination_occupied",
+                       "destination_occupied: conflicting shot id(s): " + ", ".join(sorted(occupied)))
 
             def edges(value):
                 return {o["occurrence_id"]: (o["shot_id"], o["shot_revision_id"])
@@ -2175,7 +2178,9 @@ class TimelineCommitStore:
                             authorized.add(shot)
                 cursor = previous
             if occupied or remaining:
-                reject("destination_occupied")
+                reject("destination_occupied",
+                       ("destination_occupied: conflicting shot id(s): " + ", ".join(sorted(occupied))
+                        if occupied else "destination_occupied"))
         destinations, fresh_items = {}, set()
         old_items = {s["shot_id"]: {i.get("item_id", i.get("id")) for i in s["payload"].get("items", [])}
                      for s in current["shot_revisions"]}
@@ -2244,7 +2249,8 @@ class TimelineCommitStore:
                 shot = root_identity(ref)[1]
                 if (self.conn.execute("SELECT 1 FROM project_shots WHERE id=?", (shot,)).fetchone()
                         or self.conn.execute("SELECT 1 FROM shot_revisions WHERE shot_id=?", (shot,)).fetchone()):
-                    reject("destination_occupied")
+                    reject("destination_occupied",
+                           f"destination_occupied: conflicting shot id: {shot}")
             elif kind == "item":
                 if (self.conn.execute("SELECT 1 FROM shot_items WHERE id=?", (ref,)).fetchone()
                         or self.conn.execute("SELECT 1 FROM shot_revisions s, json_each(s.payload_json, '$.items') i "
