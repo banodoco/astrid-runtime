@@ -22,6 +22,17 @@ from tests.test_darwin_service_launch import launch
 pytestmark = pytest.mark.darwin_native
 
 
+
+def peer_python():
+    """The interpreter a supervised host peer runs as on Darwin.
+
+    A python.org framework bin/python is a launcher that may re-exec the real
+    interpreter in place, which invalidates the task port retained right after
+    spawn; the real binary is what round-2 hosted macOS proof ran (58 passed).
+    """
+    app = Path(sys.base_prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+    return str(app) if app.exists() else sys.executable
+
 def test_retried_drain_removes_the_readiness_marker(tmp_path):
     supervisor, owner = launch(tmp_path, "delayed")
     supervisor.grace = 0.2
@@ -80,7 +91,7 @@ while True:
 
 
 def _launch_escaped(root):
-    spec = services.ServiceSpec("pack-host", (sys.executable, "-I", "-c", ESCAPED_PEER,
+    spec = services.ServiceSpec("pack-host", (peer_python(), "-I", "-c", ESCAPED_PEER,
         str(root), "a" * 32), "always", ready_file="ready", ready_timeout=5)
     config = services.ServiceConfiguration((spec,), sys.executable, Path(__file__).resolve().parents[1])
     supervisor = services.ServiceSupervisor(config, support_root=root, realm_root=root, realm_id="realm",
@@ -128,7 +139,7 @@ def test_fresh_instance_refuses_a_live_prior_registration(tmp_path):
             "process_birth_id": identity["birth_id"]}
         (tmp_path / "generic-host.json").write_text(json.dumps(record), encoding="utf-8")
         (tmp_path / "generic-host.json").chmod(0o600)
-        spec = services.ServiceSpec("pack-host", (sys.executable, "-I", "-c", "pass"), "always")
+        spec = services.ServiceSpec("pack-host", (peer_python(), "-I", "-c", "pass"), "always")
         config = services.ServiceConfiguration((spec,), sys.executable, tmp_path)
         supervisor = services.ServiceSupervisor(config, support_root=tmp_path, realm_root=tmp_path,
             realm_id="realm", runtime_endpoint="http://localhost", log_directory=tmp_path, grace=2)

@@ -16,6 +16,17 @@ from runtime_protocol import services
 pytestmark = pytest.mark.darwin_native
 
 
+
+def peer_python():
+    """The interpreter a supervised host peer runs as on Darwin.
+
+    A python.org framework bin/python is a launcher that may re-exec the real
+    interpreter in place, which invalidates the task port retained right after
+    spawn; the real binary is what round-2 hosted macOS proof ran (58 passed).
+    """
+    app = Path(sys.base_prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+    return str(app) if app.exists() else sys.executable
+
 @pytest.fixture
 def child():
     process = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read()"],
@@ -152,7 +163,7 @@ finally:
 
 
 def launch(root, mode, instance="a" * 32):
-    spec = services.ServiceSpec("pack-host", (sys.executable, "-I", "-c", PEER, str(root), instance, mode),
+    spec = services.ServiceSpec("pack-host", (peer_python(), "-I", "-c", PEER, str(root), instance, mode),
         "always", ready_file="ready", ready_timeout=5)
     config = services.ServiceConfiguration((spec,), sys.executable, Path(__file__).resolve().parents[1])
     supervisor = services.ServiceSupervisor(config, support_root=root, realm_root=root, realm_id="realm",
