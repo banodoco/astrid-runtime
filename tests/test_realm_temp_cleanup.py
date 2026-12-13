@@ -8,9 +8,13 @@ keeping fresh ones (possibly in use by a live inspection).
 from __future__ import annotations
 
 import os
+import signal
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import time
+from pathlib import Path
 
 import pytest
 
@@ -210,6 +214,64 @@ def test_sweep_skips_dir_whose_lock_file_is_a_symlink(systmp, realm_root):
     assert report["ok"]
     assert directory.exists()
     assert target.is_file()
+
+
+_HOLDER_SCRIPT = (
+    "import os, sys, time\n"
+    "from runtime_protocol import platform\n"
+    "descriptor = os.open(sys.argv[1], os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0))\n"
+    "platform.lock_file(descriptor)\n"
+    "print('ready', flush=True)\n"
+    "while True:\n"
+    "    time.sleep(3600)\n"
+)
+
+
+def test_sweep_skips_subprocess_locked_dir_until_holder_is_killed(systmp, realm_root):
+    directory = systmp / f"{PREFIXES[0]}subprocess-held"
+    directory.mkdir(parents=True)
+    (directory / "realm.sqlite3").write_bytes(b"stale-copy-bytes")
+    lock_path = directory / ".in-use"
+    lock_path.write_bytes(b"")
+    _age(directory)
+    repo_root = Path(__file__).resolve().parents[1]
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(repo_root) + os.pathsep + os.environ.get("PYTHONPATH", ""),
+    }
+    holder = subprocess.Popen(
+        [sys.executable, "-c", _HOLDER_SCRIPT, str(lock_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(repo_root),
+        env=env,
+    )
+    try:
+        ready = holder.stdout.readline()
+        if ready.strip() != "ready":
+            detail = holder.stderr.read() if holder.poll() is not None else ""
+            raise AssertionError(
+                f"lock holder did not signal ready: rc={holder.poll()} stderr={detail!r}"
+            )
+        assert holder.poll() is None
+        report = RealmStore.inspect_realm(realm_root)
+        assert report["ok"]
+        assert directory.exists()
+        assert lock_path.is_file()
+        holder.kill()
+        holder.wait(timeout=30)
+        if hasattr(signal, "SIGKILL"):
+            assert holder.returncode == -signal.SIGKILL
+        else:
+            assert holder.returncode != 0
+        report = RealmStore.inspect_realm(realm_root)
+        assert report["ok"]
+        assert not directory.exists()
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(timeout=30)
 
 
 def test_live_snapshot_dir_survives_sweep_when_aged(systmp, realm_root):

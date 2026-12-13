@@ -59,15 +59,19 @@ REALM_SNAPSHOT_STALE_SECONDS = 5 * 60
 REALM_SNAPSHOT_LOCK_NAME = ".in-use"
 
 
-def _realm_snapshot_in_use(entry: Path) -> bool:
-    """True when a snapshot copy is locked or cannot be proven unlocked.
+def _probe_snapshot_lock(entry: Path) -> tuple[bool, int | None]:
+    """Probe a snapshot copy's in-use lock without releasing it early.
 
-    A missing lock file means a legacy copy left by code that held no
-    lock, so it is sweepable. A lock file that cannot be opened safely
-    (for example a symlink, opened with O_NOFOLLOW) or whose lock is
-    held by a live holder means the directory must be skipped. The OS
-    releases the lock when a holder process dies, so leftovers from
-    killed inspections stay sweepable.
+    Returns ``(must_skip, descriptor)``. A missing lock file means a
+    legacy copy left by code that held no lock, so it is sweepable
+    with no descriptor. A lock file that cannot be opened safely (for
+    example a symlink, opened with O_NOFOLLOW) or whose lock is held
+    by a live holder means the directory must be skipped. When the
+    lock is free the returned descriptor holds it; the caller keeps
+    it through removal so no holder can take the lock mid-delete,
+    then unlocks and closes it. The OS releases the lock when a
+    holder process dies, so leftovers from killed inspections stay
+    sweepable.
     """
     try:
         descriptor = os.open(
@@ -77,26 +81,25 @@ def _realm_snapshot_in_use(entry: Path) -> bool:
             | getattr(os, "O_NONBLOCK", 0),
         )
     except FileNotFoundError:
-        return False
+        return False, None
     except OSError:
-        return True
+        return True, None
+    transferred = False
     try:
         try:
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                return True
+                return True, None
         except OSError:
-            return True
+            return True, None
         try:
             platform.lock_file(descriptor, blocking=False)
         except (BlockingIOError, OSError):
-            return True
-        try:
-            platform.unlock_file(descriptor)
-        except OSError:
-            pass
-        return False
+            return True, None
+        transferred = True
+        return False, descriptor
     finally:
-        os.close(descriptor)
+        if not transferred:
+            os.close(descriptor)
 
 
 def _remove_stale_realm_snapshot_dirs() -> None:
@@ -120,9 +123,21 @@ def _remove_stale_realm_snapshot_dirs() -> None:
                         continue
                     if entry.stat().st_mtime >= cutoff:
                         continue
-                    if _realm_snapshot_in_use(entry):
+                    must_skip, descriptor = _probe_snapshot_lock(entry)
+                    if must_skip:
                         continue
-                    shutil.rmtree(entry, ignore_errors=True)
+                    try:
+                        shutil.rmtree(entry, ignore_errors=True)
+                    finally:
+                        if descriptor is not None:
+                            try:
+                                platform.unlock_file(descriptor)
+                            except OSError:
+                                pass
+                            finally:
+                                os.close(descriptor)
+                            if entry.exists():
+                                shutil.rmtree(entry, ignore_errors=True)
                 except OSError:
                     continue
     except OSError:
