@@ -258,3 +258,36 @@ def test_storage_estimate_is_bound_to_admission_idempotency(tmp_path):
         assert service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
     finally:
         service.close()
+
+
+def test_space_refusal_names_reclaim_for_failed_attempt_scratch(tmp_path, monkeypatch):
+    monkeypatch.delenv("ASTRID_RUNTIME_FREE_DISK_FLOOR_BYTES", raising=False)
+    RealmStore.initialize(tmp_path / "realm").close()
+    service = RuntimeService(tmp_path / "realm")
+    try:
+        _register_render(service, scratch_bytes=0, output_bytes=0)
+        # Failed-attempt scratch left behind by an earlier render, in the
+        # layout described by the bug: data/attempts/<id>/astrid-attempt-*.
+        scratch = (
+            tmp_path / "realm" / "data" / "attempts" / "failed-task-1"
+            / "astrid-attempt-1" / "scratch.bin"
+        )
+        scratch.parent.mkdir(parents=True)
+        scratch_bytes = 2_900_000_000
+        with scratch.open("wb") as stream:
+            stream.truncate(scratch_bytes)
+        monkeypatch.setattr(
+            "runtime_protocol.store.shutil.disk_usage",
+            lambda _: SimpleNamespace(free=1024**3 - 1),
+        )
+        with pytest.raises(ConflictError) as refused:
+            service.create_task(_admission(
+                key="needs-space",
+                storage_estimate={"scratch_bytes": 0, "output_bytes": 0},
+            ))
+        assert "astrid dev reclaim" in refused.value.message
+        assert f"{scratch_bytes / 1e9:.2f} GB" in refused.value.message
+        assert refused.value.details["reclaimable_bytes"] == scratch_bytes
+        assert refused.value.details["reclaim_command"] == "astrid dev reclaim"
+    finally:
+        service.close()
