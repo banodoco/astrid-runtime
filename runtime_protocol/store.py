@@ -4443,20 +4443,63 @@ class RealmStore:
                 overdue.append(row)
         return overdue
 
+    def _due_temporary_output_rows(self):
+        """Temporary outputs whose retention deadline has passed and are unprotected."""
+        current = datetime.now(timezone.utc)
+        rows = self.conn.execute(
+            "SELECT association_id, version, expires_at, pinned_at, lease_id, lease_expires_at "
+            "FROM managed_output_lifecycle WHERE state='temporary' AND expires_at IS NOT NULL"
+        ).fetchall()
+        due = []
+        for row in rows:
+            if row["pinned_at"]:
+                continue
+            if row["lease_id"] and row["lease_expires_at"]:
+                try:
+                    if datetime.fromisoformat(str(row["lease_expires_at"]).replace("Z", "+00:00")) > current:
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            try:
+                expires = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                continue
+            if expires <= current:
+                due.append(row)
+        return due
+
+    def _sweep_expired_temporary_outputs(self):
+        """Expire due temporary outputs, mirroring the manual expire operation.
+
+        Pinned or actively leased outputs stay temporary; the CAS object is
+        retained and reclaim remains a separate lifecycle transition.
+        """
+        timestamp = now()
+        for row in self._due_temporary_output_rows():
+            self.conn.execute(
+                "UPDATE managed_output_lifecycle SET state='expired', version=version+1, updated_at=? "
+                "WHERE association_id=? AND version=? AND state='temporary'",
+                (timestamp, row["association_id"], int(row["version"])),
+            )
+
     def reap_overdue_leases(self):
         """Apply the claim path's lifetime checks outside a claim.
 
         Reads and the server's poll hook share the claim path's reaper.
         Ordinary expiry revokes worker authority, but is not stop evidence.
+        The same reaper sweeps temporary outputs past their retention.
         """
         with self._mutex:
             verification = self.history_verification_status()
             if verification is not None and verification["state"] != "complete":
                 # Task reads must remain reads while the integrity gate is held.
                 return
-            if self.conn.in_transaction or not self._overdue_lease_rows():
+            if self.conn.in_transaction:
+                return
+            if not self._overdue_lease_rows() and not self._due_temporary_output_rows():
                 return
             with self._transaction():
+                self._sweep_expired_temporary_outputs()
                 self._reap_expired_leases()
 
     def _reap_expired_leases(self):
@@ -6353,6 +6396,17 @@ class RealmStore:
                 generation_id = None
             role = output.get("role") or "output"
             durability = output.get("durability", "durable")
+            retention_seconds = output.get("retention_seconds")
+            output_expires_at = None
+            if retention_seconds is not None:
+                if durability != "temporary":
+                    raise ValidationError("only temporary outputs can carry retention_seconds")
+                if isinstance(retention_seconds, bool) or not isinstance(retention_seconds, int) or retention_seconds <= 0:
+                    raise ValidationError("output retention_seconds must be a positive integer")
+                output_expires_at = (
+                    datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+                    + timedelta(seconds=retention_seconds)
+                ).isoformat(timespec="milliseconds")
             if role == "log" and output_port == "logs" and durability == "durable" and group_key == "default":
                 # Default job-log selectors repeat on every owner retry. Scope
                 # new associations to the fenced attempt without changing the
@@ -6466,8 +6520,8 @@ class RealmStore:
             association_id = existing["association_id"]
             lifecycle_state = "temporary" if durability == "temporary" else "available"
             self.conn.execute(
-                "INSERT OR IGNORE INTO managed_output_lifecycle(association_id, state, version, expires_at, pinned_at, lease_id, lease_owner, lease_expires_at, updated_at, created_at) VALUES (?, ?, 1, NULL, NULL, NULL, NULL, NULL, ?, ?)",
-                (association_id, lifecycle_state, timestamp, timestamp),
+                "INSERT OR IGNORE INTO managed_output_lifecycle(association_id, state, version, expires_at, pinned_at, lease_id, lease_owner, lease_expires_at, updated_at, created_at) VALUES (?, ?, 1, ?, NULL, NULL, NULL, NULL, ?, ?)",
+                (association_id, lifecycle_state, output_expires_at, timestamp, timestamp),
             )
             row = self.conn.execute(
                 self._managed_output_select() +

@@ -9749,7 +9749,7 @@ class RuntimeService:
                 allowed = {
                     "name", "filename", "output_port", "selector", "group_key", "variant_key", "generation_id",
                     "kind", "digest", "media_type", "size", "data_base64", "ordinal", "role",
-                    "is_primary", "duration_seconds", "durability", "producer", "provenance",
+                    "is_primary", "duration_seconds", "durability", "retention_seconds", "producer", "provenance",
                     "regeneration", "coverage",
                 }
                 unknown = sorted(set(output) - allowed)
@@ -9894,6 +9894,12 @@ class RuntimeService:
                     raise ValidationError("output durability is invalid")
                 if durability == "temporary" and is_primary is True:
                     raise ValidationError("primary outputs must be durable")
+                retention_seconds = output.get("retention_seconds")
+                if retention_seconds is not None:
+                    if isinstance(retention_seconds, bool) or not isinstance(retention_seconds, int) or retention_seconds <= 0:
+                        raise ValidationError("output retention_seconds must be a positive integer")
+                    if durability != "temporary":
+                        raise ValidationError("only temporary outputs can carry retention_seconds")
                 producer = output.get("producer", {})
                 provenance = output.get("provenance", {})
                 if not isinstance(producer, dict) or not isinstance(provenance, dict):
@@ -9970,6 +9976,8 @@ class RuntimeService:
                     )] = duration_seconds
                 if durability != "durable":
                     normalized["durability"] = durability
+                if retention_seconds is not None:
+                    normalized["retention_seconds"] = retention_seconds
                 if producer:
                     normalized["producer"] = producer
                 if provenance:
