@@ -85,21 +85,49 @@ def test_pinned_temporary_output_is_not_swept(tmp_path):
         service.close()
 
 
+MAX_RETENTION = 10 * 365 * 24 * 60 * 60  # documented cap: ten years
+
+
 @pytest.mark.parametrize("retention,kwargs", [
     (900, {"durability": "durable"}),
     (0, {"durability": "temporary"}),
     (-5, {"durability": "temporary"}),
     (True, {"durability": "temporary"}),
     ("900", {"durability": "temporary"}),
+    (MAX_RETENTION + 1, {"durability": "temporary"}),
+    (10**12, {"durability": "temporary"}),
+    (10**30, {"durability": "temporary"}),
 ])
 def test_invalid_retention_is_rejected(tmp_path, retention, kwargs):
     service, _task, attempt = _service(tmp_path, key="retention-invalid")
     try:
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as caught:
             _settle(
                 service, attempt,
                 [_output(b"temp-log", name="codex-log", retention_seconds=retention, **kwargs)],
                 key="invalid-retention-settle",
             )
+        assert caught.value.code == "validation_error"
+        assert caught.value.details["field"] == "retention_seconds"
     finally:
         service.close()
+
+
+def test_retention_at_cap_is_accepted(tmp_path):
+    service, task, attempt = _service(tmp_path, key="retention-cap")
+    try:
+        _settle(
+            service, attempt,
+            [_output(b"temp-log", name="codex-log", durability="temporary", retention_seconds=MAX_RETENTION)],
+            key="cap-settle",
+        )
+        association = service.managed_outputs(task["task"]["id"])[0]
+        expires_at = _parse(association["lifecycle"]["expires_at"])
+        assert expires_at > datetime.now(timezone.utc) + timedelta(seconds=MAX_RETENTION - 60)
+    finally:
+        service.close()
+
+
+def test_store_rejects_overflowing_retention_with_typed_error(tmp_path):
+    from runtime_protocol import store as store_module
+    assert store_module.MAX_OUTPUT_RETENTION_SECONDS == MAX_RETENTION

@@ -56,6 +56,9 @@ REALM_SNAPSHOT_TEMP_PREFIXES = (
 # lock, never by age alone -- a long deep inspection holds its copy for
 # far longer than any directory mtime stays fresh.
 REALM_SNAPSHOT_STALE_SECONDS = 5 * 60
+# Upper bound for a temporary output's per-output retention_seconds (ten
+# years). Mirrored as `maximum` in contract/schemas/worker.json.
+MAX_OUTPUT_RETENTION_SECONDS = 10 * 365 * 24 * 60 * 60
 # Named by the storage refusal: the Agent command that lists failed/cancelled
 # attempt scratch and removes it only with --yes (banodoco/astrid-dev#1475).
 FAILED_ATTEMPT_RECLAIM_COMMAND = "astrid dev reclaim-attempts"
@@ -6400,13 +6403,27 @@ class RealmStore:
             output_expires_at = None
             if retention_seconds is not None:
                 if durability != "temporary":
-                    raise ValidationError("only temporary outputs can carry retention_seconds")
-                if isinstance(retention_seconds, bool) or not isinstance(retention_seconds, int) or retention_seconds <= 0:
-                    raise ValidationError("output retention_seconds must be a positive integer")
-                output_expires_at = (
-                    datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
-                    + timedelta(seconds=retention_seconds)
-                ).isoformat(timespec="milliseconds")
+                    raise ValidationError("only temporary outputs can carry retention_seconds", details={"field": "retention_seconds"})
+                if (
+                    isinstance(retention_seconds, bool)
+                    or not isinstance(retention_seconds, int)
+                    or retention_seconds <= 0
+                    or retention_seconds > MAX_OUTPUT_RETENTION_SECONDS
+                ):
+                    raise ValidationError(
+                        f"output retention_seconds must be a positive integer no greater than {MAX_OUTPUT_RETENTION_SECONDS}",
+                        details={"field": "retention_seconds", "maximum": MAX_OUTPUT_RETENTION_SECONDS},
+                    )
+                try:
+                    output_expires_at = (
+                        datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+                        + timedelta(seconds=retention_seconds)
+                    ).isoformat(timespec="milliseconds")
+                except OverflowError as error:
+                    raise ValidationError(
+                        "output retention_seconds puts the retention deadline out of range",
+                        details={"field": "retention_seconds", "maximum": MAX_OUTPUT_RETENTION_SECONDS},
+                    ) from error
             if role == "log" and output_port == "logs" and durability == "durable" and group_key == "default":
                 # Default job-log selectors repeat on every owner retry. Scope
                 # new associations to the fenced attempt without changing the

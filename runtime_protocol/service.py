@@ -6,6 +6,7 @@ from .cas import ContentAddressedStore, StagedObject, DEFAULT_MAX_OBJECT_BYTES, 
 from .canonical_schema import generation_tag_expression
 from .backup import create_backup, restore_backup, structured_export
 from .store import (
+    MAX_OUTPUT_RETENTION_SECONDS,
     GENERATION_INTENT_STORAGE_KEY,
     OBJECT_ID_RE,
     RealmStore,
@@ -9896,10 +9897,18 @@ class RuntimeService:
                     raise ValidationError("primary outputs must be durable")
                 retention_seconds = output.get("retention_seconds")
                 if retention_seconds is not None:
-                    if isinstance(retention_seconds, bool) or not isinstance(retention_seconds, int) or retention_seconds <= 0:
-                        raise ValidationError("output retention_seconds must be a positive integer")
+                    if (
+                        isinstance(retention_seconds, bool)
+                        or not isinstance(retention_seconds, int)
+                        or retention_seconds <= 0
+                        or retention_seconds > MAX_OUTPUT_RETENTION_SECONDS
+                    ):
+                        raise ValidationError(
+                            f"output retention_seconds must be a positive integer no greater than {MAX_OUTPUT_RETENTION_SECONDS}",
+                            details={"field": "retention_seconds", "maximum": MAX_OUTPUT_RETENTION_SECONDS},
+                        )
                     if durability != "temporary":
-                        raise ValidationError("only temporary outputs can carry retention_seconds")
+                        raise ValidationError("only temporary outputs can carry retention_seconds", details={"field": "retention_seconds"})
                 producer = output.get("producer", {})
                 provenance = output.get("provenance", {})
                 if not isinstance(producer, dict) or not isinstance(provenance, dict):
