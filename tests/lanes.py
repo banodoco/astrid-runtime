@@ -136,7 +136,7 @@ def _xfail_reason(name: str, reason: str) -> str:
     return f"[declared-xfail:{name}] {reason}"
 
 
-# Renew at Release 15 freeze per Lead 7067409632.
+# Renewed to 2026-12-19 for Release 17 (Lead ruling, 12 Dec 2026; qualifier REQUEST astrid-dev#2686 7660892493); second-client-core removed: its test passes.
 DECLARED_XFAILS = {
     "runtime-domains-publication": DeclaredXfail(
         "runtime-domains-publication",
@@ -145,7 +145,7 @@ DECLARED_XFAILS = {
         "tests.test_runtime_domains._RetiredTimelinePublication",
         issue="https://github.com/banodoco/astrid-dev/issues/805",
         owner="R14 Lead",
-        expires="2026-12-12",
+        expires="2026-12-19",
     ),
     "runtime-domains-update": DeclaredXfail(
         "runtime-domains-update",
@@ -154,16 +154,7 @@ DECLARED_XFAILS = {
         "tests.test_runtime_domains._RetiredTimelineUpdate",
         issue="https://github.com/banodoco/astrid-dev/issues/805",
         owner="R14 Lead",
-        expires="2026-12-12",
-    ),
-    "second-client-core": DeclaredXfail(
-        "second-client-core",
-        ("tests/test_second_client_e2e.py::test_second_client_core_journey_is_executable",),
-        _xfail_reason("second-client-core", "RT02/D04 held: direct shot writes and legacy timeline publication are retired (410); the actor is ported with their replacements"),
-        "subprocess.CalledProcessError",
-        issue="https://github.com/banodoco/astrid-dev/issues/805",
-        owner="R14 Lead",
-        expires="2026-12-12",
+        expires="2026-12-19",
     ),
     "snapshot-legacy-certification": DeclaredXfail(
         "snapshot-legacy-certification",
@@ -175,7 +166,7 @@ DECLARED_XFAILS = {
         "tests.test_snapshot_legacy_certification.LegacyGenuineUncertified",
         issue="https://github.com/banodoco/astrid-dev/issues/806",
         owner="R14 Lead",
-        expires="2026-12-12",
+        expires="2026-12-19",
     ),
     "stage1-runtime-contract": DeclaredXfail(
         "stage1-runtime-contract",
@@ -184,7 +175,7 @@ DECLARED_XFAILS = {
         "runtime_protocol.errors.RetiredRouteError",
         issue="https://github.com/banodoco/astrid-dev/issues/805",
         owner="R14 Lead",
-        expires="2026-12-12",
+        expires="2026-12-19",
     ),
     "timeline-clip-replacement": DeclaredXfail(
         "timeline-clip-replacement",
@@ -204,7 +195,7 @@ DECLARED_XFAILS = {
         "runtime_protocol.errors.RetiredRouteError",
         issue="https://github.com/banodoco/astrid-dev/issues/805",
         owner="R14 Lead",
-        expires="2026-12-12",
+        expires="2026-12-19",
     ),
     "timeline-public-s2-historical-audio": DeclaredXfail(
         "timeline-public-s2-historical-audio",
@@ -216,7 +207,7 @@ DECLARED_XFAILS = {
         "tests.test_timeline_public_s2_mixed_cli_journey.HistoricalAudioCaptureGap",
         issue="https://github.com/banodoco/astrid-dev/issues/807",
         owner="R14 Lead",
-        expires="2026-12-12",
+        expires="2026-12-19",
     ),
     "p1-top-level-text-hook": DeclaredXfail(
         "p1-top-level-text-hook",
@@ -225,7 +216,7 @@ DECLARED_XFAILS = {
         "runtime_protocol.errors.RuntimeErrorBase",
         issue="https://github.com/banodoco/astrid-dev/issues/809",
         owner="R14 Lead",
-        expires="2026-12-12",
+        expires="2026-12-19",
     ),
     "38-l9-owner-loss": DeclaredXfail(
         "38-l9-owner-loss",
