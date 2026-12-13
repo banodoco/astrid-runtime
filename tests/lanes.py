@@ -218,6 +218,15 @@ DECLARED_XFAILS = {
         owner="R14 Lead",
         expires="2026-12-19",
     ),
+    "38-l9-owner-loss": DeclaredXfail(
+        "38-l9-owner-loss",
+        ("tests/test_l9a_interruption_matrix.py::test_b6_owner_loss_leaves_no_unowned_survivor",),
+        _xfail_reason("38-l9-owner-loss", "loss of the owning supervisor process leaves its pack-host running unowned: nothing binds the private group's lifetime to the original owner"),
+        "builtins.AssertionError",
+        issue="https://github.com/banodoco/astrid-dev/issues/810",
+        owner="R17 Lead",
+        expires="2026-12-19",
+    ),
 }
 
 # Release 14 quarantine ceiling. Lower it as quarantines are retired.

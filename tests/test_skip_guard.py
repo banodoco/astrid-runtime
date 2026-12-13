@@ -172,6 +172,12 @@ _PINNED_XFAILS = {
         'runtime_protocol.errors.RuntimeErrorBase',
         '[declared-xfail:p1-top-level-text-hook] P1 top-level text-hook restoration requirement',
     ),
+    '38-l9-owner-loss': (
+        ('tests/test_l9a_interruption_matrix.py::test_b6_owner_loss_leaves_no_unowned_survivor',),
+        'builtins.AssertionError',
+        "[declared-xfail:38-l9-owner-loss] loss of the owning supervisor process leaves its pack-host running unowned: "
+        "nothing binds the private group's lifetime to the original owner",
+    ),
 }
 
 
