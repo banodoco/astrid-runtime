@@ -47,6 +47,48 @@ class _AdmissionSnapshotMoved(OSError):
     """A detached verification copy must be retried, not treated as corruption."""
 
 
+REALM_SNAPSHOT_TEMP_PREFIXES = (
+    "astrid-runtime-realm-preflight-",
+    "astrid-upgrade-observation-",
+)
+REALM_SNAPSHOT_STALE_SECONDS = 60 * 60
+
+
+def _remove_stale_realm_snapshot_dirs() -> None:
+    """Sweep temp realm copies left behind by killed inspections.
+
+    A preflight or observation killed mid-inspection cannot run its
+    TemporaryDirectory cleanup, so each full realm copy would leak in the
+    system temp dir forever. Only directories carrying one of our two
+    prefixes and older than the stale age are removed; fresher ones may
+    belong to a live inspection. Best-effort: racing another sweep or a
+    live cleanup is fine, and nothing outside the two prefixes is touched.
+    """
+    try:
+        base = Path(tempfile.gettempdir())
+        cutoff = time.time() - REALM_SNAPSHOT_STALE_SECONDS
+        for prefix in REALM_SNAPSHOT_TEMP_PREFIXES:
+            for entry in base.glob(prefix + "*"):
+                try:
+                    if entry.is_symlink() or not entry.is_dir():
+                        continue
+                    if entry.stat().st_mtime >= cutoff:
+                        continue
+                    shutil.rmtree(entry, ignore_errors=True)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+
+@contextmanager
+def _realm_snapshot_directory(prefix: str):
+    """Yield a temp dir for a detached realm copy, sweeping stale copies first."""
+    _remove_stale_realm_snapshot_dirs()
+    with tempfile.TemporaryDirectory(prefix=prefix) as temporary:
+        yield Path(temporary)
+
+
 SCHEMA_VERSION = 33
 IDEMPOTENCY_RESULT_WINDOW_SECONDS = 24 * 60 * 60
 IDEMPOTENCY_RESULT_MARKER = "__runtime_idempotency_result_expired_v1"
@@ -1417,6 +1459,7 @@ class RealmStore:
         therefore diagnoses and stops; it never attempts automatic salvage.
         """
         cancellation.check()
+        _remove_stale_realm_snapshot_dirs()
         root = Path(root).expanduser().resolve()
         db_path = root / "realm.sqlite3"
         if timeout_seconds <= 0:
@@ -1453,7 +1496,7 @@ class RealmStore:
                     else (*identities[path], metadata.st_ctime_ns)
                 )
                 components.append(path)
-            with tempfile.TemporaryDirectory(prefix="astrid-runtime-realm-preflight-") as temporary:
+            with _realm_snapshot_directory("astrid-runtime-realm-preflight-") as temporary:
                 snapshot_root = Path(temporary)
                 for source in components:
                     try:
