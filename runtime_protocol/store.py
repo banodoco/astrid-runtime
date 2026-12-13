@@ -47,6 +47,133 @@ class _AdmissionSnapshotMoved(OSError):
     """A detached verification copy must be retried, not treated as corruption."""
 
 
+REALM_SNAPSHOT_TEMP_PREFIXES = (
+    "astrid-runtime-realm-preflight-",
+    "astrid-upgrade-observation-",
+)
+# Short age floor only: it covers the gap between mkdtemp and taking the
+# in-use lock below. Whether a copy is still in use is decided by that
+# lock, never by age alone -- a long deep inspection holds its copy for
+# far longer than any directory mtime stays fresh.
+REALM_SNAPSHOT_STALE_SECONDS = 5 * 60
+REALM_SNAPSHOT_LOCK_NAME = ".in-use"
+
+
+def _probe_snapshot_lock(entry: Path) -> tuple[bool, int | None]:
+    """Probe a snapshot copy's in-use lock without releasing it early.
+
+    Returns ``(must_skip, descriptor)``. A missing lock file means a
+    legacy copy left by code that held no lock, so it is sweepable
+    with no descriptor. A lock file that cannot be opened safely (for
+    example a symlink, opened with O_NOFOLLOW) or whose lock is held
+    by a live holder means the directory must be skipped. When the
+    lock is free the returned descriptor holds it; the caller keeps
+    it through removal so no holder can take the lock mid-delete,
+    then unlocks and closes it. The OS releases the lock when a
+    holder process dies, so leftovers from killed inspections stay
+    sweepable.
+    """
+    try:
+        descriptor = os.open(
+            entry / REALM_SNAPSHOT_LOCK_NAME,
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+        )
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return True, None
+    transferred = False
+    try:
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                return True, None
+        except OSError:
+            return True, None
+        try:
+            platform.lock_file(descriptor, blocking=False)
+        except (BlockingIOError, OSError):
+            return True, None
+        transferred = True
+        return False, descriptor
+    finally:
+        if not transferred:
+            os.close(descriptor)
+
+
+def _remove_stale_realm_snapshot_dirs() -> None:
+    """Sweep temp realm copies left behind by killed inspections.
+
+    A preflight or observation killed mid-inspection cannot run its
+    TemporaryDirectory cleanup, so each full realm copy would leak in the
+    system temp dir forever. Only directories carrying one of our two
+    prefixes, past the short age floor, and not holding the in-use lock
+    are removed; fresher ones may still be between creation and locking.
+    Best-effort: racing another sweep or a live cleanup is fine, and
+    nothing outside the two prefixes is touched.
+    """
+    try:
+        base = Path(tempfile.gettempdir())
+        cutoff = time.time() - REALM_SNAPSHOT_STALE_SECONDS
+        for prefix in REALM_SNAPSHOT_TEMP_PREFIXES:
+            for entry in base.glob(prefix + "*"):
+                try:
+                    if entry.is_symlink() or not entry.is_dir():
+                        continue
+                    if entry.stat().st_mtime >= cutoff:
+                        continue
+                    must_skip, descriptor = _probe_snapshot_lock(entry)
+                    if must_skip:
+                        continue
+                    try:
+                        shutil.rmtree(entry, ignore_errors=True)
+                    finally:
+                        if descriptor is not None:
+                            try:
+                                platform.unlock_file(descriptor)
+                            except OSError:
+                                pass
+                            finally:
+                                os.close(descriptor)
+                            if entry.exists():
+                                shutil.rmtree(entry, ignore_errors=True)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+
+@contextmanager
+def _realm_snapshot_directory(prefix: str):
+    """Yield a locked temp dir for a detached realm copy.
+
+    Stale leftovers are swept first. An exclusive lock on ``.in-use``
+    inside the directory is held for the copy's whole lifetime, so a
+    concurrent sweep skips this directory however long the inspection
+    runs; the lock is
+    released before the directory is removed.
+    """
+    _remove_stale_realm_snapshot_dirs()
+    with tempfile.TemporaryDirectory(prefix=prefix) as temporary:
+        descriptor = os.open(
+            Path(temporary) / REALM_SNAPSHOT_LOCK_NAME,
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        locked = False
+        try:
+            platform.lock_file(descriptor)
+            locked = True
+            yield Path(temporary)
+        finally:
+            try:
+                if locked:
+                    platform.unlock_file(descriptor)
+            finally:
+                os.close(descriptor)
+
+
 SCHEMA_VERSION = 33
 IDEMPOTENCY_RESULT_WINDOW_SECONDS = 24 * 60 * 60
 IDEMPOTENCY_RESULT_MARKER = "__runtime_idempotency_result_expired_v1"
@@ -1417,6 +1544,7 @@ class RealmStore:
         therefore diagnoses and stops; it never attempts automatic salvage.
         """
         cancellation.check()
+        _remove_stale_realm_snapshot_dirs()
         root = Path(root).expanduser().resolve()
         db_path = root / "realm.sqlite3"
         if timeout_seconds <= 0:
@@ -1453,7 +1581,7 @@ class RealmStore:
                     else (*identities[path], metadata.st_ctime_ns)
                 )
                 components.append(path)
-            with tempfile.TemporaryDirectory(prefix="astrid-runtime-realm-preflight-") as temporary:
+            with _realm_snapshot_directory("astrid-runtime-realm-preflight-") as temporary:
                 snapshot_root = Path(temporary)
                 for source in components:
                     try:
