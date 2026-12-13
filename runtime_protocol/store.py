@@ -3404,13 +3404,28 @@ class RealmStore:
                         waiting_reason = "capability_unavailable"
                 storage_preflight = self.storage_preflight(capability, storage_estimate=storage_estimate)
                 if not storage_preflight["ok"]:
-                    raise ConflictError(
+                    message = (
                         f"task admission refused: needs {storage_preflight['required_bytes'] / 1e9:.2f} GB "
                         f"plus {storage_preflight['floor_bytes'] / 1e9:.2f} GB free-space reserve; "
                         f"{storage_preflight['available_bytes'] / 1e9:.2f} GB free. "
-                        "Free disk space and try again.",
-                        details=storage_preflight,
+                        "Free disk space and try again."
                     )
+                    details = dict(storage_preflight)
+                    reclaimable_bytes, has_failed_attempts = self._failed_attempt_reclaim_hint()
+                    if reclaimable_bytes:
+                        message += (
+                            f" {reclaimable_bytes / 1e9:.2f} GB of failed-attempt scratch is reclaimable; "
+                            "run `astrid dev reclaim` to reclaim it."
+                        )
+                        details["reclaimable_bytes"] = reclaimable_bytes
+                        details["reclaim_command"] = "astrid dev reclaim"
+                    elif has_failed_attempts:
+                        message += (
+                            " Failed or cancelled attempt scratch may be reclaimable; "
+                            "run `astrid dev reclaim` to reclaim it."
+                        )
+                        details["reclaim_command"] = "astrid dev reclaim"
+                    raise ConflictError(message, details=details)
                 if predecessors:
                     self._validate_continuation_predecessors(predecessors, project_id)
                     waiting_reason = "waiting_for_dependencies"
@@ -4555,6 +4570,139 @@ class RealmStore:
         floor = free_disk_floor_bytes()
         ok = available - required >= floor
         return {"ok": ok, "required_bytes": required, "available_bytes": available, "floor_bytes": floor, "scratch_bytes": scratch_bytes, "output_bytes": output_bytes, "estimate_source": source, "reason": None if ok else "insufficient_storage"}
+
+    def _failed_attempt_reclaim_hint(self):
+        """Best-effort (reclaimable_bytes, has_failed_attempts) for refusals.
+
+        Only known attempt-scratch locations are inspected, with a bounded
+        number of entries, never the whole data root. Scratch belonging to
+        failed/cancelled tasks or attempts in the ledger is preferred when
+        it can be matched; otherwise any scratch under an attempts
+        directory is reported, since that is where a failed attempt leaves
+        it. This method never raises and never deletes anything.
+        """
+        failed_ids = set()
+        live_ids = set()
+        try:
+            for status_group, ids in (
+                (("failed", "cancelled"), failed_ids),
+                (("queued", "running", "cancel_requested"), live_ids),
+            ):
+                placeholders = ",".join("?" for _ in status_group)
+                for task_id, attempt_id in self.conn.execute(
+                    f"SELECT id, attempt_id FROM tasks "
+                    f"WHERE status IN ({placeholders}) LIMIT 512",
+                    status_group,
+                ):
+                    if task_id:
+                        ids.add(str(task_id))
+                    if attempt_id:
+                        ids.add(str(attempt_id))
+                for (attempt_id,) in self.conn.execute(
+                    f"SELECT a.id FROM attempts a JOIN tasks t ON t.id=a.task_id "
+                    f"WHERE t.status IN ({placeholders}) LIMIT 512",
+                    status_group,
+                ):
+                    if attempt_id:
+                        ids.add(str(attempt_id))
+        except Exception:
+            failed_ids = set()
+            live_ids = set()
+
+        bases = []
+        configured_root = os.environ.get("ASTRID_RUNTIME_DATA_ROOT")
+        if configured_root:
+            bases.append(Path(configured_root).expanduser())
+        base = self.root
+        for _ in range(4):
+            bases.append(base)
+            if base.parent == base:
+                break
+            base = base.parent
+        candidates = []
+        for base in bases:
+            for relative in (Path("data") / "attempts", Path("attempts")):
+                candidate = base / relative
+                if candidate not in candidates:
+                    candidates.append(candidate)
+
+        attempts_total = 0
+        live_total = 0
+        matched = 0
+        visited = 0
+        max_visited = 2048
+        max_depth = 4
+
+        def scan(candidate, *, matched_only):
+            nonlocal visited, attempts_total, live_total, matched
+            try:
+                if candidate.is_symlink() or not candidate.is_dir():
+                    return
+            except OSError:
+                return
+            try:
+                walker = os.walk(candidate)
+            except Exception:
+                return
+            for dirpath, dirnames, filenames in walker:
+                if visited > max_visited:
+                    return
+                dirpath = Path(dirpath)
+                try:
+                    depth = len(dirpath.relative_to(candidate).parts)
+                except ValueError:
+                    depth = max_depth
+                kept = []
+                for name in dirnames:
+                    if visited > max_visited:
+                        break
+                    visited += 1
+                    try:
+                        if not (dirpath / name).is_symlink():
+                            kept.append(name)
+                    except OSError:
+                        continue
+                dirnames[:] = kept if depth < max_depth else []
+                for name in filenames:
+                    if visited > max_visited:
+                        return
+                    visited += 1
+                    path = dirpath / name
+                    try:
+                        if path.is_symlink():
+                            continue
+                        size = path.stat().st_size
+                    except OSError:
+                        continue
+                    if matched_only:
+                        try:
+                            parts = set(path.relative_to(candidate).parts)
+                        except ValueError:
+                            parts = set()
+                        if parts & failed_ids:
+                            matched += size
+                    else:
+                        attempts_total += size
+                        try:
+                            parts = set(path.relative_to(candidate).parts)
+                        except ValueError:
+                            parts = set()
+                        if parts & failed_ids:
+                            matched += size
+                        elif parts & live_ids:
+                            live_total += size
+
+        try:
+            for candidate in candidates:
+                if visited > max_visited:
+                    break
+                scan(candidate, matched_only=False)
+            scan(self.staging_root / "attempts", matched_only=False)
+            scan(self.staging_root / "settlements", matched_only=True)
+        except Exception:
+            pass
+        reclaimable = matched if matched else max(attempts_total - live_total, 0)
+        return reclaimable, bool(failed_ids)
 
     def _claim_task(
         self, task_id, executor_id, lease_token, *, runtime_epoch=None,
