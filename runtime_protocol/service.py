@@ -6,6 +6,7 @@ from .cas import ContentAddressedStore, StagedObject, DEFAULT_MAX_OBJECT_BYTES, 
 from .canonical_schema import generation_tag_expression
 from .backup import create_backup, restore_backup, structured_export
 from .store import (
+    MAX_OUTPUT_RETENTION_SECONDS,
     GENERATION_INTENT_STORAGE_KEY,
     OBJECT_ID_RE,
     RealmStore,
@@ -9749,7 +9750,7 @@ class RuntimeService:
                 allowed = {
                     "name", "filename", "output_port", "selector", "group_key", "variant_key", "generation_id",
                     "kind", "digest", "media_type", "size", "data_base64", "ordinal", "role",
-                    "is_primary", "duration_seconds", "durability", "producer", "provenance",
+                    "is_primary", "duration_seconds", "durability", "retention_seconds", "producer", "provenance",
                     "regeneration", "coverage",
                 }
                 unknown = sorted(set(output) - allowed)
@@ -9894,6 +9895,20 @@ class RuntimeService:
                     raise ValidationError("output durability is invalid")
                 if durability == "temporary" and is_primary is True:
                     raise ValidationError("primary outputs must be durable")
+                retention_seconds = output.get("retention_seconds")
+                if retention_seconds is not None:
+                    if (
+                        isinstance(retention_seconds, bool)
+                        or not isinstance(retention_seconds, int)
+                        or retention_seconds <= 0
+                        or retention_seconds > MAX_OUTPUT_RETENTION_SECONDS
+                    ):
+                        raise ValidationError(
+                            f"output retention_seconds must be a positive integer no greater than {MAX_OUTPUT_RETENTION_SECONDS}",
+                            details={"field": "retention_seconds", "maximum": MAX_OUTPUT_RETENTION_SECONDS},
+                        )
+                    if durability != "temporary":
+                        raise ValidationError("only temporary outputs can carry retention_seconds", details={"field": "retention_seconds"})
                 producer = output.get("producer", {})
                 provenance = output.get("provenance", {})
                 if not isinstance(producer, dict) or not isinstance(provenance, dict):
@@ -9970,6 +9985,8 @@ class RuntimeService:
                     )] = duration_seconds
                 if durability != "durable":
                     normalized["durability"] = durability
+                if retention_seconds is not None:
+                    normalized["retention_seconds"] = retention_seconds
                 if producer:
                     normalized["producer"] = producer
                 if provenance:
