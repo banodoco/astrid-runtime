@@ -184,3 +184,43 @@ def test_a_recycled_owner_pid_signals_nothing(monkeypatch):
     recycled = dict(_owner().identity, birth_id="another-incarnation")
     assert supervisor._cover_darwin_descendants(_owner(identity=recycled)) is None
     assert killed == []
+
+
+def test_an_owner_without_a_retained_identity_signals_nothing(monkeypatch):
+    killed = []
+    supervisor, _helper = _sweep(monkeypatch, kill=lambda pid, expected: killed.append(pid))
+    assert supervisor._cover_darwin_descendants(_owner(identity=None)) is None
+    assert killed == []
+
+
+def test_an_absent_owner_row_signals_nothing(monkeypatch):
+    killed = []
+    supervisor, helper = _sweep(monkeypatch, kill=lambda pid, expected: killed.append(pid))
+    monkeypatch.setattr(darwin, "_darwin_process_records", lambda: [helper])
+    assert supervisor._cover_darwin_descendants(_owner()) is None
+    assert killed == []
+
+
+def test_the_owner_stays_unreaped_while_its_subtree_is_signalled(monkeypatch):
+    held = []
+
+    class Guard:
+        depth = 0
+
+        def __enter__(self):
+            self.depth += 1
+
+        def __exit__(self, *exc):
+            self.depth -= 1
+
+    guard = Guard()
+
+    def kill(pid, expected):
+        held.append(guard.depth)
+
+    supervisor, helper = _sweep(monkeypatch, kill=kill)
+    state = {"killed": False}
+    monkeypatch.setattr(darwin, "read_process_info",
+        lambda pid, include_exit=False: None if held else _observed(helper, include_exit))
+    assert supervisor._cover_darwin_descendants(_owner(guard=guard)) is None
+    assert held == [1]

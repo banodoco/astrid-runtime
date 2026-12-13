@@ -160,7 +160,7 @@ class _DarwinHost:
         self.pid = process.pid
         self.guard = threading.RLock()
         self.wait_guard = getattr(process, "_waitpid_lock", None)
-        self.exit_code = self.handle = None
+        self.exit_code = self.handle = self.identity = None
         self.phase = "starting"
 
     def retain(self):
