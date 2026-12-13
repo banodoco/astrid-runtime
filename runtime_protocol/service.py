@@ -10842,12 +10842,10 @@ class RuntimeService:
             if after > 2**63 - 1:
                 raise InvalidRequestError("cursor is invalid")
         polling = decoded is not None and decoded.get("numeric") is True
+        # Event ids are integers, so the numeric id > ? filter also applies to
+        # old string cursors; text order would drop ids across digit boundaries.
         where = " WHERE id > ?" + (" AND (task_id = ? OR run_id = ?)" if aggregate_id else "")
         args = (after, *filter_args)
-        if decoded is not None and not polling:
-            # Old cursors used string keys; preserve their historical page bytes.
-            where += " AND CAST(id AS TEXT) > ?"
-            args += (key[0],)
         rows = self.store.conn.execute(
             "SELECT * FROM events" + where + " ORDER BY id LIMIT ?",
             (*args, limit + 1),
