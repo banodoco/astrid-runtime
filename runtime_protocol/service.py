@@ -3332,7 +3332,6 @@ class RuntimeService:
             check()
         return check
 
-    @_clear_replay_on_refusal
     @timed_timeline_commit
     def commit_timeline(self, project_id, timeline_id, body, *, idempotency_key,
                         publisher, invocation_path, authorize, public_request_id=None):
@@ -3350,7 +3349,6 @@ class RuntimeService:
             public_request_id=public_request_id,
         )
 
-    @_clear_replay_on_refusal
     def _execute_timeline_commit(self, project_id, timeline_id, request, original_body, *,
                                  operation, idempotency_key, publisher, invocation_path, authorize,
                                  public_request_id=None):

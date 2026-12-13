@@ -752,8 +752,13 @@ class TimelineCommitStore:
         self._verification.current = current
         try:
             yield
-        except BaseException:
-            self.clear_replay_memo()
+        except BaseException as exc:
+            # A refusal (CommitRejected) accepted nothing, so proofs verified
+            # before it remain fenced by the store version on the next read.
+            # Every other failure still discards all retained proofs.
+            from .timeline_commit import CommitRejected
+            if not isinstance(exc, CommitRejected):
+                self.clear_replay_memo()
             raise
         finally:
             current["verified"].clear()
