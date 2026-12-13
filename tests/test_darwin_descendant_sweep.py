@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import signal
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -83,6 +84,13 @@ def _row(pid, parent_pid):
             "status": 1, "start_sec": 100, "start_usec": 5}
 
 
+def _owner(**changes):
+    """The original owner of pid 100: unreaped, with the identity its census row carries."""
+    fields = {"pid": 100, "guard": threading.RLock(), "exit_code": None,
+              "identity": darwin._public_identity(_row(100, 1))}
+    return SimpleNamespace(**{**fields, **changes})
+
+
 def _observed(row, include_exit):
     """What the real reader returns: `status` only when include_exit is requested."""
     observed = dict(row)
@@ -117,7 +125,7 @@ def test_refused_signal_makes_the_darwin_sweep_raise(monkeypatch):
 
     supervisor, _helper = _sweep(monkeypatch, kill=refuse)
     with pytest.raises(RuntimeError, match="signal refused"):
-        supervisor._cover_darwin_descendants(SimpleNamespace(pid=100))
+        supervisor._cover_darwin_descendants(_owner())
     assert calls[0][0] == 4242
     assert calls[0][1]["birth_id"] == darwin._ps_lstart_birth(100)
     assert calls[0][1]["start_usec"] == 5
@@ -126,7 +134,7 @@ def test_refused_signal_makes_the_darwin_sweep_raise(monkeypatch):
 def test_darwin_sweep_raises_when_a_target_survives(monkeypatch):
     supervisor, _helper = _sweep(monkeypatch, kill=lambda pid, expected: None)
     with pytest.raises(RuntimeError, match="Service tree retains an uncovered descendant"):
-        supervisor._cover_darwin_descendants(SimpleNamespace(pid=100))
+        supervisor._cover_darwin_descendants(_owner())
 
 
 def test_darwin_sweep_returns_only_after_the_target_is_gone(monkeypatch):
@@ -139,7 +147,7 @@ def test_darwin_sweep_returns_only_after_the_target_is_gone(monkeypatch):
     supervisor, helper = _sweep(monkeypatch, kill=kill)
     monkeypatch.setattr(darwin, "read_process_info",
                         lambda pid, include_exit=False: None if state["killed"] else _observed(helper, include_exit))
-    assert supervisor._cover_darwin_descendants(SimpleNamespace(pid=100)) is None
+    assert supervisor._cover_darwin_descendants(_owner()) is None
 
 
 def test_darwin_sweep_fails_closed_when_the_census_cannot_be_listed(monkeypatch):
@@ -150,7 +158,7 @@ def test_darwin_sweep_fails_closed_when_the_census_cannot_be_listed(monkeypatch)
 
     monkeypatch.setattr(darwin, "_darwin_process_records", unavailable)
     with pytest.raises(RuntimeError, match="census unavailable"):
-        supervisor._cover_darwin_descendants(SimpleNamespace(pid=100))
+        supervisor._cover_darwin_descendants(_owner())
 
 
 def test_a_zombie_descendant_counts_as_gone_and_is_not_signalled(monkeypatch):
@@ -159,5 +167,20 @@ def test_a_zombie_descendant_counts_as_gone_and_is_not_signalled(monkeypatch):
     zombie = dict(helper, status=5)
     monkeypatch.setattr(darwin, "read_process_info",
                         lambda pid, include_exit=False: _observed(zombie, include_exit))
-    assert supervisor._cover_darwin_descendants(SimpleNamespace(pid=100)) is None
+    assert supervisor._cover_darwin_descendants(_owner()) is None
+    assert killed == []
+
+
+def test_a_reaped_owner_signals_nothing(monkeypatch):
+    killed = []
+    supervisor, _helper = _sweep(monkeypatch, kill=lambda pid, expected: killed.append(pid))
+    assert supervisor._cover_darwin_descendants(_owner(exit_code=0)) is None
+    assert killed == []
+
+
+def test_a_recycled_owner_pid_signals_nothing(monkeypatch):
+    killed = []
+    supervisor, _helper = _sweep(monkeypatch, kill=lambda pid, expected: killed.append(pid))
+    recycled = dict(_owner().identity, birth_id="another-incarnation")
+    assert supervisor._cover_darwin_descendants(_owner(identity=recycled)) is None
     assert killed == []

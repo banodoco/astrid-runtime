@@ -957,7 +957,7 @@ class ServiceSupervisor:
                 and row["start_sec"] == expected.get("start_sec", row["start_sec"])
                 and row["start_usec"] == expected.get("start_usec", row["start_usec"]))
 
-    def _cover_darwin_descendants(self, process):
+    def _cover_darwin_descendants(self, owner):
         """Kill and prove the exit of every observed Darwin subtree member.
 
         Only the same pid and birth may be signalled, and only through the
@@ -966,26 +966,35 @@ class ServiceSupervisor:
         cleanup failure into a silent rejection.
         """
         from . import darwin_process_binding as darwin
-        rows = darwin._darwin_process_records()
-        children = {}
-        for row in rows:
-            children.setdefault(row["parent_pid"], []).append(row)
-        found = {}
-        stack = [process.pid]
-        while stack:
-            for row in children.get(stack.pop(), ()):
-                if row["pid"] not in found:
-                    found[row["pid"]] = row
-                    stack.append(row["pid"])
         swept = {}
-        for pid, row in found.items():
-            expected = {"pid": pid, "uid": row["uid"],
-                        "birth_id": darwin._ps_lstart_birth(row["start_sec"]),
-                        "start_sec": row["start_sec"], "start_usec": row["start_usec"]}
-            if self._darwin_descendant_alive(expected):
-                swept[pid] = expected
-        for pid, expected in swept.items():
-            darwin.kill_observed(pid, expected)
+        # The leader stays unreaped while its subtree is chosen and signalled, and the
+        # census row of its pid must still be this owner's identity: a reaped or recycled
+        # pid names someone else's children, which are never ours to kill.
+        with owner.guard:
+            if owner.exit_code is not None:
+                return
+            rows = darwin._darwin_process_records()
+            root = next((row for row in rows if row["pid"] == owner.pid), None)
+            if root is None or darwin._public_identity(root) != owner.identity:
+                return
+            children = {}
+            for row in rows:
+                children.setdefault(row["parent_pid"], []).append(row)
+            found = {}
+            stack = [owner.pid]
+            while stack:
+                for row in children.get(stack.pop(), ()):
+                    if row["pid"] not in found:
+                        found[row["pid"]] = row
+                        stack.append(row["pid"])
+            for pid, row in found.items():
+                expected = {"pid": pid, "uid": row["uid"],
+                            "birth_id": darwin._ps_lstart_birth(row["start_sec"]),
+                            "start_sec": row["start_sec"], "start_usec": row["start_usec"]}
+                if self._darwin_descendant_alive(expected):
+                    swept[pid] = expected
+            for pid, expected in swept.items():
+                darwin.kill_observed(pid, expected)
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             if not any(self._darwin_descendant_alive(expected) for expected in swept.values()):
@@ -1080,7 +1089,7 @@ class ServiceSupervisor:
             raise
         except BaseException:
             try:
-                self._cover_darwin_descendants(owner.process)
+                self._cover_darwin_descendants(owner)
             finally:
                 owner.reject()
                 # The sweep is the last chance to fence a late marker writer.
