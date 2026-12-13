@@ -697,7 +697,8 @@ class ServiceSupervisor:
         is, or may be, below the retained leader; unknown rows elsewhere never
         block coverage. A row whose parentage is unknown can be ignored only
         when its start ticks precede the leader's birth, so it cannot be a
-        descendant. Any other unknown parentage refuses the drain.
+        descendant. A pid the census never observed is re-read instead: only a
+        live pid whose ancestry stays unreadable refuses the drain.
         """
         leader_pid = process.pid
         leader = platform.process_identity(leader_pid)
@@ -765,7 +766,28 @@ class ServiceSupervisor:
             if pid in found or parentage_known(pid):
                 continue
             row = rows.get(pid)
-            ticks = row.get("start_ticks") if row else None
+            if row is None:
+                # The census never observed this pid: it appeared, vanished or
+                # changed during the sample. Judge it on a fresh read, not on
+                # the sample's race note or on /proc still holding an exiting
+                # incarnation. A gone pid is not a live descendant; a readable
+                # chain to the retained leader is one.
+                covered = self._fresh_descendant(pid, leader_pid, leader_birth)
+                if covered is not None:
+                    identity, chain = covered
+                    descendants[pid] = {**identity, "chain": chain}
+                continue
+            if row.get("parent_pid") in sample.unknown:
+                # The census itself marked this parent unknown: it appeared,
+                # vanished or changed during the sample, so the edge is a race
+                # note, not evidence of an uncovered descendant. Re-read the
+                # child's real chain instead of refusing on its birth order.
+                covered = self._fresh_descendant(pid, leader_pid, leader_birth)
+                if covered is not None:
+                    identity, chain = covered
+                    descendants[pid] = {**identity, "chain": chain}
+                continue
+            ticks = row.get("start_ticks")
             if ticks is None:
                 try:
                     ticks = process_binding.birth_ticks(pid)
@@ -781,6 +803,31 @@ class ServiceSupervisor:
             raise RuntimeError(
                 "Service tree coverage is ambiguous: a process may be an uncovered descendant")
         return descendants
+
+    def _fresh_descendant(self, pid, leader_pid, leader_birth):
+        """Classify a pid the census cannot place on a fresh /proc read.
+
+        Returns (identity, chain) only for a live pid whose re-read chain
+        reaches the retained leader; None for a pid that is gone or whose
+        ancestry reaches init or a gone ancestor, which a live descendant of a
+        live leader cannot do. Only a live pid whose ancestry stays unreadable
+        across the retries is ambiguous.
+        """
+        unreadable = None
+        for _ in range(3):
+            try:
+                identity = platform.process_identity(pid)
+                if identity is None:
+                    return None
+                chain = self._linux_chain(pid, leader_pid, leader_birth)
+            except OSError as exc:
+                unreadable = exc
+                time.sleep(0.02)
+                continue
+            return (identity, chain) if chain is not None else None
+        raise RuntimeError(
+            "Service tree coverage is ambiguous: a process may be an uncovered descendant"
+        ) from unreadable
 
     @staticmethod
     def _descendant_alive(expected):
