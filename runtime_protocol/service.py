@@ -10381,7 +10381,7 @@ class RuntimeService:
         if not allow_expired and row["lease_expires_at"]:
             try:
                 if datetime.fromisoformat(row["lease_expires_at"]) <= datetime.now(timezone.utc):
-                    raise LeaseError("attempt lease has expired")
+                    raise LeaseError("attempt lease has expired", details={"lease_expires_at": row["lease_expires_at"]})
             except ValueError as exc:
                 raise LeaseError("attempt lease deadline is invalid") from exc
     @_verified_mutation
@@ -10751,7 +10751,9 @@ class RuntimeService:
                     self.store._append_event(task["run_id"], row["task_id"], "task.progress", progress)
                 result = {"attempt_id": attempt_id, "task_id": row["task_id"], "lease_id": row["lease_id"], "fence": row["fence"], "lease_expires_at": expires, "runtime_epoch": self.store._current_runtime_epoch()}
                 recorded = self._command_record("attempt.heartbeat", attempt_id, idempotency_key, request_hash, result, project_id=project_id or "unscoped")
-            self.store.heartbeat_task(row["task_id"], row["lease_id"], fence=row["fence"], lease_seconds=body.get("lease_seconds", runtime_store.LEASE_SECONDS), record=record)
+            # The Runtime declares the lease once; a client-supplied
+            # lease_seconds value has no effect on the renewal length.
+            self.store.heartbeat_task(row["task_id"], row["lease_id"], fence=row["fence"], lease_seconds=runtime_store.LEASE_SECONDS, record=record)
             return recorded
 
     @_verified_mutation

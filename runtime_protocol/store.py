@@ -6752,7 +6752,7 @@ class RealmStore:
                 raise LeaseError("attempt fence is stale", details={"expected": task["lease_fence"], "actual": fence})
             try:
                 if task["lease_expires_at"] and datetime.fromisoformat(task["lease_expires_at"]) <= datetime.now(timezone.utc):
-                    raise LeaseError("attempt lease has expired")
+                    raise LeaseError("attempt lease has expired", details={"lease_expires_at": task["lease_expires_at"]})
             except ValueError as exc:
                 raise LeaseError("attempt lease deadline is invalid") from exc
             deadline = self._task_lease_deadline(task, int(lease_seconds)).isoformat(timespec="milliseconds")
@@ -7076,7 +7076,7 @@ class RealmStore:
                         or runtime_epoch != self._current_runtime_epoch()):
                     raise LeaseError("cancellation attempt lease is stale or already settled")
                 if task["lease_expires_at"] and datetime.fromisoformat(task["lease_expires_at"]) <= datetime.now(timezone.utc):
-                    raise LeaseError("attempt lease has expired")
+                    raise LeaseError("attempt lease has expired", details={"lease_expires_at": task["lease_expires_at"]})
             if (task["status"] in ("completed", "failed", "cancelled")
                     or (task["status"] == "cancel_requested" and attempt_id is None)):
                 value = self.get_task(task_id)
