@@ -626,6 +626,32 @@ def resume_once(authority):
     return authority._resume_once()
 
 
+def kill_observed(pid, expected):
+    """Signal exactly one observed incarnation through its retained Mach task.
+
+    ``expected`` is the observed identity (pid, uid, birth_id; the precise
+    start_sec/start_usec may accompany it). A reused, changed or vanished pid
+    refuses before any signal. The only signal path is the task-name right
+    captured for that incarnation, so ``proc_signal_with_audittoken`` addresses
+    the task token, never a bare pid.
+    """
+    _pid(pid)
+    if not isinstance(expected, Mapping) or expected.get("pid") != pid:
+        raise DarwinBindingError("Darwin observed process differs from expected incarnation")
+    native, row, value = _capture(pid, expected=expected)
+    try:
+        if any(key in expected and expected[key] != row[key] for key in ("start_sec", "start_usec")):
+            raise DarwinBindingError("Darwin observed process start differs from expected incarnation")
+        handle = PeerHandle(native, row, value, _factory=_FACTORY)
+    except BaseException as error:
+        native._release_after_failure(error)
+        raise
+    try:
+        handle.signal(_signals.SIGKILL)
+    finally:
+        handle.close()
+
+
 # Public Darwin sysctl structures, matching the 64-bit SDK kinfo_proc ABI.
 # This census is an observation, never a wait record or signal capability.
 class _DarwinTimeval(ctypes.Structure):
@@ -846,6 +872,5 @@ def setexec_suspended(argv: Sequence[str], env: Mapping[str, str]) -> None:
                 raise error
             primary.spawnattr_release_error = error
             primary.add_note(str(error))
-
 
 

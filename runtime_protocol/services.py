@@ -939,13 +939,34 @@ class ServiceSupervisor:
         if any(self._descendant_alive(row) for row in descendants.values()):
             raise RuntimeError("Service tree retains an uncovered descendant")
 
-    def _cover_darwin_descendants(self, process):
-        """Best-effort sweep of an unadmitted Darwin subtree before rejection."""
+    @staticmethod
+    def _darwin_descendant_alive(expected):
+        """True only for the same live, unreaped Darwin incarnation.
+
+        A zombie awaiting its parent's reap is gone. An unreadable observation
+        cannot prove absence and keeps the target under suspicion.
+        """
         from . import darwin_process_binding as darwin
         try:
-            rows = darwin._darwin_process_records()
-        except Exception:
-            return
+            row = darwin.read_process_info(expected["pid"])
+        except OSError:
+            return True
+        if row is None or row["status"] not in {1, 2, 3, 4}:
+            return False
+        return (row["uid"] == expected["uid"]
+                and row["start_sec"] == expected.get("start_sec", row["start_sec"])
+                and row["start_usec"] == expected.get("start_usec", row["start_usec"]))
+
+    def _cover_darwin_descendants(self, process):
+        """Kill and prove the exit of every observed Darwin subtree member.
+
+        Only the same pid and birth may be signalled, and only through the
+        retained Mach task captured for that incarnation. A failed listing, a
+        refused signal or a surviving target fails closed; nothing here turns a
+        cleanup failure into a silent rejection.
+        """
+        from . import darwin_process_binding as darwin
+        rows = darwin._darwin_process_records()
         children = {}
         for row in rows:
             children.setdefault(row["parent_pid"], []).append(row)
@@ -956,13 +977,22 @@ class ServiceSupervisor:
                 if row["pid"] not in found:
                     found[row["pid"]] = row
                     stack.append(row["pid"])
-        for row in found.values():
-            try:
-                identity = process_binding.identity(row["pid"])
-                if identity is not None:
-                    platform.signal_process(identity, platform.KILL)
-            except (OSError, RuntimeError, ProcessLookupError):
-                pass
+        swept = {}
+        for pid, row in found.items():
+            expected = {"pid": pid, "uid": row["uid"],
+                        "birth_id": darwin._ps_lstart_birth(row["start_sec"]),
+                        "start_sec": row["start_sec"], "start_usec": row["start_usec"]}
+            if self._darwin_descendant_alive(expected):
+                swept[pid] = expected
+        for pid, expected in swept.items():
+            darwin.kill_observed(pid, expected)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if not any(self._darwin_descendant_alive(expected) for expected in swept.values()):
+                return
+            time.sleep(0.02)
+        if any(self._darwin_descendant_alive(expected) for expected in swept.values()):
+            raise RuntimeError("Service tree retains an uncovered descendant")
 
     def _drain_linux(self, item):
         process = item.process
