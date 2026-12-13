@@ -400,10 +400,12 @@ class RuntimeDaemon:
                 self.door_thread.start()
             if self.services is not None and self.services.services:
                 from .services import ServiceSupervisor
-                self.service_supervisor = ServiceSupervisor(self.services, support_root=self.support_root,
-                    realm_root=self.root, realm_id=self.service.realm["id"], runtime_endpoint=self.endpoint,
-                    log_directory=self.log_directory)
                 try:
+                    self.service_supervisor = ServiceSupervisor(self.services, support_root=self.support_root,
+                        realm_root=self.root, realm_id=self.service.realm["id"], runtime_endpoint=self.endpoint,
+                        log_directory=self.log_directory)
+                    if sys.platform in ("linux", "darwin"):
+                        self.service_supervisor.runtime_instance_id = self.instance_id
                     self.service_supervisor.start()
                 except BaseException:
                     self.stop()

@@ -2487,6 +2487,33 @@ class RealmStore:
             }
         return projected_config, projected_registry
 
+    def freeze_clip_render_request(self, request):
+        """Resolve the browser's closed selector under the admission write fence.
+
+        The saved revision must still be the current head. Only Runtime may
+        construct the snapshot/authority passed to the trusted clip provider.
+        The HTTP route keeps this transaction through ordinary task admission.
+        """
+        required = {"project", "revision", "clip"}
+        if (not isinstance(request, dict) or not required <= set(request)
+                or set(request) - (required | {"quality"})
+                or any(not isinstance(request[field], str) or not request[field].strip() for field in required)):
+            raise ValidationError("clip render requires exactly project, revision and clip, with optional quality")
+        if request.get("quality", "full") not in ("full", "preview"):
+            raise ValidationError("clip render quality must be full or preview")
+        project_id = self._project(request["project"])["id"]
+        revision = self.conn.execute(
+            "SELECT timeline_id FROM parent_composition_revisions WHERE id=? AND project_id=?",
+            (request["revision"], project_id),
+        ).fetchone()
+        if revision is None:
+            raise NotFoundError("clip render revision is not in the selected project")
+        frozen, _, snapshot = self._freeze_managed_render_inputs(project_id, {"params": {
+            "timeline_ref": revision["timeline_id"],
+            "canonical_head_revision_id": request["revision"],
+        }}, [])
+        return snapshot, frozen["inputs"]["timeline_authority"]
+
     def _freeze_managed_render_inputs(self, project_id, spec, supplied_input_object_ids, replay_authority=None):
         """Freeze a managed ``rendering.render`` timeline at admission.
 
