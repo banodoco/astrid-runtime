@@ -356,6 +356,107 @@ def test_failed_replay_trigger_with_main_side_effect_forces_retry(service):
     ).fetchone()[0].endswith(" failed trigger")
 
 
+def _replay_observer(monkeypatch):
+    original = TimelineCommitStore._verify_accepted_replay
+    calls = []
+
+    def observe(self, row, edge, *args, **kwargs):
+        calls.append(edge["publication_id"])
+        return original(self, row, edge, *args, **kwargs)
+
+    monkeypatch.setattr(TimelineCommitStore, "_verify_accepted_replay", observe)
+    return calls
+
+
+def _primed_warm_head(service, monkeypatch, *, before_baseline=None):
+    provider(service)
+    commit(service, body(service))
+    second = commit(service, next_request(service), key="second")
+    if before_baseline is not None:
+        before_baseline()
+    commits, _ = service._timeline_commits()
+    commits.clear_replay_memo()
+    calls = _replay_observer(monkeypatch)
+    cold = service.get_timeline_verified_head(service.test_project, "main", authorize=lambda: None)
+    assert calls == [second["receipt"]["receipt_id"]]
+    calls.clear()
+    assert service.get_timeline_verified_head(service.test_project, "main", authorize=lambda: None) == cold
+    assert calls == []
+    return commits, cold, calls, second
+
+
+def test_warm_verified_head_survives_external_passive_checkpoint(service, monkeypatch):
+    def backfill_pages():
+        # Committed before the warm baseline, so the baseline data_version
+        # already counts these frames; a later checkpoint only moves bytes.
+        with closing(sqlite3.connect(service.store.db_path, isolation_level=None)) as writer:
+            writer.execute("CREATE TABLE checkpoint_pages (payload TEXT)")
+            writer.execute("INSERT INTO checkpoint_pages VALUES (zeroblob(8192))")
+
+    commits, cold, calls, _second = _primed_warm_head(
+        service, monkeypatch, before_baseline=backfill_pages)
+    generation = commits._replay_generation
+    before = commits._store_version()
+    with closing(sqlite3.connect(service.store.db_path, isolation_level=None)) as writer:
+        writer.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+    after = commits._store_version()
+    assert after[1] == before[1]
+    assert after[2] == before[2]
+    assert after[3][0][2] > before[3][0][2]
+    assert service.get_timeline_verified_head(service.test_project, "main", authorize=lambda: None) == cold
+    assert calls == []
+    assert commits._replay_generation == generation
+
+
+def test_external_commit_then_truncate_checkpoint_still_forces_replay(service, monkeypatch):
+    commits, cold, calls, second = _primed_warm_head(service, monkeypatch)
+    before = commits._store_version()
+    with closing(sqlite3.connect(service.store.db_path, isolation_level=None)) as writer:
+        writer.execute(
+            "UPDATE projects SET name=COALESCE(name, '') || ' external' WHERE id=?",
+            (service.test_project,))
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    after = commits._store_version()
+    # Checkpoint-shaped file movement must not hide the intervening commit.
+    assert after[2] != before[2]
+    assert service.get_timeline_verified_head(service.test_project, "main", authorize=lambda: None) == cold
+    assert calls == [second["receipt"]["receipt_id"]]
+
+
+def test_external_raw_db_append_still_forces_replay(service, monkeypatch):
+    commits, cold, calls, second = _primed_warm_head(service, monkeypatch)
+    before = commits._store_version()
+    with service.store.db_path.open("ab") as stream:
+        stream.write(b"\0" * 4096)
+    after = commits._store_version()
+    assert after[1] == before[1]
+    assert after[2] == before[2]
+    assert after[3][0][2] == before[3][0][2] + 4096
+    assert service.get_timeline_verified_head(service.test_project, "main", authorize=lambda: None) == cold
+    assert calls == [second["receipt"]["receipt_id"]]
+
+
+def test_external_rolled_back_spill_still_forces_replay(service, monkeypatch):
+    commits, cold, calls, second = _primed_warm_head(service, monkeypatch)
+    before = commits._store_version()
+    with closing(sqlite3.connect(service.store.db_path, isolation_level=None)) as writer:
+        writer.execute("PRAGMA cache_size=10")
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            writer.execute("CREATE TABLE rollback_spill (payload TEXT)")
+            for _index in range(50):
+                writer.execute("INSERT INTO rollback_spill VALUES (zeroblob(8192))")
+            spilled_wal = commits._physical_version()[0][1][2]
+            assert spilled_wal > before[3][1][2]
+        finally:
+            writer.execute("ROLLBACK")
+    after = commits._store_version()
+    assert after[1] == before[1]
+    assert after[2] == before[2]
+    assert service.get_timeline_verified_head(service.test_project, "main", authorize=lambda: None) == cold
+    assert calls == [second["receipt"]["receipt_id"]]
+
+
 def test_history_row_mutation_during_both_verifications_refuses_result(service, monkeypatch):
     from runtime_protocol.errors import HeadBusyError
 

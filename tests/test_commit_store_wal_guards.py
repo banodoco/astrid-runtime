@@ -169,3 +169,105 @@ def test_sqlite_file_replacement_during_snapshot_is_refused(tmp_path, suffix):
         assert not connection.in_transaction
     finally:
         store.close()
+
+
+def _mutated_version(before, *, total_changes=None, data_version=None, file_sizes=None, file_field=None):
+    files = [list(entry) if entry is not None else None for entry in before[3]]
+    for index, size in (file_sizes or {}).items():
+        files[index][2] = size
+    if file_field is not None:
+        index, offset, value = file_field
+        files[index][offset] = value
+    counters = list(before[:3])
+    if total_changes is not None:
+        counters[1] = total_changes
+    if data_version is not None:
+        counters[2] = data_version
+    return (*counters, tuple(tuple(entry) if entry is not None else None for entry in files), *before[4:])
+
+
+def _sampled_version(commits):
+    # First read access creates the WAL/SHM sidecars the sample stats first.
+    commits._connection.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+    before = commits._store_version()
+    assert before[3][0] is not None and before[3][1] is not None
+    return before
+
+
+def test_checkpoint_movement_with_flat_counters_matches_only_under_allowance(tmp_path):
+    store, commits = _commit_store(tmp_path / "realm")
+    try:
+        before = _sampled_version(commits)
+        after = _mutated_version(before, file_sizes={0: before[3][0][2] + 8192, 1: 0})
+
+        assert _same_store_version(before, after, allow_checkpoint=True)
+        assert not _same_store_version(before, after)
+    finally:
+        store.close()
+
+
+def test_wal_growth_is_refused_under_checkpoint_allowance(tmp_path):
+    store, commits = _commit_store(tmp_path / "realm")
+    try:
+        before = _sampled_version(commits)
+        after = _mutated_version(before, file_sizes={0: before[3][0][2] + 8192,
+                                                     1: before[3][1][2] + 8192})
+
+        assert not _same_store_version(before, after, allow_checkpoint=True)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("counter", ["total_changes", "data_version"], ids=["total_changes", "data_version"])
+def test_checkpoint_shaped_movement_with_moved_counter_is_refused(tmp_path, counter):
+    store, commits = _commit_store(tmp_path / "realm")
+    try:
+        before = _sampled_version(commits)
+        moved = {counter: before[1 if counter == "total_changes" else 2] + 1}
+        after = _mutated_version(before, file_sizes={0: before[3][0][2] + 8192, 1: 0}, **moved)
+
+        assert not _same_store_version(before, after, allow_checkpoint=True)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("file_index,offset", [
+    (0, 1),
+    (1, 1),
+    (0, 5),
+    (1, 5),
+    (0, 6),
+    (1, 6),
+], ids=["database_inode", "wal_inode", "database_owner", "wal_owner", "database_mode", "wal_mode"])
+def test_checkpoint_allowance_keeps_identity_owner_and_mode_fences(tmp_path, file_index, offset):
+    store, commits = _commit_store(tmp_path / "realm")
+    try:
+        before = _sampled_version(commits)
+        original = before[3][file_index][offset]
+        # _same_store_version requires exact owner/mode equality; toggle to move.
+        changed = original ^ 0o020 if offset == 6 else original + 1
+        after = _mutated_version(before, file_sizes={0: before[3][0][2] + 8192, 1: 0},
+                                 file_field=(file_index, offset, changed))
+
+        assert not _same_store_version(before, after, allow_checkpoint=True)
+    finally:
+        store.close()
+
+
+def test_file_size_well_formedness_rejects_raw_appended_bytes(tmp_path):
+    store, commits = _commit_store(tmp_path / "realm")
+    try:
+        before = _sampled_version(commits)
+        # Uncheckpointed content still lives in the WAL, so the DB file is
+        # legitimately smaller than the header page count; only a completed
+        # backfill makes the sizes well-formed for memo retention.
+        assert not commits._file_sizes_well_formed(before)
+        commits._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        checkpointed = commits._store_version()
+        assert commits._file_sizes_well_formed(checkpointed)
+        appended = _mutated_version(checkpointed, file_sizes={0: checkpointed[3][0][2] + 4096})
+        assert not commits._file_sizes_well_formed(appended)
+        torn_wal = _mutated_version(checkpointed, file_sizes={1: 100})
+        assert not commits._file_sizes_well_formed(torn_wal)
+    finally:
+        store.close()

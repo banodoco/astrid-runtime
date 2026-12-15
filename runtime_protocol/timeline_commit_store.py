@@ -530,6 +530,23 @@ class TimelineCommitStore:
                 return f"{name} owner uid {value[-2]} differs from root and installed runtime package owner uid {version[4]}"
         return None
 
+    def _file_sizes_well_formed(self, version):
+        """True when DB/WAL sizes match SQLite's own framing of the live DB.
+
+        Checkpoint backfill extends the DB exactly to the header page count
+        and keeps WAL frames whole; raw appended bytes fail here even though
+        their sizes mimic checkpoint movement.
+        """
+        connection = cast(sqlite3.Connection, self._connection)
+        page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+        database, wal = version[3][0], version[3][1]
+        if database is None or database[2] != (
+                connection.execute("PRAGMA page_count").fetchone()[0] * page_size):
+            return False
+        if wal is not None and wal[2] and (wal[2] - 32) % (page_size + 24):
+            return False
+        return True
+
     @contextmanager
     def _read_transaction(self):
         with self.store._mutex:
@@ -1322,11 +1339,19 @@ class TimelineCommitStore:
                     raise _head_busy("isolated-read pin", _moved_components(version, pinned_at), _PostReadMovement)
 
                 memo_allowed = self._memo_failure(version) is None
-                if not _same_store_version(self._replay_store_version, version):
+                if not _same_store_version(self._replay_store_version, version, allow_checkpoint=True):
                     self.clear_replay_memo()
                     self._replay_store_version = version
-                elif not memo_allowed and (self._replay_memo or any(self._history_state.values())):
-                    self.clear_replay_memo()
+                else:
+                    if not _same_store_version(self._replay_store_version, version):
+                        if self._file_sizes_well_formed(version):
+                            # Checkpoint-only movement: keep proofs, re-anchor.
+                            self._replay_store_version = version
+                        else:
+                            self.clear_replay_memo()
+                            self._replay_store_version = version
+                    if not memo_allowed and (self._replay_memo or any(self._history_state.values())):
+                        self.clear_replay_memo()
                 generation = self._replay_generation
                 reader = TimelineCommitStore(
                     TimelineReadSnapshot(self.store, connection),
