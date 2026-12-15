@@ -173,7 +173,7 @@ def test_headed_timeline_is_refused_untouched(service):
 def test_non_empty_headless_shell_is_refused_untouched(service):
     runtime, project = service
     payload = copy.deepcopy(empty_bootstrap_document(project, "main", "non-empty")["parent_revision"]["payload"])
-    payload["config"] = {"clips": [], "tracks": [{"id": "picture", "kind": "visual", "role": "output", "opaque": [None, False]}]}
+    payload["config"] = {"clips": [], "tracks": [{"id": "picture", "kind": "visual", "status": "output", "opaque": [None, False]}]}
     _shell(runtime, project, parent="non-empty", payload=payload)
     _refused_untouched(runtime, lambda: runtime.create_timeline(project, "main", idempotency_key="adopt"))
     assert _head(runtime, project)["head_publication_id"] is None

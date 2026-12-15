@@ -137,15 +137,16 @@ def test_pinned_compiled_timeline_schema_remains_strict() -> None:
     invalid = {"tracks": [], "clips": "not-a-list"}
     assert list(Draft7Validator(canonical).iter_errors(invalid))
 
-    role_config = {
-        "tracks": [{"id": "source", "kind": "visual", "label": "Source", "role": "source"}],
+    status_config = {
+        "tracks": [{"id": "source", "kind": "visual", "label": "Source", "status": "reference"}],
         "clips": [],
     }
-    assert not list(Draft7Validator(canonical).iter_errors(role_config))
+    assert not list(Draft7Validator(canonical).iter_errors(status_config))
     track_schema = canonical["properties"]["tracks"]["items"]
-    assert "role" not in track_schema["required"]
-    role_config["tracks"][0]["role"] = "draft"
-    assert list(Draft7Validator(canonical).iter_errors(role_config))
+    assert "status" not in track_schema["required"]
+    assert "role" not in track_schema["properties"]
+    status_config["tracks"][0]["status"] = "bogus"
+    assert list(Draft7Validator(canonical).iter_errors(status_config))
 
 
 def test_canonical_clip_fit_and_track_placement_markers_are_closed_and_validated() -> None:
@@ -210,13 +211,13 @@ def test_materialized_timeline_schema_provenance_and_compatible_raw_field_reuse(
     provenance = json.loads(TIMELINE_SCHEMA_PROVENANCE_PATH.read_text(encoding="utf-8"))
     digest = hashlib.sha256(TIMELINE_SCHEMA_PATH.read_bytes()).hexdigest()
     composition = _schema()
-    raw_role = composition["$defs"]["RawTrack"]["properties"]["role"]
+    raw_status = composition["$defs"]["RawTrack"]["properties"]["status"]
 
-    assert schema["properties"]["tracks"]["items"]["properties"]["role"]["enum"] == ["output", "source"]
+    assert schema["properties"]["tracks"]["items"]["properties"]["status"] == {"$ref": "#/definitions/TimelineStatus"}
     assert provenance["sha256"] == digest
     assert provenance["base_sha256"] == "f52b82024ecd44a5e6c9c68d5cb326d50d70efe9aaad6f8ac6352ea1c87b97b1"
-    assert provenance["role_extension"]["source_commit"] == "3bd1d019715de79cd54aa208cf26de10427c29d5"
-    assert provenance["role_extension"]["source_artifact_sha256"] == provenance["base_sha256"]
+    assert provenance["status_extension"]["source_commit"] == "3bd1d019715de79cd54aa208cf26de10427c29d5"
+    assert provenance["status_extension"]["source_artifact_sha256"] == provenance["base_sha256"]
     assert provenance["runtime_meta_extension"]["owner"] == "astrid-runtime"
     assert provenance["runtime_appearance_extension"]["owner"] == "astrid-runtime"
     assert provenance["runtime_appearance_extension"]["properties"] == [
@@ -224,7 +225,8 @@ def test_materialized_timeline_schema_provenance_and_compatible_raw_field_reuse(
         "TimelineConfig.tracks[].app.clipPlacementVersion",
         "TimelineConfig.tracks[].app.scaleAppliesToPositionedClips",
     ]
-    assert raw_role == {"$ref": "timeline-config.schema.json#/properties/tracks/items/properties/role"}
+    assert raw_status == {"$ref": "timeline-config.schema.json#/definitions/TimelineStatus"}
+    assert composition["$defs"]["RawTrack"]["properties"]["role"] is False
 
 
 def test_meta_is_bounded_opaque_and_available_on_all_v1_locations() -> None:

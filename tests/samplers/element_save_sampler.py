@@ -54,7 +54,7 @@ def _seed(service):
         project, "main", head["head_revision_id"],
     )
     calls = [{"schema_version": 1, "op": "track.create", "version": "1", "select": "parent",
-              "args": {"row": {"id": "picture", "kind": "visual", "role": "output"}}}]
+              "args": {"row": {"id": "picture", "kind": "visual", "status": "output"}}}]
     calls.extend({
         "schema_version": 1, "op": "clip.add", "version": "1", "select": "parent",
         "args": {"row": {"id": f"seed-{index}", "clipType": "text", "track": "picture",
@@ -85,7 +85,7 @@ def _add_request(service, project, index):
     calls = []
     if index == 0:
         calls.append({"schema_version": 1, "op": "track.create", "version": "1", "select": "parent",
-                      "args": {"row": {"id": "overlay", "kind": "visual", "role": "output"}}})
+                      "args": {"row": {"id": "overlay", "kind": "visual", "status": "output"}}})
     calls.append({"schema_version": 1, "op": "clip.add", "version": "1", "select": "parent",
                   "args": {"row": row}})
     captured = execute(bundle_from_document(document), calls).commands

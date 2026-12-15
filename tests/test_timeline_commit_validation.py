@@ -351,7 +351,7 @@ def test_transitive_config_schema_rejects_bool_as_number_without_inserting_defau
         "tracks"
     ] = [track]
     validate_commit_value(value, "PreparedCommit")
-    assert "role" not in track
+    assert "status" not in track
     track["volume"] = True
     with pytest.raises(ValidationError):
         validate_commit_value(value, "PreparedCommit")

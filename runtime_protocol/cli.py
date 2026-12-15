@@ -125,6 +125,14 @@ def _parser():
     repair.add_argument("--generation-id")
     repair.add_argument("--timeout", type=float, default=DEFAULT_UPGRADE_TIMEOUT_SECONDS)
     repair.add_argument("--confirm", required=True)
+    track_status = sub.add_parser(
+        "migrate-track-status",
+        help="one-off timeline-track-status/v1: write a copy of a backup with track role converted to status",
+    )
+    track_status.add_argument("--backup", required=True, help="source backup directory; never modified")
+    track_status.add_argument("--destination", required=True, help="new backup directory; must not exist")
+    track_status.add_argument("--key-path", required=True, help="the source backup's authentication key; signs the new backup")
+    track_status.add_argument("--confirm", required=True, help="exactly 'MIGRATE TRACK STATUS <realm id>'")
     compact = sub.add_parser("compact", help="offline expired receipt and terminal spec compaction; requires a stopped runtime")
     compact.add_argument("--root", required=True)
     compact.add_argument("--confirm", required=True)
@@ -316,6 +324,16 @@ def _main(args):
                 template_model_map=args.template_model_map,
                 timeout_seconds=args.timeout, confirmation=args.confirm,
             )
+        except RuntimeErrorBase as exc:
+            print(json.dumps({"ok": False, "error": exc.as_dict()}, sort_keys=True))
+            return 1
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    if args.command == "migrate-track-status":
+        from .timeline_status_migration import migrate_backup_track_status
+        try:
+            result = migrate_backup_track_status(args.backup, args.destination, key_path=args.key_path,
+                                                 confirmation=args.confirm)
         except RuntimeErrorBase as exc:
             print(json.dumps({"ok": False, "error": exc.as_dict()}, sort_keys=True))
             return 1
