@@ -125,13 +125,14 @@ def test_prepared_schema_accepts_canonical_and_drawable_legacy_visual_fields(vis
 @pytest.mark.parametrize("location", ["parent", "internal"])
 @pytest.mark.parametrize("field,malformed", [
     ("tracks", {}), ("tracks", [None]), ("tracks", [{"id": 4}]),
-    ("tracks", [{"role": "output"}]), ("tracks", [{"status": "draft-ish"}]),
+    ("tracks", [{"role": "draft"}]), ("tracks", [{"status": "draft-ish"}]),
     ("clips", [{"role": "source"}]), ("clips", [{"status": "x-"}]), ("clips", {}), ("clips", [None]),
     ("clips", [{"track": []}]),
     ("effects", {}), ("effects", [False]), ("assets", {}),
     ("audio", {}), ("audio", [False]), ("layout", []),
     ("registry", []), ("output", []), ("output", {"fps": False}),
     ("output", {"fps": {"numerator": "bad"}}), ("playback", []),
+    pytest.param("tracks", [{"role": "output"}], id="tracks-role-output"),
 ])
 def test_malformed_known_raw_containers_refuse_422(location, field, malformed):
     value = prepared()
