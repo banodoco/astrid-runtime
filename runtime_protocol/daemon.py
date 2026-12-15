@@ -99,6 +99,7 @@ class RuntimeDaemon:
         from astrid_runtime.update import UpdateAdmission
         self.update_admission = UpdateAdmission(self)
         self._startup_identity = None
+        self._loaded_manifest = None
         self._startup_identity_instance_id = None
         self.service = None
         self.httpd = None
@@ -169,6 +170,24 @@ class RuntimeDaemon:
                 runtime_checkout=self._identity_runtime_checkout,
                 agent_checkout=self._identity_agent_checkout)
             self._startup_identity_instance_id = self.instance_id
+        # One manifest per process: modules stay loaded across an in-process
+        # instance rotation, so re-seeding could bless files edited since import.
+        if (getattr(self, "_loaded_manifest", None) is None
+                and isinstance(self._startup_identity, dict)
+                and self._startup_identity.get("managed_by") == "source"):
+            from .source_identity import LoadedSourceManifest
+            self._loaded_manifest = LoadedSourceManifest(
+                self._identity_runtime_checkout, self._identity_agent_checkout)
+            self._loaded_manifest.install()
+        manifest = getattr(self, "_loaded_manifest", None)
+        if manifest is not None:
+            manifest.refresh()
+
+    @property
+    def loaded_manifest(self):
+        """{key: sha256} of source files this owner loaded; None unless a source owner."""
+        manifest = getattr(self, "_loaded_manifest", None)
+        return None if manifest is None else manifest.refresh()
 
     def _catalog_owner_valid(self, proof):
         return self.service is not None and self.service.validate_catalog_admission(proof)
@@ -349,17 +368,21 @@ class RuntimeDaemon:
             except Exception:
                 self._shutdown_http()
                 raise
-        if self.owner_lock and sys.platform == "linux":
+        if self.owner_lock and sys.platform in ("linux", "darwin"):
             from . import process_binding
             from .native_owner_peer import OwnerPeerListener
-            # The denied-pidfd sandbox still has no native custody. Do not
-            # advertise or attempt a PID-based substitute there.
+            # The denied-pidfd sandbox still has no native custody. The
+            # Darwin listener is daemon-origin, never inherited or a PID
+            # signal fallback. Publish readiness only after it binds.
             if process_binding.supported():
                 try:
                     self._native_owner_listener = OwnerPeerListener(self.instance_id)
-                except OSError as exc:
+                except (OSError, process_binding.ProcessBindingError) as exc:
+                    if sys.platform == "linux" and not isinstance(exc, OSError):
+                        raise
                     self._shutdown_http()
-                    raise ConflictError(f"native Linux Runtime owner listener unavailable: {exc}") from exc
+                    name = "Darwin" if sys.platform == "darwin" else "Linux"
+                    raise ConflictError(f"native {name} Runtime owner listener unavailable: {exc}") from exc
         try:
             owner = self.service.catalog_admission(self.instance_id)
             # Persist the observed epoch before readiness publication.  A restored
@@ -377,10 +400,12 @@ class RuntimeDaemon:
                 self.door_thread.start()
             if self.services is not None and self.services.services:
                 from .services import ServiceSupervisor
-                self.service_supervisor = ServiceSupervisor(self.services, support_root=self.support_root,
-                    realm_root=self.root, realm_id=self.service.realm["id"], runtime_endpoint=self.endpoint,
-                    log_directory=self.log_directory)
                 try:
+                    self.service_supervisor = ServiceSupervisor(self.services, support_root=self.support_root,
+                        realm_root=self.root, realm_id=self.service.realm["id"], runtime_endpoint=self.endpoint,
+                        log_directory=self.log_directory)
+                    if sys.platform in ("linux", "darwin"):
+                        self.service_supervisor.runtime_instance_id = self.instance_id
                     self.service_supervisor.start()
                 except BaseException:
                     self.stop()

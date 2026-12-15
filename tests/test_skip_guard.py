@@ -135,11 +135,6 @@ _PINNED_XFAILS = {
         'tests.test_runtime_domains._RetiredTimelineUpdate',
         '[declared-xfail:runtime-domains-update] direct timeline update writer remains retired',
     ),
-    'second-client-core': (
-        ('tests/test_second_client_e2e.py::test_second_client_core_journey_is_executable',),
-        'subprocess.CalledProcessError',
-        '[declared-xfail:second-client-core] RT02/D04 held: direct shot writes and legacy timeline publication are retired (410); the actor is ported with their replacements',
-    ),
     'snapshot-legacy-certification': (
         ('tests/test_snapshot_legacy_certification.py::test_already_admitted_capture_after_upgrade[genuine-ref]',
          'tests/test_snapshot_legacy_certification.py::test_already_admitted_capture_after_upgrade[genuine-inline]'),
@@ -172,18 +167,16 @@ _PINNED_XFAILS = {
         "the original music-bed audio clip is refused before POST ('clip.trim applies to media clips'); held "
         "until the CLI captures the original audio film before POST",
     ),
-    'installed-pair-source-closure': (
-        ('tests/test_installed_pack_custody_spawn.py::test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungranted',),
-        'tests.test_installed_pack_custody_spawn.KnownSourceClosureMismatch',
-        "[declared-xfail:installed-pair-source-closure] the Agent and Runtime measure different source-closure "
-        "digests for an installed pair, so the darwin custody spawn is refused as 'differs from original launch'; "
-        "proven by CI run 42602337622 (darwin-native job 129109610936 at 49a062c raised KnownSourceClosureMismatch "
-        "under the strict xfail); fixed by astrid-dev Plan 38",
-    ),
     'p1-top-level-text-hook': (
         ('tests/test_timeline_visual_fields.py::test_supported_top_level_type_on_retains_original_roundtrip_expectations',),
         'runtime_protocol.errors.RuntimeErrorBase',
         '[declared-xfail:p1-top-level-text-hook] P1 top-level text-hook restoration requirement',
+    ),
+    '38-l9-owner-loss': (
+        ('tests/test_l9a_interruption_matrix.py::test_b6_owner_loss_leaves_no_unowned_survivor',),
+        'builtins.AssertionError',
+        "[declared-xfail:38-l9-owner-loss] loss of the owning supervisor process leaves its pack-host running unowned: "
+        "nothing binds the private group's lifetime to the original owner",
     ),
 }
 

@@ -342,7 +342,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         length = int(value, 10)
         maximum = self.MAX_BODY_BYTES if limit is None else limit
         if length > maximum:
-            raise BodyTooLargeError(f"request body exceeds {maximum} byte limit")
+            raise BodyTooLargeError(f"request body exceeds {maximum} byte limit", limit=maximum, size=length)
         return length
 
     def _binary_chunks(self):
@@ -375,7 +375,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                     return
                 total += size
                 if total > maximum:
-                    raise BodyTooLargeError(f"request body exceeds {maximum} byte limit")
+                    raise BodyTooLargeError(f"request body exceeds {maximum} byte limit", limit=maximum)
                 remaining = size
                 while remaining:
                     chunk = self.rfile.read(min(remaining, IO_CHUNK_BYTES))
@@ -859,6 +859,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 )
                 health["identity"] = getattr(daemon, "startup_identity", None)
                 health["services"] = daemon.service_status()
+                if self._is_owner_identity_probe():
+                    loaded = getattr(daemon, "loaded_manifest", None)
+                    if loaded is not None:
+                        health["loaded_manifest"] = loaded
             return self._send(200, health)
         if path == ["v1", "credentials"] and method == "POST":
             self._identity("credentials:provision")
