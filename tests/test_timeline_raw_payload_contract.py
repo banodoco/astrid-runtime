@@ -132,6 +132,7 @@ def test_prepared_schema_accepts_canonical_and_drawable_legacy_visual_fields(vis
     ("audio", {}), ("audio", [False]), ("layout", []),
     ("registry", []), ("output", []), ("output", {"fps": False}),
     ("output", {"fps": {"numerator": "bad"}}), ("playback", []),
+    pytest.param("tracks", [{"role": "output"}], id="tracks-role-output"),
 ])
 def test_malformed_known_raw_containers_refuse_422(location, field, malformed):
     value = prepared()
@@ -164,14 +165,6 @@ def test_raw_openness_does_not_open_outer_envelopes(location):
 def test_malformed_parent_containers_refuse_422(field, malformed):
     value = prepared()
     value["canonical_document"]["parent_revision"]["payload"][field] = malformed
-    with pytest.raises(ValidationError) as caught:
-        validate_commit_value(value, "PreparedCommit")
-    assert caught.value.status == 422
-
-
-def test_retired_output_track_role_is_refused():
-    value = prepared()
-    value["canonical_document"]["parent_revision"]["payload"]["config"]["tracks"] = [{"role": "output"}]
     with pytest.raises(ValidationError) as caught:
         validate_commit_value(value, "PreparedCommit")
     assert caught.value.status == 422
