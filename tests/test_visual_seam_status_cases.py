@@ -40,6 +40,8 @@ def test_status_fixture_covers_every_required_case():
 def test_seam_status_extent_and_export_agree(case):
     parent, child, expect = case["parent"], case["child"], case["expect"]
     parent, child = json.loads(json.dumps((parent, child)))
+    if "parentStatuses" in case:
+        parent["config"]["meta"] = {"astrid": {"statuses": case["parentStatuses"]}}
     authored = json.dumps(child, sort_keys=True)
     shots = {("s-0", "sr-0"): {"internal_timeline_revision_id": "ir-0"}}
     report, metadata = admit_closure(parent, shots, {"ir-0": {"payload": child}}, timeline_id="main", materialize=True)

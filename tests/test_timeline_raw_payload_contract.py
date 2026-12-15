@@ -125,7 +125,7 @@ def test_prepared_schema_accepts_canonical_and_drawable_legacy_visual_fields(vis
 @pytest.mark.parametrize("location", ["parent", "internal"])
 @pytest.mark.parametrize("field,malformed", [
     ("tracks", {}), ("tracks", [None]), ("tracks", [{"id": 4}]),
-    ("tracks", [{"role": "output"}]), ("tracks", [{"status": "draft-ish"}]),
+    ("tracks", [{"role": "draft"}]), ("tracks", [{"status": "draft-ish"}]),
     ("clips", [{"role": "source"}]), ("clips", [{"status": "x-"}]), ("clips", {}), ("clips", [None]),
     ("clips", [{"track": []}]),
     ("effects", {}), ("effects", [False]), ("assets", {}),
@@ -164,6 +164,14 @@ def test_raw_openness_does_not_open_outer_envelopes(location):
 def test_malformed_parent_containers_refuse_422(field, malformed):
     value = prepared()
     value["canonical_document"]["parent_revision"]["payload"][field] = malformed
+    with pytest.raises(ValidationError) as caught:
+        validate_commit_value(value, "PreparedCommit")
+    assert caught.value.status == 422
+
+
+def test_retired_output_track_role_is_refused():
+    value = prepared()
+    value["canonical_document"]["parent_revision"]["payload"]["config"]["tracks"] = [{"role": "output"}]
     with pytest.raises(ValidationError) as caught:
         validate_commit_value(value, "PreparedCommit")
     assert caught.value.status == 422
