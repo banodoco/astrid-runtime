@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -12,6 +13,8 @@ import pytest
 from runtime_protocol.errors import HeadBusyError, ProtocolError
 from runtime_protocol.store import RealmStore
 from runtime_protocol.timeline_commit_store import TimelineCommitStore, _same_store_version
+from test_timeline_commit_history_reuse import _backfill_keeps_warm_head, _primed_warm_head
+from test_timeline_commit_port import service
 
 
 def _commit_store(root):
@@ -194,41 +197,64 @@ def _sampled_version(commits):
     return before
 
 
-def test_checkpoint_movement_with_flat_counters_matches_only_under_allowance(tmp_path):
-    store, commits = _commit_store(tmp_path / "realm")
-    try:
-        before = _sampled_version(commits)
-        after = _mutated_version(before, file_sizes={0: before[3][0][2] + 8192, 1: 0})
-
-        assert _same_store_version(before, after, allow_checkpoint=True)
-        assert not _same_store_version(before, after)
-    finally:
-        store.close()
+def _head(service):
+    return service.get_timeline_verified_head(service.test_project, "main", authorize=lambda: None)
 
 
-def test_wal_growth_is_refused_under_checkpoint_allowance(tmp_path):
-    store, commits = _commit_store(tmp_path / "realm")
-    try:
-        before = _sampled_version(commits)
-        after = _mutated_version(before, file_sizes={0: before[3][0][2] + 8192,
-                                                     1: before[3][1][2] + 8192})
+def test_checkpoint_movement_with_flat_counters_matches_only_under_allowance(service, monkeypatch):
+    commits, cold, calls, _second = _primed_warm_head(service, monkeypatch)
+    before = _sampled_version(commits)
+    shaped = _mutated_version(before, file_sizes={0: before[3][0][2] + 8192, 1: 0})
 
-        assert not _same_store_version(before, after, allow_checkpoint=True)
-    finally:
-        store.close()
+    assert _same_store_version(before, shaped, allow_checkpoint=True)
+    assert not _same_store_version(before, shaped)
+
+    # A real backfill is checkpoint movement with the WAL left untouched. The
+    # isolated verified head keeps its warm proofs through it, which is what
+    # the allowance buys; strict comparison would replay.
+    before, after = _backfill_keeps_warm_head(service, commits, cold, calls)
+    assert _same_store_version(before, after, allow_checkpoint=True)
+    assert not _same_store_version(before, after)
+
+
+def test_wal_growth_is_refused_under_checkpoint_allowance(service, monkeypatch):
+    commits, cold, calls, second = _primed_warm_head(service, monkeypatch)
+    _backfill_keeps_warm_head(service, commits, cold, calls)
+    before = _sampled_version(commits)
+    grown = _mutated_version(before, file_sizes={0: before[3][0][2] + 8192,
+                                                 1: before[3][1][2] + 8192})
+
+    assert not _same_store_version(before, grown, allow_checkpoint=True)
+
+    # Whole frames appended outside SQLite leave every size well-formed, so
+    # only the moved WAL size shows that the store changed. The proofs go.
+    page_size = service.store.conn.execute("PRAGMA page_size").fetchone()[0]
+    with Path(str(service.store.db_path) + "-wal").open("ab") as stream:
+        stream.write(b"\0" * (page_size + 24))
+    after = commits._store_version()
+    assert after[1] == before[1]
+    assert after[2] == before[2]
+    assert after[3][1][2] == before[3][1][2] + page_size + 24
+    assert _head(service) == cold
+    assert calls == [second["receipt"]["receipt_id"]]
 
 
 @pytest.mark.parametrize("counter", ["total_changes", "data_version"], ids=["total_changes", "data_version"])
-def test_checkpoint_shaped_movement_with_moved_counter_is_refused(tmp_path, counter):
-    store, commits = _commit_store(tmp_path / "realm")
-    try:
-        before = _sampled_version(commits)
-        moved = {counter: before[1 if counter == "total_changes" else 2] + 1}
-        after = _mutated_version(before, file_sizes={0: before[3][0][2] + 8192, 1: 0}, **moved)
+def test_checkpoint_shaped_movement_with_moved_counter_is_refused(service, monkeypatch, counter):
+    commits, cold, calls, second = _primed_warm_head(service, monkeypatch)
+    _backfill_keeps_warm_head(service, commits, cold, calls)
+    before = _sampled_version(commits)
+    moved = {counter: before[1 if counter == "total_changes" else 2] + 1}
+    after = _mutated_version(before, file_sizes={0: before[3][0][2] + 8192, 1: 0}, **moved)
 
-        assert not _same_store_version(before, after, allow_checkpoint=True)
-    finally:
-        store.close()
+    assert not _same_store_version(before, after, allow_checkpoint=True)
+
+    # A committed external write moves data_version while checkpoint
+    # retention is active; the warm proofs must not absorb it.
+    with closing(sqlite3.connect(service.store.db_path, isolation_level=None)) as writer:
+        writer.execute("CREATE TABLE external_counter_move (value TEXT)")
+    assert _head(service) == cold
+    assert calls == [second["receipt"]["receipt_id"]]
 
 
 @pytest.mark.parametrize("file_index,offset", [
@@ -239,19 +265,25 @@ def test_checkpoint_shaped_movement_with_moved_counter_is_refused(tmp_path, coun
     (0, 6),
     (1, 6),
 ], ids=["database_inode", "wal_inode", "database_owner", "wal_owner", "database_mode", "wal_mode"])
-def test_checkpoint_allowance_keeps_identity_owner_and_mode_fences(tmp_path, file_index, offset):
-    store, commits = _commit_store(tmp_path / "realm")
-    try:
-        before = _sampled_version(commits)
-        original = before[3][file_index][offset]
-        # _same_store_version requires exact owner/mode equality; toggle to move.
-        changed = original ^ 0o020 if offset == 6 else original + 1
-        after = _mutated_version(before, file_sizes={0: before[3][0][2] + 8192, 1: 0},
-                                 file_field=(file_index, offset, changed))
+def test_checkpoint_allowance_keeps_identity_owner_and_mode_fences(service, monkeypatch, file_index, offset):
+    commits, cold, calls, second = _primed_warm_head(service, monkeypatch)
+    _backfill_keeps_warm_head(service, commits, cold, calls)
+    before = _sampled_version(commits)
+    original = before[3][file_index][offset]
+    # _same_store_version requires exact owner/mode equality; toggle to move.
+    changed = original ^ 0o020 if offset == 6 else original + 1
+    after = _mutated_version(before, file_sizes={0: before[3][0][2] + 8192, 1: 0},
+                             file_field=(file_index, offset, changed))
 
-        assert not _same_store_version(before, after, allow_checkpoint=True)
-    finally:
-        store.close()
+    assert not _same_store_version(before, after, allow_checkpoint=True)
+    if offset == 6 and sys.platform != "win32":
+        # Owner and inode moves need privileges or file replacement; the
+        # mode fence is the one a test can trip for real while retention is
+        # active. The protection stays owner-only.
+        target = Path(str(service.store.db_path) + ("" if file_index == 0 else "-wal"))
+        os.chmod(target, original ^ 0o100)
+        assert _head(service) == cold
+        assert calls == [second["receipt"]["receipt_id"]]
 
 
 def test_file_size_well_formedness_rejects_raw_appended_bytes(tmp_path):

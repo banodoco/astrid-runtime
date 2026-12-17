@@ -1,5 +1,6 @@
 """Proof reuse must remain bounded by real SQLite writes."""
 from contextlib import closing
+from pathlib import Path
 import sqlite3
 
 import pytest
@@ -368,12 +369,19 @@ def _replay_observer(monkeypatch):
     return calls
 
 
-def _primed_warm_head(service, monkeypatch, *, before_baseline=None):
+def _pending_backfill(service):
+    # Committed before the warm baseline, so the baseline data_version
+    # already counts these frames; a later checkpoint only moves bytes.
+    with closing(sqlite3.connect(service.store.db_path, isolation_level=None)) as writer:
+        writer.execute("CREATE TABLE checkpoint_pages (payload TEXT)")
+        writer.execute("INSERT INTO checkpoint_pages VALUES (zeroblob(8192))")
+
+
+def _primed_warm_head(service, monkeypatch, *, before_baseline=_pending_backfill):
     provider(service)
     commit(service, body(service))
     second = commit(service, next_request(service), key="second")
-    if before_baseline is not None:
-        before_baseline()
+    before_baseline(service)
     commits, _ = service._timeline_commits()
     commits.clear_replay_memo()
     calls = _replay_observer(monkeypatch)
@@ -385,17 +393,14 @@ def _primed_warm_head(service, monkeypatch, *, before_baseline=None):
     return commits, cold, calls, second
 
 
-def test_warm_verified_head_survives_external_passive_checkpoint(service, monkeypatch):
-    def backfill_pages():
-        # Committed before the warm baseline, so the baseline data_version
-        # already counts these frames; a later checkpoint only moves bytes.
-        with closing(sqlite3.connect(service.store.db_path, isolation_level=None)) as writer:
-            writer.execute("CREATE TABLE checkpoint_pages (payload TEXT)")
-            writer.execute("INSERT INTO checkpoint_pages VALUES (zeroblob(8192))")
+def _backfill_keeps_warm_head(service, commits, cold, calls):
+    """Checkpoint the warm store for real and require the warm proofs to survive.
 
-    commits, cold, calls, _second = _primed_warm_head(
-        service, monkeypatch, before_baseline=backfill_pages)
-    generation = commits._replay_generation
+    Each "still forces replay" check pairs with this control, so it is known to
+    run while checkpoint retention is active: a store that discards proofs
+    across any file movement fails here instead. Returns the versions on
+    either side of the backfill.
+    """
     before = commits._store_version()
     with closing(sqlite3.connect(service.store.db_path, isolation_level=None)) as writer:
         writer.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
@@ -403,13 +408,22 @@ def test_warm_verified_head_survives_external_passive_checkpoint(service, monkey
     assert after[1] == before[1]
     assert after[2] == before[2]
     assert after[3][0][2] > before[3][0][2]
+    assert after[3][1][2] == before[3][1][2]
     assert service.get_timeline_verified_head(service.test_project, "main", authorize=lambda: None) == cold
     assert calls == []
+    return before, after
+
+
+def test_warm_verified_head_survives_external_passive_checkpoint(service, monkeypatch):
+    commits, cold, calls, _second = _primed_warm_head(service, monkeypatch)
+    generation = commits._replay_generation
+    _backfill_keeps_warm_head(service, commits, cold, calls)
     assert commits._replay_generation == generation
 
 
 def test_external_commit_then_truncate_checkpoint_still_forces_replay(service, monkeypatch):
     commits, cold, calls, second = _primed_warm_head(service, monkeypatch)
+    _backfill_keeps_warm_head(service, commits, cold, calls)
     before = commits._store_version()
     with closing(sqlite3.connect(service.store.db_path, isolation_level=None)) as writer:
         writer.execute(
@@ -425,6 +439,7 @@ def test_external_commit_then_truncate_checkpoint_still_forces_replay(service, m
 
 def test_external_raw_db_append_still_forces_replay(service, monkeypatch):
     commits, cold, calls, second = _primed_warm_head(service, monkeypatch)
+    _backfill_keeps_warm_head(service, commits, cold, calls)
     before = commits._store_version()
     with service.store.db_path.open("ab") as stream:
         stream.write(b"\0" * 4096)
@@ -432,6 +447,39 @@ def test_external_raw_db_append_still_forces_replay(service, monkeypatch):
     assert after[1] == before[1]
     assert after[2] == before[2]
     assert after[3][0][2] == before[3][0][2] + 4096
+    assert service.get_timeline_verified_head(service.test_project, "main", authorize=lambda: None) == cold
+    assert calls == [second["receipt"]["receipt_id"]]
+
+
+def test_external_wal_truncation_still_forces_replay(service, monkeypatch):
+    def pending_frames(service):
+        # A complete backfill, then committed frames that only rewrite an
+        # existing page: the DB already holds its header page count, so
+        # destroying those frames leaves checkpoint-shaped sizes.
+        with closing(sqlite3.connect(service.store.db_path, isolation_level=None)) as writer:
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            writer.execute("CREATE TABLE checkpoint_scratch (value TEXT)")
+            writer.execute("INSERT INTO checkpoint_scratch VALUES ('x')")
+            writer.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+            writer.execute("UPDATE checkpoint_scratch SET value='y'")
+
+    commits, cold, calls, second = _primed_warm_head(service, monkeypatch, before_baseline=pending_frames)
+    before = commits._store_version()
+    page_size = service.store.conn.execute("PRAGMA page_size").fetchone()[0]
+    pages = service.store.conn.execute("PRAGMA page_count").fetchone()[0]
+    assert before[3][0][2] == pages * page_size
+    assert before[3][1][2] > 0 and not (before[3][1][2] - 32) % (page_size + 24)
+
+    # Out of band: committed frames are destroyed, and no SQLite checkpoint
+    # reports it. Counters and the DB file are unchanged, so only the WAL
+    # size shows the store moved. The warm proofs must not survive it.
+    with Path(str(service.store.db_path) + "-wal").open("r+b") as stream:
+        stream.truncate(0)
+    after = commits._store_version()
+    assert after[1] == before[1]
+    assert after[2] == before[2]
+    assert after[3][0] == before[3][0]
+    assert after[3][1][2] == 0
     assert service.get_timeline_verified_head(service.test_project, "main", authorize=lambda: None) == cold
     assert calls == [second["receipt"]["receipt_id"]]
 
@@ -455,6 +503,13 @@ def test_external_rolled_back_spill_still_forces_replay(service, monkeypatch):
     assert after[2] == before[2]
     assert service.get_timeline_verified_head(service.test_project, "main", authorize=lambda: None) == cold
     assert calls == [second["receipt"]["receipt_id"]]
+    # Retention is available in this same store: once the spill is
+    # re-verified, a real backfill keeps the warm proofs. The control cannot
+    # precede the spill: once the WAL is fully backfilled, the next spilled
+    # write restarts it, and that restart moves data_version by itself, so
+    # the counter fence fires before the WAL size is examined.
+    calls.clear()
+    _backfill_keeps_warm_head(service, commits, cold, calls)
 
 
 def test_history_row_mutation_during_both_verifications_refuses_result(service, monkeypatch):
