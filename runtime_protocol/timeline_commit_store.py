@@ -547,6 +547,22 @@ class TimelineCommitStore:
             return False
         return True
 
+    def _checkpoint_movement_retains_proofs(self, before, after):
+        """True only when the movement is trusted checkpoint backfill.
+
+        SQLite's own checkpoint backfill extends the DB exactly to the header
+        page count while leaving the WAL bytes untouched, so the framing stays
+        well-formed and the WAL size is unchanged. Any WAL size movement (raw
+        truncation or appended frames) fails here even when it mimics
+        checkpoint framing, forcing re-verification.
+        """
+        if not self._file_sizes_well_formed(after):
+            return False
+        baseline_wal, wal = before[3][1], after[3][1]
+        if (wal is None) != (baseline_wal is None):
+            return False
+        return wal is None or wal[2] == baseline_wal[2]
+
     @contextmanager
     def _read_transaction(self):
         with self.store._mutex:
@@ -1344,7 +1360,7 @@ class TimelineCommitStore:
                     self._replay_store_version = version
                 else:
                     if not _same_store_version(self._replay_store_version, version):
-                        if self._file_sizes_well_formed(version):
+                        if self._checkpoint_movement_retains_proofs(self._replay_store_version, version):
                             # Checkpoint-only movement: keep proofs, re-anchor.
                             self._replay_store_version = version
                         else:
