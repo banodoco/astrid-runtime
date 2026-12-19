@@ -120,8 +120,8 @@ def test_popen_wait_lock_does_not_block_retained_wait_deadline():
 @pytest.mark.parametrize("consumer", ["host", "relay"])
 def test_cleanup_escalates_only_on_retained_wait_timeout(consumer):
     retained = SimpleNamespace(child=SimpleNamespace(pid=123), poll=Mock(return_value=None),
-                               wait=Mock(side_effect=[RetainedWaitTimeout("timeout"), -9]))
-    broker = SimpleNamespace(signal=Mock())
+                               wait=Mock(side_effect=[RetainedWaitTimeout("timeout"), -9]), close=Mock())
+    broker = SimpleNamespace(signal=Mock(), close=Mock())
     control, activation = Mock(), Mock()
     if consumer == "host":
         session = NativeHostSession.__new__(NativeHostSession)

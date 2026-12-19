@@ -754,7 +754,13 @@ def test_g1b_native_session_fake_launch_preserves_v1_or_consumes_closed_gate(tmp
     class FakeBroker:
         def __init__(self,**kwargs):broker_calls.append('reserve')
         def child_environment(self,argv,**kwargs):launched.append(list(argv));return {'FAKE_CUSTODY_ARGV':'retained'}
-        def wait_until_sealed(self):broker_calls.append('seal')
+        def bind_original_child(self,child,*,reap_guard):
+            assert child is fake_child and reap_guard is captured['retained'].guard
+            assert broker_calls==['reserve']
+            captured['original_child']=child
+        def wait_until_sealed(self):
+            if sys.platform=='darwin':assert captured['original_child'] is fake_child
+            broker_calls.append('seal')
         def abort_before_spawn(self):broker_calls.append('abort')
     custody=SimpleNamespace(RoleBoundCustodyBroker=FakeBroker,default_process_identity=lambda p:None,custody_wrapper_argv=lambda p:[p,'fake-wrapper'])
     monkeypatch.setitem(sys.modules,'astrid_runtime.custody_broker',custody)
@@ -766,7 +772,9 @@ def test_g1b_native_session_fake_launch_preserves_v1_or_consumes_closed_gate(tmp
         return fake_child
     monkeypatch.setattr('subprocess.Popen',popen)
     class FakeRetained:
-        def __init__(self,child):self.child=child
+        def __init__(self,child):
+            import threading
+            self.child=child;self.guard=threading.RLock();captured['retained']=self
         def bind_actor(self):broker_calls.append('bind-actor')
         def verify(self):return {'pid':81,'birth_id':'fake-host','uid':501}
     monkeypatch.setattr(supervisor,'RetainedProcess',FakeRetained)

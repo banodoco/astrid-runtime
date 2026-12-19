@@ -37,6 +37,13 @@
         }
       ]
     },
+    "loaded_manifest": {
+      "description": "Source owners only, on the owner identity probe: sha256 of every source file the owner loaded from its Runtime and agent checkouts, keyed runtime:<path> or agent:<path>. Source clients re-hash only these files.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"pattern": "^(runtime|agent):[^/].*$"},
+      "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    },
     "services": {
       "type": "array",
       "items": {

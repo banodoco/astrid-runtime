@@ -41,7 +41,6 @@ DARWIN_PENDING = (
 PENDING = {
     ("astrid_runtime/custody_broker.py", "LOCAL_PEERTOKEN"): DARWIN_PENDING,
     ("astrid_runtime/custody_broker.py", "audit_token_to_pid"): DARWIN_PENDING,
-    ("astrid_runtime/custody_broker.py", "proc_signal_with_audittoken"): DARWIN_PENDING,
     ("astrid_runtime/custody_broker.py", "task_name_for_pid"): DARWIN_PENDING,
 }
 

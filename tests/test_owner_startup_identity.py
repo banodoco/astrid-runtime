@@ -174,6 +174,26 @@ def test_unstamped_installed_roots_and_mixed_roots(tmp_path):
         capture_startup_identity(runtime_checkout=runtime, agent_checkout=agent, environ={})
 
 
+def test_installed_version_identity_is_read_from_anchored_version_metadata(tmp_path):
+    import json
+    from runtime_protocol.startup_identity import capture_startup_identity
+
+    version_root = tmp_path / "program" / "versions" / "abc123"
+    runtime, agent = version_root / "py" / "site-packages" / "astrid_runtime", version_root / "agent"
+    runtime.mkdir(parents=True)
+    agent.mkdir()
+    (version_root / "profile.json").write_text("{}", encoding="utf-8")
+    (version_root / "version.json").write_text(json.dumps({"identity": {
+        "release": 15, "managed_by": "pinokio"}}), encoding="utf-8")
+    assert capture_startup_identity(runtime_checkout=runtime, agent_checkout=agent, environ={}) == {
+        "release": 15, "managed_by": "pinokio",
+    }
+    assert capture_startup_identity(runtime_checkout=runtime, agent_checkout=agent,
+                                    environ={"ASTRID_INSTALL_RELEASE": "8"}) == {
+        "release": 8, "managed_by": None,
+    }
+
+
 def test_local_boundary_argv_carries_exact_profile_checkouts(tmp_path):
     from astrid_runtime.bootstrap import SourceProfile
     from astrid_runtime.runtime_boundary import LocalRuntimeBoundary

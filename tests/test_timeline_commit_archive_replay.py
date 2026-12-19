@@ -252,3 +252,62 @@ def test_http_bearer_scope_and_actor_binding_survive_archived_replay(service):
     with pytest.raises(ForbiddenError):
         missing_scope._route()
     assert _snapshot(service) == before
+
+
+def test_archived_timeline_history_still_verifies_at_startup(service):
+    """Archiving a timeline must not turn its accepted commits into "corrupt"
+    records: startup admission verifies every timeline's history, archived or not."""
+    from runtime_protocol.timeline_commit_store import TimelineCommitStore
+
+    auth_tests.provider(service)
+    _commit(service, auth_tests.body(service), key="archive-history-1")
+    change = {"op": "set", "ref": "parent", "path": ["meta"],
+              "before": {"state": "present", "value": {"org.example.timeline": {"note": "opening"}}},
+              "value": {"org.example.timeline": {"note": "revised"}}}
+    second = auth_tests.request(
+        service, commands=[{"schema_version": 1, "op": "doc.patch", "version": "1", "select": None,
+                            "args": {"changes": [change]}}],
+        label="Revise note", merge="fields", reads=[],
+        steps=[{"id": "note", "label": "Revised note", "intent": "Annotate", "tags": [],
+                "command_ordinals": [0], "patch": [change]}])
+    _commit(service, second, key="archive-history-2")
+    assert TimelineCommitStore(service.store, validate_prepared=None).integrity_errors() == []
+
+    _archive(service)
+
+    assert TimelineCommitStore(service.store, validate_prepared=None).integrity_errors() == []
+
+
+def test_archive_then_recover_keeps_history_verified_and_accepts_a_new_commit(service):
+    """The real archive and recover commands (not a raw UPDATE) leave catalog
+    events after the last commit; history must verify while archived, and the
+    recovered timeline must accept its next commit."""
+    from runtime_protocol.timeline_commit_store import TimelineCommitStore
+
+    def revise(note, prior):
+        change = {"op": "set", "ref": "parent", "path": ["meta"],
+                  "before": {"state": "present", "value": {"org.example.timeline": {"note": prior}}},
+                  "value": {"org.example.timeline": {"note": note}}}
+        return auth_tests.request(
+            service, commands=[{"schema_version": 1, "op": "doc.patch", "version": "1", "select": None,
+                                "args": {"changes": [change]}}],
+            label="Revise note", merge="fields", reads=[],
+            steps=[{"id": "note", "label": note, "intent": "Annotate", "tags": [],
+                    "command_ordinals": [0], "patch": [change]}])
+
+    def version():
+        return service.store.conn.execute("SELECT version FROM timelines WHERE id='main'").fetchone()[0]
+
+    auth_tests.provider(service)
+    _commit(service, auth_tests.body(service), key="recover-history-1")
+    _commit(service, revise("revised", "opening"), key="recover-history-2")
+    commits = TimelineCommitStore(service.store, validate_prepared=None)
+
+    service.archive_timeline("main", {"expected_version": version()}, idempotency_key="archive-main")
+    assert commits.integrity_errors() == []
+    service.recover_timeline("main", {"expected_version": version()}, idempotency_key="recover-main")
+    assert commits.integrity_errors() == []
+
+    third = _commit(service, revise("third", "revised"), key="recover-history-3")
+    assert third["data"]["status"] == "accepted"
+    assert commits.integrity_errors() == []
