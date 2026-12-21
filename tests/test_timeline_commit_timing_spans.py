@@ -100,3 +100,31 @@ def test_normal_finish_emits_nonzero_runtime_wall_and_exclusive_stages():
         root.setLevel(previous_root_level)
         logger.setLevel(previous_logger_level)
         handler.close()
+
+
+def test_commit_stage_records_runtime_owned_inner_stages():
+    timing = execution.CommitTiming()
+    timing.begin("total")
+    token = execution._COMMIT_TIMING.set(timing)
+    try:
+        with execution.commit_stage("base_load"):
+            pass
+        with execution.commit_stage("runtime_checks"):
+            pass
+        with execution.commit_stage("store_write"):
+            pass
+    finally:
+        execution._COMMIT_TIMING.reset(token)
+    timing.end("total")
+
+    assert {"base_load", "runtime_checks", "store_write"} <= set(execution._TIMING_FIELDS)
+    assert {"base_load", "runtime_checks", "store_write"} <= set(timing.spans)
+    for name in ("base_load", "runtime_checks", "store_write"):
+        assert timing.spans[name]["duration_ms"] == timing.stages[name]
+
+
+def test_commit_stage_is_a_noop_without_active_timing():
+    with execution.commit_stage("store_write"):
+        pass
+    with execution.commit_stage("not_a_timing_field"):
+        pass
