@@ -41,6 +41,11 @@ _TIMING_FIELDS = (
     "base_load",
     "runtime_checks",
     "store_write",
+    "delta_gate",
+    "compile_evaluate",
+    "document_build",
+    "reader_check",
+    "records",
     "port_store_accept",
     "close",
     "durable_reconciliation",
@@ -166,6 +171,7 @@ class CommitTiming:
             return {"unattributed": 0}
         origin, end = self._origin_ns, self._ended_ns
         priority = (
+            "delta_gate", "compile_evaluate", "document_build", "reader_check", "records",
             "store_write", "runtime_checks", "base_load",
             "port_store_accept", "close", "durable_reconciliation",
             "initial_replay_lookup", "provider_commit", "service_admission",
@@ -264,7 +270,11 @@ def current_commit_timing():
 
 @contextmanager
 def commit_stage(name):
-    """Time a Runtime-owned inner commit stage under the request-local record.
+    """Time one inner commit stage under the request-local record.
+
+    The Runtime records its own stages and the Agent provider records its five
+    through the same helper: ``delta_gate``, ``compile_evaluate``,
+    ``document_build``, ``reader_check`` and ``records``.
 
     A no-op when no timing record is active (direct service callers) or the
     name is not a fixed timing field, so instrumentation never changes the
