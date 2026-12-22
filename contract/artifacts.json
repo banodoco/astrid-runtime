@@ -6,7 +6,7 @@
     "conformance/fixtures/handshake.json": "sha256:259f06fa225aec0cb0e0cfc593fa89db4578fc26db9664e2b7632ce2f4fec234",
     "conformance/fixtures/health.json": "sha256:50d266793df60dd63da79305c78a8f76ea7d4ac49ec8aa760113be6d17e63da5",
     "conformance/fixtures/managed-object.json": "sha256:db5646c5c47415bbb6fe7c84751bf1b7b56cae6074df0bd28040990db9f5f031",
-    "conformance/fixtures/occurrence-media-projection.json": "sha256:e64df5a088c31dc5e9cf0a9ce0db487bac1560204cb94c66aa5da4f643c51f08",
+    "conformance/fixtures/occurrence-media-projection.json": "sha256:af0efeb164491bc9d3b0a328836d19cc434218bd060811303664845d69fe84c6",
     "conformance/fixtures/preferences-user-mutation.json": "sha256:5b176a96f941ddb8ae737493d2b51547568710f6e54aaa164bd7fa640410eabe",
     "conformance/fixtures/preferences-user.json": "sha256:1220094f6d80ce36fd8e0ed891b0c5418647b43ace19e74d127f3af5043125fa",
     "conformance/fixtures/project.json": "sha256:b526be614ff35276608630c602213078edc8a291eb5241dd14b82bcffad71e29",
@@ -88,5 +88,5 @@
     "runtime_protocol/schemas/timeline-commit-bundle.json": "sha256:ce5490aedf1b2932f01219c0e317468ecf397cd9c1f715152faa62d3fa0694f2"
   },
   "producer": "astrid-runtime",
-  "version": "sha256:a75752eb3ccec9daa3a2b13dba5e7c666b269884efc7da4a6463c0d4a341067f"
+  "version": "sha256:e9df343d7a69820b382e610dc9bf3619a6f2c9fc5c51cadc1fdd8c3d75164192"
 }
