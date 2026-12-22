@@ -22,7 +22,7 @@ import time
 import traceback
 
 from runtime_protocol import platform
-from runtime_protocol.errors import AuthorizationError, ConflictError
+from runtime_protocol.errors import AuthorizationError, ConflictError, InvalidRequestError
 from runtime_protocol.lifecycle import assert_interruption_safe
 from .identity import normalize_startup_identity
 from .paths import INSTALL_RECORD_OWNER, _install_record_path
@@ -107,6 +107,26 @@ def _assert_autostart_supported(selected, *, post=False):
 # action key). Helpers that cannot list their actions are older than this
 # contract and read as not self-updating.
 _SELF_UPDATE_ACTIONS = frozenset({"availability", "reconcile", "prepare", "accept", "launch"})
+
+
+# Pack management v1 is one fixed JSON operation served beside the installer
+# update routes. It dispatches to its own helper in the selected installation,
+# which owns the transaction; the Runtime only validates the envelope, requires
+# change permission at the door and cancels locally.
+PACK_MANAGEMENT_VERSION = 1
+PACK_MANAGEMENT_HELPER = "astrid.installer.pack_management"
+_PACK_MANAGEMENT_ACTIONS = frozenset({"view", "preview", "commit", "cancel"})
+_PACK_MANAGEMENT_SELECTION_ACTIONS = frozenset({"preview", "commit"})
+# The fixed envelope: exactly these fields, per action, and nothing else.
+_PACK_MANAGEMENT_FIELDS = {
+    "view": frozenset({"version", "action"}),
+    "preview": frozenset({"version", "action", "revision", "selected", "declined"}),
+    "commit": frozenset({"version", "action", "revision", "selected", "declined", "identities", "attempt_id"}),
+    "cancel": frozenset({"version", "action", "attempt_id"}),
+}
+_PACK_MANAGEMENT_ATTEMPT_ID = re.compile(r"[0-9a-f]{32}")
+_PACK_MANAGEMENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~:-]{0,255}")
+_PACK_MANAGEMENT_IDENTITIES = 64
 
 
 # Status reuses the helper's availability answer for this long when nothing changes, and
@@ -412,6 +432,22 @@ class UpdateAdmission:
             finally:
                 platform.unlock_file(stream.fileno())
 
+    def pack_management_installation(self):
+        """The selected installation's (python, agent, runtime) when it carries the
+        pack-management helper, else None.
+
+        Reads only the selection and install records, starts nothing and never
+        raises: an unreadable or helper-less installation simply omits support.
+        """
+        try:
+            selection = self._selection(allow_pending=True, require_autostart=False)
+        except (UpdateRefusal, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return None
+        python, agent, runtime = selection[2:5]
+        if python is None or not _pack_management_helper_path(agent).is_file():
+            return None
+        return python, agent, runtime
+
     def request(self):
         if not self._lock.acquire(blocking=False):
             raise UpdateRefusal("update-busy", "An update request is already being prepared.")
@@ -588,6 +624,132 @@ def update_admission(daemon):
     if daemon is None:
         raise AuthorizationError("update owner context is unavailable")
     return daemon.update_admission
+
+
+class PackManagementRefusal(ConflictError):
+    """A pack-management v1 operation the selected installation cannot serve."""
+
+    def __init__(self, reason, message):
+        super().__init__(message, details={"reason": reason})
+
+
+def _pack_management_helper_path(agent):
+    # The managed helper entry beside astrid/installer/update_job.py in the
+    # selected installation's Agent checkout.
+    return Path(agent) / "astrid" / "installer" / "pack_management.py"
+
+
+def _pack_management_ids(value, field):
+    if not isinstance(value, list) or len(value) > _PACK_MANAGEMENT_IDENTITIES:
+        raise InvalidRequestError(f"pack management {field} must be a bounded list of ids")
+    ids = []
+    for item in value:
+        if not isinstance(item, str) or not _PACK_MANAGEMENT_ID.fullmatch(item):
+            raise InvalidRequestError(f"pack management {field} must contain ids only")
+        ids.append(item)
+    if len(set(ids)) != len(ids):
+        raise InvalidRequestError(f"pack management {field} must not repeat an id")
+    return ids
+
+
+def _pack_management_identities(value):
+    if not isinstance(value, dict) or len(value) > _PACK_MANAGEMENT_IDENTITIES:
+        raise InvalidRequestError("pack management identities must be a bounded object")
+    for pack_id, identity in value.items():
+        if (not isinstance(pack_id, str) or not _PACK_MANAGEMENT_ID.fullmatch(pack_id)
+                or not isinstance(identity, str) or not identity or len(identity) > 256):
+            raise InvalidRequestError("pack management identities must map pack ids to staged identities")
+    return dict(value)
+
+
+def _pack_management_payload(body):
+    """Validate the fixed pack-management v1 request envelope."""
+    if not isinstance(body, dict):
+        raise InvalidRequestError("pack management request must be a JSON object")
+    if body.get("version") != PACK_MANAGEMENT_VERSION:
+        raise InvalidRequestError("pack management version must be 1")
+    action = body.get("action")
+    if action not in _PACK_MANAGEMENT_ACTIONS:
+        raise InvalidRequestError("pack management action must be view, preview, commit or cancel")
+    if set(body) - _PACK_MANAGEMENT_FIELDS[action]:
+        raise InvalidRequestError("pack management request has an unexpected field")
+    payload = {"version": PACK_MANAGEMENT_VERSION, "action": action}
+    if action in _PACK_MANAGEMENT_SELECTION_ACTIONS:
+        revision = body.get("revision")
+        if type(revision) is not int or revision < 0:
+            raise InvalidRequestError("pack management revision must be a non-negative integer")
+        payload["revision"] = revision
+        payload["selected"] = _pack_management_ids(body.get("selected"), "selected")
+        payload["declined"] = _pack_management_ids(body.get("declined"), "declined")
+    if action == "commit":
+        payload["identities"] = _pack_management_identities(body.get("identities"))
+    if action == "commit" or action == "cancel":
+        attempt_id = body.get("attempt_id")
+        if not isinstance(attempt_id, str) or not _PACK_MANAGEMENT_ATTEMPT_ID.fullmatch(attempt_id):
+            raise InvalidRequestError("pack management attempt_id must be 32 lowercase hex characters")
+        payload["attempt_id"] = attempt_id
+    return payload
+
+
+def _run_pack_management_helper(python, agent, runtime, payload):
+    """Run one pack-management action in the selected installation's Python.
+
+    The same managed-helper pattern as the installer update helper: the
+    selected interpreter imports the entry from the selected checkouts and
+    reads the fixed payload on stdin.
+    """
+    script = ("import sys; sys.path[:0]=sys.argv[1:3]; "
+              f"from {PACK_MANAGEMENT_HELPER} import main; main()")
+    env = {key: value for key, value in os.environ.items()
+           if key not in {"ASTRID_INSTALL_MANIFEST_URL", "PYTHONPATH", "PYTHONHOME"}}
+    result = subprocess.run([str(python), "-I", "-B", "-c", script, str(agent), str(runtime)],
+                            input=json.dumps(payload), text=True, capture_output=True,
+                            timeout=300, env=env)
+    try:
+        value = json.loads(result.stdout)
+    except (TypeError, json.JSONDecodeError):
+        raise PackManagementRefusal("helper-unavailable", "Pack management is unavailable in this installation.") from None
+    if result.returncode:
+        reason = value.get("reason") if isinstance(value, dict) else None
+        message = value.get("message") if isinstance(value, dict) else None
+        raise PackManagementRefusal(reason or "refused", message or "Pack management was refused.")
+    if not isinstance(value, dict):
+        raise PackManagementRefusal("helper-unavailable", "Pack management is unavailable in this installation.")
+    return value
+
+
+class PackManagementAdmission:
+    """Pack management v1 for the door: one fixed JSON operation.
+
+    The Runtime validates the envelope and cancels locally; the selected
+    installation's Python owns the view, the add/remove preview and the commit.
+    No installer record, pack inventory entry, lease or project element is
+    written here.
+    """
+
+    def __init__(self, daemon):
+        self.daemon = daemon
+
+    def request(self, body):
+        payload = _pack_management_payload(body)
+        if payload["action"] == "cancel":
+            # Cancellation is local: an attempt holds nothing durable to release.
+            return {"version": PACK_MANAGEMENT_VERSION, "cancelled": True,
+                    "attempt_id": payload["attempt_id"]}
+        installation = self._installation()
+        if installation is None:
+            raise PackManagementRefusal("helper-unavailable", "Pack management is unavailable in this installation.")
+        return _run_pack_management_helper(*installation, payload)
+
+    def _installation(self):
+        admission = getattr(self.daemon, "update_admission", None)
+        return admission.pack_management_installation() if admission is not None else None
+
+
+def pack_management_admission(daemon):
+    if daemon is None:
+        raise AuthorizationError("pack management owner context is unavailable")
+    return PackManagementAdmission(daemon)
 
 
 _JOB_STATES = {"accepted", "launching", "active", "updated", "rolled_back", "failed", "recovery-needed"}

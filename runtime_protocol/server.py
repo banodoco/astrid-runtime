@@ -716,6 +716,27 @@ class RuntimeHandler(BaseHTTPRequestHandler):
     def _require_update_context(self):
         raise AuthorizationError("updates require the trusted browser door")
 
+    def _require_pack_management_context(self):
+        raise AuthorizationError("pack management requires the trusted browser door")
+
+    def _advertised_handshake(self, value):
+        """Add pack management v1 only while the selected installation carries its helper.
+
+        The capability is a property of the selected installation, not of this
+        Runtime build, so an installation without the helper omits support
+        instead of offering an operation it cannot serve.
+        """
+        from .door import PACK_MANAGEMENT_CAPABILITY
+        daemon = getattr(self.server, "daemon_runtime", None)
+        admission = getattr(daemon, "update_admission", None)
+        probe = getattr(admission, "pack_management_installation", None)
+        if not callable(probe) or probe() is None:
+            return value
+        capabilities = list(value.get("capabilities") or [])
+        if PACK_MANAGEMENT_CAPABILITY not in capabilities:
+            capabilities.append(PACK_MANAGEMENT_CAPABILITY)
+        return {**value, "capabilities": capabilities}
+
     @staticmethod
     def _update_operation_id(value):
         return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) else None
@@ -814,6 +835,23 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         # This is the frozen accepted/continued response. In particular, it
         # remains 202 and its body is relayed without a route-added field.
         return self._send(202, result)
+
+    def _pack_management_route(self):
+        """One pack-management v1 operation, dispatched to the selected installation.
+
+        The Runtime validates the fixed envelope and requires change permission;
+        the selected installation's Python owns the transaction. Nothing here
+        writes installer records, pack inventory, leases or project elements.
+        """
+        self.close_connection = True
+        self._require_pack_management_context()
+        if self.path != "/v1/packs/management" or self.command != "POST":
+            raise ProtocolError("exact pack management path and method required; no parameters")
+        if any(self._header_values(name) for name in ("Transfer-Encoding", "Content-Encoding", "Trailer")):
+            raise ProtocolError("pack management requests do not accept encoded or ambiguous framing")
+        from astrid_runtime.update import pack_management_admission
+        admission = pack_management_admission(self.server.daemon_runtime)
+        return self._send(200, admission.request(self._strict_json_body("pack management request")))
 
     def _clip_render(self, *, lookup_only=False):
         """One bounded step of the installed SDK's clip request orchestration."""
@@ -949,11 +987,11 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             body = self._body()
             body["authenticated_actor"] = identity["actor"]
             body["authenticated_scopes"] = identity.get("scopes", [])
-            value = self.runtime.handshake(body)
-            return self._send(200, value)
+            return self._send(200, self._advertised_handshake(self.runtime.handshake(body)))
         if path == ["v1", "handshake"] and method == "GET":
             identity = self._identity("handshake")
-            return self._send(200, self.runtime.handshake({"authenticated_actor": identity["actor"], "authenticated_scopes": identity.get("scopes", []), "requested_scopes": []}))
+            value = self.runtime.handshake({"authenticated_actor": identity["actor"], "authenticated_scopes": identity.get("scopes", []), "requested_scopes": []})
+            return self._send(200, self._advertised_handshake(value))
         if path == ["v1", "realm"] and method == "GET":
             self._identity("projects:read")
             owner_probe = self._is_owner_identity_probe()
@@ -1745,6 +1783,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 if urlsplit(getattr(self, "path", "")).path.startswith("/v1/update"):
                     # Admission and network preparation never hold the shared SQLite writer.
                     self._update_route()
+                elif urlsplit(getattr(self, "path", "")).path == "/v1/packs/management":
+                    # Pack management dispatches to the selected installation's
+                    # Python and never holds the shared SQLite writer.
+                    self._pack_management_route()
                 elif self._is_task_settlement_control():
                     self._task_settlement_control()
                 elif self._is_local_worker_control():
