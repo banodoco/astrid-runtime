@@ -627,10 +627,15 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 # thread, socket and stream are released. The idle timeout
                 # returns for the next request on a kept-alive socket.
                 stall_timeout = OBJECT_STALL_TIMEOUT_SECONDS
-                previous_timeout = self.connection.gettimeout()
+                # An in-process transport may drive the handler without a socket
+                # (object.__new__), so a missing connection is not an error; the
+                # stall bound still applies to the reply writer below.
+                connection = getattr(self, "connection", None)
+                previous_timeout = connection.gettimeout() if connection is not None else None
                 set_timeout = getattr(self.wfile, "set_timeout", None)
                 previous_reply_timeout = set_timeout(stall_timeout) if callable(set_timeout) else None
-                self.connection.settimeout(stall_timeout)
+                if connection is not None:
+                    connection.settimeout(stall_timeout)
                 try:
                     while remaining:
                         chunk = stream.read(min(remaining, IO_CHUNK_BYTES))
@@ -640,7 +645,8 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                         self.wfile.write(chunk)
                         remaining -= len(chunk)
                 finally:
-                    self.connection.settimeout(previous_timeout)
+                    if connection is not None:
+                        connection.settimeout(previous_timeout)
                     if callable(set_timeout) and previous_reply_timeout is not None:
                         set_timeout(previous_reply_timeout)
         finally:
