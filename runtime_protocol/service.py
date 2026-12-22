@@ -25,6 +25,7 @@ from .store import (
     IDEMPOTENCY_RESULT_MARKER,
     IDEMPOTENCY_RESULT_WINDOW_SECONDS,
 )
+from .startup_timing import current_timing
 from .util import atomic_json_write
 from .util import canonical_json, durable_json_bytes, new_id, now, sha256_bytes
 from .render_observer import admitted_run_id
@@ -705,6 +706,8 @@ class RuntimeService:
         self._timeline_commit_started = False
         self._timeline_commit_store = None
         self._timeline_commit_coordinator = None
+        timing = current_timing()
+        timing.begin("realm_session")
         try:
             if (not self.store.admission_report.get("ok")
                     and self.store.history_verification_status() is None):
@@ -737,6 +740,8 @@ class RuntimeService:
         except Exception:
             self.store.close()
             raise
+        timing.end("realm_session")
+        timing.begin("startup_recovery")
         self.support_root = Path(support_root).expanduser().resolve() if support_root else None
         # Reconstruct before any admission/replay. An unreadable existing fence
         # is uncertainty, never an unfenced generation. The daemon installs the
@@ -772,6 +777,7 @@ class RuntimeService:
                 os.fsync(fd)
             finally:
                 os.close(fd)
+        timing.end("startup_recovery")
         self.store.start_history_verification()
 
     def close(self):

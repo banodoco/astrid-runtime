@@ -18,6 +18,7 @@ from .store import selected_installed_pack_root
 from .backup import create_backup, restore_backup, structured_export
 from .errors import RuntimeErrorBase
 from .store import REALM_ADMISSION_TIMEOUT_SECONDS, RealmStore
+from .startup_timing import capture
 from .sqlite_uri import sqlite_file_uri
 from .upgrade import (
     DEFAULT_UPGRADE_TIMEOUT_SECONDS,
@@ -220,12 +221,16 @@ def _main(args):
         return 0 if result["complete"] else 1
     if args.command == "doctor":
         root = Path(args.root)
-        result = RealmStore.inspect_realm(
-            root,
-            catalog_path=(Path(args.support_root) / "catalog.json") if args.support_root else None,
-            timeout_seconds=args.admission_timeout,
-            deep=args.deep,
-        )
+        with capture("doctor") as timing:
+            timing.begin("realm_inspection")
+            result = RealmStore.inspect_realm(
+                root,
+                catalog_path=(Path(args.support_root) / "catalog.json") if args.support_root else None,
+                timeout_seconds=args.admission_timeout,
+                deep=args.deep,
+            )
+            timing.end("realm_inspection")
+            timing.outcome = str(result.get("status"))
         if result.get("state") == "uninitialized":
             result["next_action"] = "astrid-runtime-protocol create --root <realm>"
         print(json.dumps(result, sort_keys=True))
