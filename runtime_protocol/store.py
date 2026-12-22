@@ -31,6 +31,7 @@ from .cas import ContentAddressedStore
 from .dirfd import remove_tree_at, open_directory_chain
 from .snapshot_refs import check_working_copy_base, parent_revision_row, prepare_snapshot, publish_snapshot, rewrite_spec_snapshots, source_kind_of, validate_capture_scope, working_copy_binding
 from .sqlite_uri import sqlite_file_uri
+from .startup_timing import current_timing
 from .storage import free_disk_floor_bytes
 from .util import canonical_json, new_id, now
 from .visual_seam import (
@@ -1236,6 +1237,9 @@ class RealmStore:
         self._admission_active = False
         self._last_idempotency_prune = time.monotonic()
         self._idempotency_prune_clocks = {None: self._last_idempotency_prune}
+        timing = current_timing()
+        timing.begin("realm_admission")
+        timing.begin("admission_lock")
         try:
             # Serialize the complete admission transition without creating a
             # persistent marker in the realm. This closes the gap between
@@ -1265,9 +1269,14 @@ class RealmStore:
             from .v33_lifecycle import check_startup
             check_startup(self.root)
             owner_marker_present = self.lock_path.exists() or self.lock_path.is_symlink()
+            timing.end("admission_lock")
             if acquire_owner and owner_marker_present:
+                timing.begin("owner_lock")
                 self._acquire_owner()
+                timing.end("owner_lock")
+            timing.begin("realm_inspection")
             self.admission_report = self.inspect_realm(self.root, timeout_seconds=admission_timeout, allow_active_marker=False)
+            timing.end("realm_inspection")
             from .history_verification import DeferredHistoryVerification, may_defer_history
             deferred = (allow_deferred_history and acquire_owner and _admission_fd is None
                         and may_defer_history(self.admission_report, self.root))
@@ -1283,8 +1292,13 @@ class RealmStore:
                     f"realm failed startup admission: {reason}. {recovery}", details=self.admission_report,
                 )
             if acquire_owner and not owner_marker_present:
+                timing.begin("owner_lock")
                 self._acquire_owner()
+                timing.end("owner_lock")
+            timing.begin("open_connection")
             self._open(fresh=False)
+            timing.end("open_connection")
+            timing.begin("history_guards")
             from .history_guards import (
                 HISTORY_GUARD_RECOVERY, HistoryGuardManifestError, history_guard_manifest, install_history_guards,
             )
@@ -1310,16 +1324,22 @@ class RealmStore:
                     details={"issues": ["history_guards"], "checks": {"history_guards": {"ok": False, "reason": str(exc)}},
                              "recovery_action": HISTORY_GUARD_RECOVERY, "next_action": HISTORY_GUARD_RECOVERY},
                 ) from exc
+            timing.end("history_guards")
             if deferred:
+                timing.begin("deferred_history")
                 # Keep the existing guard installation above under both owner
                 # fences. Only the verified late-history timeout may reach here.
                 self._history_verification = DeferredHistoryVerification(self)
                 self.conn.execute("PRAGMA query_only=ON")
+                timing.end("deferred_history")
             if acquire_owner:
+                timing.begin("admission_state")
                 self._begin_admission_session()
+                timing.end("admission_state")
             self._release_admission_lock()
             if _start_history_verification:
                 self.start_history_verification()
+            timing.end("realm_admission")
         except Exception:
             self.close(orderly=False)
             raise
@@ -1564,6 +1584,8 @@ class RealmStore:
                     "unreadable", "realm.sqlite3 is missing while SQLite sidecars exist"
                 )
             return {"status": "ok", "state": "uninitialized", "ok": True, "issues": [], "checks": {}}
+        timing = current_timing()
+        timing.begin("snapshot_copy")
         try:
             identities = {}
             background_identities = {}
@@ -1618,6 +1640,8 @@ class RealmStore:
                             return cls._integrity_not_checked(timeout_seconds, "SQLite snapshot moved during inspection; retry.")
                     elif actual != expected:
                         raise OSError(f"realm SQLite component changed during inspection: {path.name}")
+                timing.count("database_bytes", identities[db_path][2])
+                timing.end("snapshot_copy")
                 connection = sqlite3.connect(snapshot_root / "realm.sqlite3", timeout=max(0.001, deadline - time.monotonic()))
                 connection.row_factory = sqlite3.Row
                 inspector = object.__new__(cls)
@@ -1635,12 +1659,14 @@ class RealmStore:
                     connection.execute("PRAGMA query_only=ON")
                     if _history_progress is not None:
                         inspector._history_progress = _history_progress
+                    timing.begin("integrity_report")
                     report = inspector.integrity_report(
                         catalog_path=catalog_path,
                         timeout_seconds=max(0.001, deadline - time.monotonic()),
                         deep=deep,
                         admission_state=admission_state,
                     )
+                    timing.end("integrity_report")
                     if _history_progress is not None and report.get("ok"):
                         from .history_verification import history_boundary
                         # The immutable, query-only image just verified owns
@@ -7475,6 +7501,8 @@ class RealmStore:
                 self.conn.set_progress_handler(None, 0)
 
     def _integrity_report(self, *, catalog_path=None, deadline=None, deep=True, admission_state=None):
+        timing = current_timing()
+        timing.begin("sqlite_quick_check")
         try:
             quick_rows = [str(row[0]) for row in self.conn.execute("PRAGMA quick_check").fetchall()]
             quick = "ok" if quick_rows == ["ok"] else quick_rows
@@ -7483,6 +7511,8 @@ class RealmStore:
             if deadline is not None and time.monotonic() >= deadline:
                 raise IntegrityDeadlineExceeded("realm inspection timed out") from exc
             quick = f"error: {exc}"
+        timing.end("sqlite_quick_check")
+        timing.begin("foreign_key_check")
         try:
             fk_rows = self.conn.execute("PRAGMA foreign_key_check").fetchall()
         except sqlite3.DatabaseError as exc:
@@ -7491,6 +7521,8 @@ class RealmStore:
                 raise IntegrityDeadlineExceeded("realm inspection timed out") from exc
             fk_rows = [("error", str(exc))]
         fk = [tuple(row) for row in fk_rows]
+        timing.end("foreign_key_check")
+        timing.begin("schema")
         actual_tables = {row[0] for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         missing_tables = sorted(REQUIRED_SCHEMA_TABLES - actual_tables)
         missing_columns = {}
@@ -7565,7 +7597,10 @@ class RealmStore:
             and bool(previous_verification["deep_verified_at"])
         )
         run_deep = deep or not trusted_previous or quick != "ok" or bool(fk) or not schema_ok or not realm_identity["ok"]
+        timing.end("schema")
+        timing.begin("cas_objects")
         objects = self.conn.execute("SELECT digest, size FROM objects").fetchall() if "objects" in actual_tables else []
+        timing.count("objects", len(objects))
         reachable = {str(row[0]) for row in objects}
         missing = []
         corrupt = []
@@ -7592,6 +7627,8 @@ class RealmStore:
                     "expected_size": int(object_row["size"]),
                     "actual_size": actual_size,
                 })
+        timing.end("cas_objects")
+        timing.begin("cas_orphans")
         try:
             orphaned = self._cas_orphans(reachable, deadline=deadline) if run_deep else []
         except IntegrityDeadlineExceeded:
@@ -7600,6 +7637,8 @@ class RealmStore:
             cancellation.check()
             orphaned = []
             cas_read_errors.append({"reason": "orphan_scan_timeout", "message": str(exc)})
+        timing.end("cas_orphans")
+        timing.begin("event_chain")
         cas_ok = not missing and not corrupt and not cas_read_errors
         event_errors = []
         if run_deep and {"runs", "events"}.issubset(actual_tables):
@@ -7612,6 +7651,8 @@ class RealmStore:
                     if expected != event["event_hash"]:
                         event_errors.append({"run_id": run[0], "event_id": event["id"], "reason": "hash_mismatch"})
                     previous = event["event_hash"]
+        timing.end("event_chain")
+        timing.begin("timeline_event_chain")
         publication_events = {}
         timeline_chain_valid = {}
         if "timeline_events" in actual_tables:
@@ -7639,6 +7680,8 @@ class RealmStore:
                             "payload": payload,
                             "chain_valid": timeline_chain_valid[timeline_id],
                         })
+        timing.end("timeline_event_chain")
+        timing.begin("relational_rows")
         relational_errors = []
         revision_errors = []
         if run_deep and "task_specs" in actual_tables:
@@ -7658,6 +7701,8 @@ class RealmStore:
                         for row in bad
                     )
 
+        timing.end("relational_rows")
+        timing.begin("revision_closure")
         def revision_issue(table, identity, reason, **details):
             item = {"table": table, "identity": identity, "reason": reason}
             item.update(details)
@@ -8031,6 +8076,8 @@ class RealmStore:
                 duplicate_dependencies = len(actual) != len(actual_set)
                 if missing_dependencies or invalid_extra or duplicate_dependencies or [int(row["ordinal"]) for row in actual_rows] != list(range(len(actual_rows))):
                     revision_issue("composition_revision_dependencies", parent_id, "dependency_graph_mismatch", expected=expected, actual=actual, actual_ordinals=[int(row["ordinal"]) for row in actual_rows])
+        timing.end("revision_closure")
+        timing.begin("managed_outputs")
         if realm_identity["ok"] and {"realm", "realm_lifecycle"}.issubset(actual_tables):
             lifecycle_rows = self.conn.execute(
                 "SELECT realm_id, state FROM realm_lifecycle"
@@ -8069,6 +8116,8 @@ class RealmStore:
                 {"association_id": row["association_id"], "reason": "lifecycle_orphan"}
                 for row in orphan_lifecycle
             )
+        timing.end("managed_outputs")
+        timing.begin("catalog")
         sqlite_ok = quick == "ok"
         catalog_check = {"status": "not_configured", "ok": True, "issues": []}
         activation_check = {"status": "not_configured", "ok": True, "issues": []}
@@ -8089,6 +8138,8 @@ class RealmStore:
                 "SELECT 1 FROM parent_composition_heads WHERE revision_id IS NOT NULL "
                 "AND publication_id IS NULL LIMIT 1"
             ).fetchone() is not None
+        timing.end("catalog")
+        timing.begin("timeline_history")
         if {"timeline_commit_history", "timeline_document_input_contents", "timeline_document_input_links"}.issubset(actual_tables):
             from .timeline_commit_store import TimelineCommitStore
             history_errors = []
@@ -8113,6 +8164,7 @@ class RealmStore:
                     raise
                 history_incomplete = True
             revision_errors.extend(history_errors)
+        timing.end("timeline_history")
         healthy = not history_incomplete and sqlite_ok and not fk and schema_ok and identity_ok and cas_ok and not event_errors and not relational_errors and not revision_errors and catalog_check["ok"] and activation_check["ok"]
         issues = []
         if not sqlite_ok: issues.append("sqlite_integrity")
