@@ -666,7 +666,7 @@ def _pack_management_payload(body):
     """Validate the fixed pack-management v1 request envelope."""
     if not isinstance(body, dict):
         raise InvalidRequestError("pack management request must be a JSON object")
-    if body.get("version") != PACK_MANAGEMENT_VERSION:
+    if type(body.get("version")) is not int or body["version"] != PACK_MANAGEMENT_VERSION:
         raise InvalidRequestError("pack management version must be 1")
     action = body.get("action")
     if action not in _PACK_MANAGEMENT_ACTIONS:
@@ -702,9 +702,16 @@ def _run_pack_management_helper(python, agent, runtime, payload):
               f"from {PACK_MANAGEMENT_HELPER} import main; main()")
     env = {key: value for key, value in os.environ.items()
            if key not in {"ASTRID_INSTALL_MANIFEST_URL", "PYTHONPATH", "PYTHONHOME"}}
-    result = subprocess.run([str(python), "-I", "-B", "-c", script, str(agent), str(runtime)],
-                            input=json.dumps(payload), text=True, capture_output=True,
-                            timeout=300, env=env)
+    try:
+        result = subprocess.run([str(python), "-I", "-B", "-c", script, str(agent), str(runtime)],
+                                input=json.dumps(payload), text=True, capture_output=True,
+                                timeout=300, env=env)
+    except (OSError, subprocess.SubprocessError):
+        # A selected interpreter that cannot start, or a helper that overruns,
+        # is an installation that cannot serve pack management: refuse cleanly
+        # rather than surfacing an internal error.
+        raise PackManagementRefusal(
+            "helper-unavailable", "Pack management is unavailable in this installation.") from None
     try:
         value = json.loads(result.stdout)
     except (TypeError, json.JSONDecodeError):

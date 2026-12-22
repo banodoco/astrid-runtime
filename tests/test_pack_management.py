@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -267,6 +268,8 @@ def test_cancel_is_local_and_writes_nothing(tmp_path, monkeypatch):
     {"version": 1, "action": "commit", "revision": 0, "selected": [], "declined": [],
      "identities": {}, "attempt_id": "not-an-attempt"},
     {"version": 1, "action": "cancel"},
+    {"version": True, "action": "view"},
+    {"version": 1.0, "action": "view"},
 ])
 def test_malformed_envelope_is_refused(tmp_path, monkeypatch, body):
     world, _root, _data, agent = _started_world(tmp_path, monkeypatch)
@@ -274,6 +277,29 @@ def test_malformed_envelope_is_refused(tmp_path, monkeypatch, body):
         refused = _post(world, body)
         assert refused.status == 400, refused.body
         assert refused.json()["code"] == "invalid_request"
+        assert _invocations(agent) == []
+    finally:
+        world.stop()
+
+
+def test_helper_execution_failure_is_a_clean_refusal(tmp_path, monkeypatch):
+    # The selected installation carries the helper, but its interpreter cannot
+    # serve the operation: the door refuses cleanly instead of surfacing an
+    # internal error, and nothing durable changes.
+    world, root, _data, agent = _started_world(tmp_path, monkeypatch)
+    try:
+        sources = [update._install_record_path(Path(os.environ["HOME"])), root / "install.json"]
+        before = {path: path.read_bytes() for path in sources}
+
+        def explode(*_args, **_kwargs):
+            raise subprocess.TimeoutExpired("python", 300)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(update.subprocess, "run", explode)
+            refused = _post(world, {"version": 1, "action": "view"})
+        assert refused.status == 409, refused.body
+        assert refused.json()["details"]["reason"] == "helper-unavailable"
+        assert {path: path.read_bytes() for path in sources} == before
         assert _invocations(agent) == []
     finally:
         world.stop()
