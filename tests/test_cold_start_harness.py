@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
+from tests.lanes import requires_posix_wait4
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -20,7 +20,7 @@ def _run(script, *args):
     return result
 
 
-@pytest.mark.skipif(not hasattr(os, "wait4"), reason="child CPU time needs os.wait4")
+@requires_posix_wait4
 def test_harness_generates_the_documented_shape_and_measures_the_real_cold_start(tmp_path):
     seed = tmp_path / "seed" / "realm"
     generated = _run("cold_start_realm.py", "--root", seed, "--projects", 2, "--timelines", 3,

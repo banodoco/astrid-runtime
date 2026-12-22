@@ -11,6 +11,7 @@ import pytest
 from runtime_protocol import startup_timing
 from runtime_protocol.store import RealmStore
 from runtime_protocol.service import RuntimeService
+from tests.lanes import requires_posix_stop_signals
 
 
 def _emit(timing):
@@ -119,7 +120,7 @@ def _receipt(text, prefix):
     return next(json.loads(line[len(prefix):]) for line in text.splitlines() if line.startswith(prefix))
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="stop handlers are installed through POSIX signals")
+@requires_posix_stop_signals
 def test_doctor_and_daemon_receipts_name_their_stages(tmp_path):
     root = tmp_path / "realm"
     RealmStore.initialize(root).close()
