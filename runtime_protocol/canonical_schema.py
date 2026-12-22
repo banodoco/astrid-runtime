@@ -477,3 +477,105 @@ CREATE INDEX idx_managed_output_manifest ON managed_output_associations(manifest
 """ + TIMELINE_COMMIT_SCHEMA_SQL + DOCUMENT_INPUT_SCHEMA_SQL
 
 CANONICAL_SCHEMA_SQL += GENERATION_TAG_INDEX_SQL + ";\n"
+
+
+# The typed requirements-operation store is a separate, owner-explicit database
+# (S35-4j, Plan 90 RS1.5 §11). It is deliberately *not* appended to
+# ``CANONICAL_SCHEMA_SQL``: the realm format is a pinned, fingerprinted v33
+# inventory (``v33_manifest``), so adding objects there would relabel every
+# existing realm and refuse admission. This declaration is the format for one
+# dedicated file which is created only by an explicit owner provisioning call.
+REQUIREMENTS_OPERATION_FORMAT_ID = "astrid-runtime-requirements-operations-v1"
+REQUIREMENTS_OPERATION_SCHEMA_VERSION = 1
+
+REQUIREMENTS_OPERATION_SCHEMA_SQL = r"""
+CREATE TABLE requirements_operation_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    format_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    home_id TEXT NOT NULL,
+    home_epoch INTEGER NOT NULL CHECK (home_epoch >= 0),
+    realm_id TEXT NOT NULL,
+    issuer_policy TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE requirements_operations (
+    operation_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE,
+    lookup_sha256 TEXT NOT NULL UNIQUE,
+    header_sha256 TEXT NOT NULL,
+    original_digest TEXT NOT NULL,
+    envelope_json TEXT NOT NULL CHECK (json_valid(envelope_json)),
+    envelope_bytes INTEGER NOT NULL CHECK (envelope_bytes >= 0),
+    home_id TEXT NOT NULL,
+    home_epoch INTEGER NOT NULL CHECK (home_epoch >= 0),
+    realm_id TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    issuer_id TEXT NOT NULL,
+    resource_key TEXT NOT NULL,
+    witness_sequence INTEGER NOT NULL CHECK (witness_sequence >= 1),
+    journal_sequence INTEGER NOT NULL CHECK (journal_sequence >= 0),
+    head_event_sha256 TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    publication_ref TEXT,
+    state TEXT NOT NULL CHECK (state IN ('active', 'terminal')),
+    admitted_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE requirements_operation_events (
+    operation_id TEXT NOT NULL REFERENCES requirements_operations(operation_id) ON DELETE RESTRICT,
+    sequence INTEGER NOT NULL CHECK (sequence >= 0),
+    event_sha256 TEXT NOT NULL,
+    previous_event_sha256 TEXT,
+    kind TEXT NOT NULL,
+    attempt INTEGER NOT NULL CHECK (attempt >= 1),
+    action_ref TEXT,
+    body_json TEXT NOT NULL CHECK (json_valid(body_json)),
+    event_bytes INTEGER NOT NULL CHECK (event_bytes >= 0),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (operation_id, sequence),
+    UNIQUE (operation_id, event_sha256)
+);
+CREATE TABLE requirements_operation_conflicts (
+    kind TEXT NOT NULL CHECK (kind IN ('lookup', 'request', 'installation', 'entry')),
+    key TEXT NOT NULL,
+    operation_id TEXT NOT NULL REFERENCES requirements_operations(operation_id) ON DELETE RESTRICT,
+    resolved_at TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (kind, key, operation_id)
+);
+CREATE TABLE requirements_operation_transitions (
+    operation_id TEXT NOT NULL REFERENCES requirements_operations(operation_id) ON DELETE RESTRICT,
+    transition_sha256 TEXT NOT NULL,
+    witness_sequence INTEGER NOT NULL CHECK (witness_sequence >= 1),
+    journal_sequence INTEGER NOT NULL CHECK (journal_sequence >= 0),
+    phase TEXT NOT NULL,
+    receipt_json TEXT NOT NULL CHECK (json_valid(receipt_json)),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (operation_id, transition_sha256)
+);
+CREATE INDEX requirements_operation_events_kind
+    ON requirements_operation_events(operation_id, kind, sequence);
+CREATE INDEX requirements_operation_conflicts_owner
+    ON requirements_operation_conflicts(operation_id);
+CREATE UNIQUE INDEX requirements_operation_conflicts_unresolved
+    ON requirements_operation_conflicts(kind, key) WHERE resolved_at IS NULL;
+"""
+
+REQUIREMENTS_OPERATION_TABLES = {
+    "requirements_operation_meta": frozenset(
+        "id format_id version home_id home_epoch realm_id issuer_policy created_at".split()),
+    "requirements_operations": frozenset(
+        "operation_id request_id lookup_sha256 header_sha256 original_digest envelope_json "
+        "envelope_bytes home_id home_epoch realm_id actor_id issuer_id resource_key "
+        "witness_sequence journal_sequence head_event_sha256 phase publication_ref state "
+        "admitted_at updated_at".split()),
+    "requirements_operation_events": frozenset(
+        "operation_id sequence event_sha256 previous_event_sha256 kind attempt action_ref "
+        "body_json event_bytes created_at".split()),
+    "requirements_operation_conflicts": frozenset(
+        "kind key operation_id resolved_at created_at".split()),
+    "requirements_operation_transitions": frozenset(
+        "operation_id transition_sha256 witness_sequence journal_sequence phase receipt_json "
+        "created_at".split()),
+}
