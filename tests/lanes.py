@@ -418,13 +418,9 @@ requires_linux_retained_listener = _declare(
     "Linux retained listener primitive", ("unit",),
 ).mark()
 
-# Each guards a test that drives real child processes. Both capabilities exist
-# on every POSIX host in HOSTS and on no other, so the platform stands in for
-# the probe the tests used to run themselves (hasattr(os, "wait4")).
-requires_posix_wait4 = _declare(
-    "posix-wait4", "os_name == 'nt'",
-    "child CPU time needs os.wait4", ("unit",),
-).mark()
+# Guards a test that drives real child processes. The capability exists on every
+# POSIX host in HOSTS and on no other, so the platform stands in for the probe
+# the test used to run itself.
 requires_posix_stop_signals = _declare(
     "posix-stop-signals", "sys_platform == 'win32'",
     "stop handlers are installed through POSIX signals", ("unit",),

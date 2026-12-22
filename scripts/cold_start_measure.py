@@ -334,6 +334,12 @@ def _contention(cases):
 def _seconds(milliseconds):
     return "-" if milliseconds is None else f"{milliseconds / 1000:.2f} s"
 
+
+def _first_line(text):
+    """First line of a failure message, or a placeholder when there is none."""
+    return (text.splitlines() or ["no detail"])[0]
+
+
 def _seconds_split(process):
     """CPU seconds with the user/system split of a reaped child."""
     if "cpu_seconds" not in process:
@@ -366,9 +372,12 @@ def summary(report):
              "| --- | ---: | ---: | --- | ---: | ---: |"]
     for case in report["cases"]:
         receipt = case["startup"]
-        stages = _top_stages(receipt) if case["error"] is None else f"failed: {case['error'].splitlines()[0]}"
+        # A case that raised inside main() carries only name/error/startup/doctor:
+        # read the timing with .get() and never index an empty error string.
+        stages = (_top_stages(receipt) if case["error"] is None
+                  else f"failed: {_first_line(case['error'])}")
         lines.append(
-            f"| {case['name']} | {_seconds(case['spawn_to_discovery_ms'])} | "
+            f"| {case['name']} | {_seconds(case.get('spawn_to_discovery_ms'))} | "
             f"{_seconds(receipt['wall_ms']) if receipt else '-'} | {stages} | "
             f"{_seconds_split(case)} | {case.get('max_rss_bytes', 0) / 2**20:.0f} MiB |")
     contention = report["contention"]
