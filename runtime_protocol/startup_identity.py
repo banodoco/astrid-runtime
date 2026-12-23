@@ -1,6 +1,7 @@
 """Capture the immutable product/source identity for one Runtime owner."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Mapping
@@ -27,6 +28,30 @@ def capture_startup_identity(*, runtime_checkout: str | Path | None = None,
         if not installed_roots:
             from .source_identity import capture_source_identity
             return capture_source_identity(runtime_root, agent_root)
+        # SDK callers can run directly from an installed version's Python.
+        # Accept metadata only from the enclosing program/versions/<id> root,
+        # and only when both selected roots are contained by that version.
+        for parent in runtime_root.parents:
+            if parent.parent.name != "versions" or parent.parent.parent.name != "program":
+                continue
+            version_root = parent
+            try:
+                runtime_root.relative_to(version_root)
+                agent_root.relative_to(version_root)
+                version_path = version_root / "version.json"
+                if not version_path.is_file() or not (version_root / "profile.json").is_file():
+                    continue
+                version = json.loads(version_path.read_text(encoding="utf-8"))
+                identity = version.get("identity")
+                release = identity["release"]
+                managed_by = identity.get("managed_by")
+                if (type(release) is not int or release < 0
+                        or managed_by not in (None, "pinokio")):
+                    raise ValueError("installed version identity is invalid")
+                return {"release": release, "managed_by": managed_by}
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                raise ValueError("installed version identity could not be verified") from None
+            break
     raw_release = env.get("ASTRID_INSTALL_RELEASE", "0")
     try:
         release = int(raw_release, 10)

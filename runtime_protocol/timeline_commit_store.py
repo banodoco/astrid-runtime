@@ -84,7 +84,16 @@ def _same_store_version(before, after, *, allow_checkpoint=False):
     for index, (old, new) in enumerate(zip(before[3], after[3])):
         if old is None or new is None:
             if old is not new:
-                return False
+                # A DB-only fresh copy lazily gains WAL/SHM sidecars on
+                # first access, and the baseline sample stats the files
+                # before its own data_version pragma creates them. An
+                # empty WAL (or any SHM, whose size never counts) appearing
+                # with unchanged counters cannot hide a committed write.
+                if not (allow_checkpoint and old is None and index in (1, 2)
+                        and new[-2] in (0, after[4])
+                        and (sys.platform == "win32" or not new[-1] & 0o022)
+                        and (index == 2 or new[2] == 0)):
+                    return False
             continue
         # Device/inode and owner/mode remain trust boundaries. SQLite may
         # rewrite DB bytes while checkpointing, and WAL can be reset in place.
@@ -752,8 +761,13 @@ class TimelineCommitStore:
         self._verification.current = current
         try:
             yield
-        except BaseException:
-            self.clear_replay_memo()
+        except BaseException as exc:
+            # A refusal (CommitRejected) accepted nothing, so proofs verified
+            # before it remain fenced by the store version on the next read.
+            # Every other failure still discards all retained proofs.
+            from .timeline_commit import CommitRejected
+            if not isinstance(exc, CommitRejected):
+                self.clear_replay_memo()
             raise
         finally:
             current["verified"].clear()
@@ -1690,7 +1704,10 @@ class TimelineCommitStore:
                 if len(ledger) != 1 or ledger[0]["first_project_seq"] != edge["project_seq"]:
                     raise ValueError("history receipt missing or ambiguous")
                 if edge["intent"] == "recorded":
-                    self._verify_accepted(ledger[0], edge)
+                    # An archived timeline's accepted history is still part of
+                    # the realm and must still verify; archiving it must not
+                    # turn its commits into "corrupt" records at startup.
+                    self._verify_accepted(ledger[0], edge, allow_archived=True)
                     self._verify_inputs(json.loads(ledger[0]["result_json"])["canonical_document"])
                 elif edge["records_json"] is not None or ledger[0]["command_kind"] != "parent_composition.publish":
                     raise ValueError("invented legacy provenance")
@@ -2085,7 +2102,8 @@ class TimelineCommitStore:
             row = self.conn.execute("SELECT project_id FROM project_shots WHERE id=?", (image["shot_id"],)).fetchone()
             if row is not None:
                 if row["project_id"] != project:
-                    reject("destination_occupied")
+                    reject("destination_occupied",
+                           f"destination_occupied: conflicting shot id: {image['shot_id']}")
                 occupied.add(image["shot_id"])
         allocations = self._materializations(context, prepared, inputs)
         if not writes and not claims:
@@ -2096,7 +2114,8 @@ class TimelineCommitStore:
         for shot in fresh:
             for row in self.conn.execute("SELECT project_id FROM shot_revisions WHERE shot_id=?", (shot,)):
                 if row["project_id"] != project:
-                    reject("destination_occupied")
+                    reject("destination_occupied",
+                           f"destination_occupied: conflicting shot id: {shot}")
                 occupied.add(shot)
         heads = {shot: self.conn.execute("SELECT revision_id FROM shot_revision_heads WHERE shot_id=? AND project_id=?",
                                         (shot, project)).fetchone() for shot in occupied}
@@ -2119,7 +2138,8 @@ class TimelineCommitStore:
             requested = [p for c in command_leaves(context["request"]["commands"])
                          if c["op"] == "timeline.inverse" for p in c["args"]["publications"]]
             if requested != prepared["records"]["undo_of"]:
-                reject("destination_occupied")
+                reject("destination_occupied",
+                       "destination_occupied: conflicting shot id(s): " + ", ".join(sorted(occupied)))
 
             def edges(value):
                 return {o["occurrence_id"]: (o["shot_id"], o["shot_revision_id"])
@@ -2172,7 +2192,9 @@ class TimelineCommitStore:
                             authorized.add(shot)
                 cursor = previous
             if occupied or remaining:
-                reject("destination_occupied")
+                reject("destination_occupied",
+                       ("destination_occupied: conflicting shot id(s): " + ", ".join(sorted(occupied))
+                        if occupied else "destination_occupied"))
         destinations, fresh_items = {}, set()
         old_items = {s["shot_id"]: {i.get("item_id", i.get("id")) for i in s["payload"].get("items", [])}
                      for s in current["shot_revisions"]}
@@ -2241,7 +2263,8 @@ class TimelineCommitStore:
                 shot = root_identity(ref)[1]
                 if (self.conn.execute("SELECT 1 FROM project_shots WHERE id=?", (shot,)).fetchone()
                         or self.conn.execute("SELECT 1 FROM shot_revisions WHERE shot_id=?", (shot,)).fetchone()):
-                    reject("destination_occupied")
+                    reject("destination_occupied",
+                           f"destination_occupied: conflicting shot id: {shot}")
             elif kind == "item":
                 if (self.conn.execute("SELECT 1 FROM shot_items WHERE id=?", (ref,)).fetchone()
                         or self.conn.execute("SELECT 1 FROM shot_revisions s, json_each(s.payload_json, '$.items') i "

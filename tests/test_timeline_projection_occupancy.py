@@ -90,7 +90,7 @@ def refuses(service, commits, pair, monkeypatch, *, reason="destination_occupied
             (commits.preview if preview else commits.accept)(*pair, authorize=lambda: None)
     assert error.value.failure["details"]["reason"] == reason
     assert error.value.failure["http_status"] == 409
-    assert error.value.failure["message"] == reason
+    assert error.value.failure["message"].startswith(reason)
     assert error.value.failure["details"] == {"status": "refused", "reason": reason,
                                              "base": None, "current": None, "conflicts": []}
     assert snapshot(service) == before  # projections, heads, history, receipts, events and sequences
@@ -127,6 +127,20 @@ def test_occupied_destination_refuses_before_any_write(realm, monkeypatch, archi
         candidate[0]["invocation"]["body"] = copy.deepcopy(candidate[0]["request"])
         candidate[0]["request_hash"] = request_identity(candidate[0])
     refuses(service, commits, candidate, monkeypatch, preview=preview)
+
+
+def test_destination_occupied_names_conflicting_shot_across_timelines(realm):
+    service, commits, project, _, _ = realm
+    new_timeline(service, commits, project, "other")
+    accept(commits, proposal(service, commits, project, "other", "owner-parent",
+                             shots=[image("s01", "owner-shot")]))
+    candidate = proposal(service, commits, project, "main", "intruder-parent",
+                         shots=[image("s01", "intruder-shot")])
+    with pytest.raises(CommitRejected) as error:
+        accept(commits, candidate)
+    failure = error.value.failure
+    assert failure["details"]["reason"] == "destination_occupied"
+    assert "s01" in failure["message"] or "s01" in str(failure["details"])
 
 
 def test_free_destination_preview_and_current_input_updates_remain_legal(realm):

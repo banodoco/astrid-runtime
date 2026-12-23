@@ -19,6 +19,7 @@ from astrid_runtime.runtime_boundary import LocalRuntimeBoundary
 from astrid_runtime import cli as operator_cli
 from astrid_runtime_client.generated import Health
 from runtime_protocol import platform
+from tests.lanes import requires_case_insensitive_filesystem
 from runtime_protocol.daemon import RuntimeDaemon
 from runtime_protocol.errors import ValidationError
 from runtime_protocol.logs import RotatingLog
@@ -988,3 +989,166 @@ def test_installed_run_and_up_supervise_declared_service_and_report_status(tmp_p
             assert stopped.returncode == 0, stopped.stdout + stopped.stderr
     assert service_pid is not None
     _wait(lambda: platform.process_identity(service_pid) is None)
+
+
+def test_supervisor_refuses_services_declared_for_another_data_root(tmp_path):
+    foreign = parse_services(_document(env={"ASTRID_SUPPORT_ROOT": str(tmp_path / "other-data")}))
+    with pytest.raises(ValidationError, match="another workspace"):
+        _supervisor(tmp_path, foreign)
+    argv = parse_services(_document(argv=["{python}", "--support-root", str(tmp_path / "other-data" / "runtime")]))
+    with pytest.raises(ValidationError, match="another workspace"):
+        _supervisor(tmp_path, argv)
+
+
+def test_supervisor_accepts_services_declared_for_its_own_data_root(tmp_path):
+    own = parse_services(_document(
+        argv=["{python}", "--support-root", "{support_root}"],
+        env={"ASTRID_SUPPORT_ROOT": str(tmp_path), "ASTRID_RUNTIME_DATA_ROOT": str(tmp_path)}))
+    _supervisor(tmp_path, own)
+def test_supervisor_accepts_a_symlinked_data_root_and_refuses_a_symlink_to_another_workspace(tmp_path):
+    data = tmp_path / "data"
+    support = data / "runtime"
+    platform.private_directory(support)
+    alias = tmp_path / "linked-data"
+    alias.symlink_to(data, target_is_directory=True)
+    own = ServiceConfiguration(parse_services(_document(env={"ASTRID_RUNTIME_DATA_ROOT": str(alias)})), sys.executable, tmp_path)
+    ServiceSupervisor(own, support_root=support, realm_root=data / "realms" / "realm",
+        realm_id="realm", runtime_endpoint="http://127.0.0.1:1234", log_directory=tmp_path / "logs")
+    support_alias = tmp_path / "linked-support"
+    support_alias.symlink_to(support, target_is_directory=True)
+    own_argv = ServiceConfiguration(parse_services(_document(argv=["{python}", "--support-root", str(support_alias)])),
+        sys.executable, tmp_path)
+    ServiceSupervisor(own_argv, support_root=support, realm_root=data / "realms" / "realm",
+        realm_id="realm", runtime_endpoint="http://127.0.0.1:1234", log_directory=tmp_path / "logs")
+    other = tmp_path / "other"
+    other.mkdir()
+    wrong = tmp_path / "linked-other"
+    wrong.symlink_to(other, target_is_directory=True)
+    foreign = ServiceConfiguration(parse_services(_document(env={"ASTRID_RUNTIME_DATA_ROOT": str(wrong)})), sys.executable, tmp_path)
+    with pytest.raises(ValidationError, match="another workspace"):
+        ServiceSupervisor(foreign, support_root=support, realm_root=data / "realms" / "realm",
+            realm_id="realm", runtime_endpoint="http://127.0.0.1:1234", log_directory=tmp_path / "logs")
+
+
+@requires_case_insensitive_filesystem
+def test_supervisor_accepts_a_case_different_data_root_on_a_case_insensitive_filesystem(tmp_path):
+    data = tmp_path / "Data"
+    support = data / "runtime"
+    platform.private_directory(support)
+    assert (tmp_path / "data").is_dir()
+    config = ServiceConfiguration(parse_services(_document(env={"ASTRID_RUNTIME_DATA_ROOT": str(tmp_path / "data")})),
+        sys.executable, tmp_path)
+    ServiceSupervisor(config, support_root=support, realm_root=data / "realms" / "realm",
+        realm_id="realm", runtime_endpoint="http://127.0.0.1:1234", log_directory=tmp_path / "logs")
+
+
+def test_supervisor_substitutes_whole_values_and_judges_embedded_text_as_written(tmp_path):
+    support = tmp_path / "support"
+    platform.private_directory(support)
+    own = ServiceConfiguration(parse_services(_document(
+        argv=["{python}", "--support-root", "{support_root}"],
+        env={"ASTRID_SUPPORT_ROOT": "{support_root}", "ASTRID_RUNTIME_DATA_ROOT": "{realm_root}"})), sys.executable, tmp_path)
+    ServiceSupervisor(own, support_root=support, realm_root=tmp_path / "realm",
+        realm_id="realm", runtime_endpoint="http://127.0.0.1:1234", log_directory=tmp_path / "logs")
+    literal = ServiceConfiguration(parse_services(_document(
+        argv=["{python}", "--support-root=" + str(support)])), sys.executable, tmp_path)
+    ServiceSupervisor(literal, support_root=support, realm_root=tmp_path / "realm",
+        realm_id="realm", runtime_endpoint="http://127.0.0.1:1234", log_directory=tmp_path / "logs")
+    embedded = ServiceConfiguration(parse_services(_document(env={"ASTRID_RUNTIME_DATA_ROOT": "{realm_root}/."})),
+        sys.executable, tmp_path)
+    with pytest.raises(ValidationError, match="another workspace"):
+        ServiceSupervisor(embedded, support_root=support, realm_root=tmp_path / "realm",
+            realm_id="realm", runtime_endpoint="http://127.0.0.1:1234", log_directory=tmp_path / "logs")
+    placeholder_equals = ServiceConfiguration(parse_services(_document(
+        argv=["{python}", "--support-root={support_root}"])), sys.executable, tmp_path)
+    with pytest.raises(ValidationError, match=r"--support-root=\{support_root\}"):
+        ServiceSupervisor(placeholder_equals, support_root=support, realm_root=tmp_path / "realm",
+            realm_id="realm", runtime_endpoint="http://127.0.0.1:1234", log_directory=tmp_path / "logs")
+
+
+def test_supervisor_refuses_relative_and_tilde_roots_even_when_the_runtime_cwd_or_home_matches(tmp_path, monkeypatch):
+    support = tmp_path / "support"
+    platform.private_directory(support)
+    data_root = support.parent
+    monkeypatch.chdir(data_root)
+    monkeypatch.setenv("HOME", str(data_root))
+    monkeypatch.setenv("USERPROFILE", str(data_root))
+    for key in ("ASTRID_RUNTIME_DATA_ROOT", "ASTRID_SUPPORT_ROOT"):
+        for value in (".", "~"):
+            config = ServiceConfiguration(parse_services(_document(env={key: value})), sys.executable, tmp_path)
+            with pytest.raises(ValidationError, match="another workspace"):
+                ServiceSupervisor(config, support_root=support, realm_root=data_root / "realms" / "realm",
+                    realm_id="realm", runtime_endpoint="http://127.0.0.1:1234", log_directory=tmp_path / "logs")
+    for argv in (["{python}", "--support-root", "."], ["{python}", "--support-root=."],
+            ["{python}", "--support-root", "~"], ["{python}", "--support-root=~"]):
+        config = ServiceConfiguration(parse_services(_document(argv=argv)), sys.executable, tmp_path)
+        with pytest.raises(ValidationError, match="another workspace"):
+            ServiceSupervisor(config, support_root=support, realm_root=data_root / "realms" / "realm",
+                realm_id="realm", runtime_endpoint="http://127.0.0.1:1234", log_directory=tmp_path / "logs")
+
+
+def test_supervisor_accepts_two_names_for_the_same_file_when_the_text_differs(tmp_path):
+    # A directory cannot be hard-linked on Linux or macOS, so prove the same-file
+    # comparison with the second name this host can create for one inode: a hard link.
+    support = tmp_path / "support"
+    support.write_bytes(b"")
+    alias = tmp_path / "support-alias"
+    os.link(support, alias)
+    assert os.path.realpath(support) != os.path.realpath(alias)
+    assert os.path.samefile(support, alias)
+    config = ServiceConfiguration(parse_services(_document(env={"ASTRID_SUPPORT_ROOT": str(alias)})),
+        sys.executable, tmp_path)
+    ServiceSupervisor(config, support_root=support, realm_root=tmp_path / "realms" / "realm",
+        realm_id="realm", runtime_endpoint="http://127.0.0.1:1234", log_directory=tmp_path / "logs")
+
+
+def test_supervisor_refuses_single_argument_support_root_for_another_workspace(tmp_path):
+    foreign = parse_services(_document(argv=["{python}", "--support-root=" + str(tmp_path / "other-data" / "runtime")]))
+    with pytest.raises(ValidationError, match="another workspace"):
+        _supervisor(tmp_path, foreign)
+
+
+def test_daemon_withdraws_publication_when_services_bind_another_data_root(tmp_path, monkeypatch):
+    from runtime_protocol import daemon as daemon_module
+    from runtime_protocol import services as services_module
+    support = tmp_path / "support"
+    platform.private_directory(support)
+    events = []
+    service = Mock(realm={"id": "realm", "display_name": "Example"})
+    service.catalog_admission.return_value = {"runtime_epoch": 1}
+    service.close.side_effect = lambda: events.append("realm_closed")
+    monkeypatch.setattr(daemon_module, "RuntimeService", lambda *_, **__: service)
+    class Listener:
+        server_port = 1234
+        accepting_authenticated_requests = True
+        def __init__(self, *_): pass
+        def serve_forever(self): pass
+        def shutdown(self): events.append("listener_shutdown")
+        def server_close(self): pass
+    class Thread:
+        def __init__(self, **_): self.started = False
+        def start(self): self.started = True
+        def is_alive(self): return self.started
+    monkeypatch.setattr(daemon_module, "RuntimeHTTPServer", Listener)
+    monkeypatch.setattr(daemon_module.threading, "Thread", Thread)
+    monkeypatch.setattr(services_module.ServiceSupervisor, "start", lambda self: None)
+    foreign = ServiceConfiguration(parse_services(_document(env={"ASTRID_SUPPORT_ROOT": str(tmp_path / "other-data")})),
+        sys.executable, tmp_path)
+    daemon = RuntimeDaemon(tmp_path / "realm", support_root=support, services=foreign, log_directory=tmp_path / "logs")
+    daemon._provision_credentials = lambda **_: None
+    with pytest.raises(ValidationError, match="another workspace"):
+        daemon.start()
+    assert not (support / "discovery.json").exists()
+    catalog = json.loads((support / "catalog.json").read_text(encoding="utf-8"))
+    assert catalog["realms"] and all(row["readiness"] != "ready" for row in catalog["realms"])
+    assert daemon.httpd is None and daemon.service is None and "realm_closed" in events
+    own = ServiceConfiguration(parse_services(_document(env={"ASTRID_SUPPORT_ROOT": "{support_root}"})), sys.executable, tmp_path)
+    daemon = RuntimeDaemon(tmp_path / "realm", support_root=support, services=own, log_directory=tmp_path / "logs")
+    daemon._provision_credentials = lambda **_: None
+    daemon.start()
+    try:
+        assert (support / "discovery.json").exists()
+        catalog = json.loads((support / "catalog.json").read_text(encoding="utf-8"))
+        assert any(row["readiness"] == "ready" for row in catalog["realms"])
+    finally:
+        daemon.stop()

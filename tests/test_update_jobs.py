@@ -1307,9 +1307,10 @@ def test_update_request_makes_temporary_folder_owner_only_not_validate_only(tmp_
 
 OBSERVED_OPERATION_ID = "3" * 32
 # Generated from the versioned contract after I18 added the stuck-task and
-# stop-confirmation schemas. Update status sits outside the contract, so
-# observed_job must leave this schema digest unchanged.
-BASE_SCHEMA_DIGEST = "sha256:b5c178e460975878651bbacd35813e0338dab26599d8c2c964b2a27ca30c3e61"
+# stop-confirmation schemas, re-pinned for #2679's bounded retention_seconds on
+# the worker contract (release/18/plan-135). Update status sits outside the
+# contract, so observed_job must leave this schema digest unchanged.
+BASE_SCHEMA_DIGEST = "sha256:d21fd2df12ae5dfee1c53095c22f882e51594ed2dc8720aac6b2df55d8c5f520"
 
 
 def _observed(state="failed", **fields):

@@ -35,6 +35,7 @@ from .cas import ContentAddressedStore
 from .dirfd import remove_tree_at, open_directory_chain
 from .snapshot_refs import check_working_copy_base, parent_revision_row, prepare_snapshot, publish_snapshot, rewrite_spec_snapshots, source_kind_of, validate_capture_scope, working_copy_binding
 from .sqlite_uri import sqlite_file_uri
+from .startup_timing import current_timing
 from .storage import free_disk_floor_bytes
 from .util import canonical_json, new_id, now
 from .visual_seam import (
@@ -49,6 +50,139 @@ from .idempotency import command_result, compact_result, expired_result, EXPIRED
 
 class _AdmissionSnapshotMoved(OSError):
     """A detached verification copy must be retried, not treated as corruption."""
+
+
+REALM_SNAPSHOT_TEMP_PREFIXES = (
+    "astrid-runtime-realm-preflight-",
+    "astrid-upgrade-observation-",
+)
+# Short age floor only: it covers the gap between mkdtemp and taking the
+# in-use lock below. Whether a copy is still in use is decided by that
+# lock, never by age alone -- a long deep inspection holds its copy for
+# far longer than any directory mtime stays fresh.
+REALM_SNAPSHOT_STALE_SECONDS = 5 * 60
+# Upper bound for a temporary output's per-output retention_seconds (ten
+# years). Mirrored as `maximum` in contract/schemas/worker.json.
+MAX_OUTPUT_RETENTION_SECONDS = 10 * 365 * 24 * 60 * 60
+# Named by the storage refusal: the Agent command that lists failed/cancelled
+# attempt scratch and removes it only with --yes (banodoco/astrid-dev#1475).
+FAILED_ATTEMPT_RECLAIM_COMMAND = "astrid dev reclaim-attempts"
+REALM_SNAPSHOT_LOCK_NAME = ".in-use"
+
+
+def _probe_snapshot_lock(entry: Path) -> tuple[bool, int | None]:
+    """Probe a snapshot copy's in-use lock without releasing it early.
+
+    Returns ``(must_skip, descriptor)``. A missing lock file means a
+    legacy copy left by code that held no lock, so it is sweepable
+    with no descriptor. A lock file that cannot be opened safely (for
+    example a symlink, opened with O_NOFOLLOW) or whose lock is held
+    by a live holder means the directory must be skipped. When the
+    lock is free the returned descriptor holds it; the caller keeps
+    it through removal so no holder can take the lock mid-delete,
+    then unlocks and closes it. The OS releases the lock when a
+    holder process dies, so leftovers from killed inspections stay
+    sweepable.
+    """
+    try:
+        descriptor = os.open(
+            entry / REALM_SNAPSHOT_LOCK_NAME,
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+        )
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return True, None
+    transferred = False
+    try:
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                return True, None
+        except OSError:
+            return True, None
+        try:
+            platform.lock_file(descriptor, blocking=False)
+        except (BlockingIOError, OSError):
+            return True, None
+        transferred = True
+        return False, descriptor
+    finally:
+        if not transferred:
+            os.close(descriptor)
+
+
+def _remove_stale_realm_snapshot_dirs() -> None:
+    """Sweep temp realm copies left behind by killed inspections.
+
+    A preflight or observation killed mid-inspection cannot run its
+    TemporaryDirectory cleanup, so each full realm copy would leak in the
+    system temp dir forever. Only directories carrying one of our two
+    prefixes, past the short age floor, and not holding the in-use lock
+    are removed; fresher ones may still be between creation and locking.
+    Best-effort: racing another sweep or a live cleanup is fine, and
+    nothing outside the two prefixes is touched.
+    """
+    try:
+        base = Path(tempfile.gettempdir())
+        cutoff = time.time() - REALM_SNAPSHOT_STALE_SECONDS
+        for prefix in REALM_SNAPSHOT_TEMP_PREFIXES:
+            for entry in base.glob(prefix + "*"):
+                try:
+                    if entry.is_symlink() or not entry.is_dir():
+                        continue
+                    if entry.stat().st_mtime >= cutoff:
+                        continue
+                    must_skip, descriptor = _probe_snapshot_lock(entry)
+                    if must_skip:
+                        continue
+                    try:
+                        shutil.rmtree(entry, ignore_errors=True)
+                    finally:
+                        if descriptor is not None:
+                            try:
+                                platform.unlock_file(descriptor)
+                            except OSError:
+                                pass
+                            finally:
+                                os.close(descriptor)
+                            if entry.exists():
+                                shutil.rmtree(entry, ignore_errors=True)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+
+@contextmanager
+def _realm_snapshot_directory(prefix: str):
+    """Yield a locked temp dir for a detached realm copy.
+
+    Stale leftovers are swept first. An exclusive lock on ``.in-use``
+    inside the directory is held for the copy's whole lifetime, so a
+    concurrent sweep skips this directory however long the inspection
+    runs; the lock is
+    released before the directory is removed.
+    """
+    _remove_stale_realm_snapshot_dirs()
+    with tempfile.TemporaryDirectory(prefix=prefix) as temporary:
+        descriptor = os.open(
+            Path(temporary) / REALM_SNAPSHOT_LOCK_NAME,
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        locked = False
+        try:
+            platform.lock_file(descriptor)
+            locked = True
+            yield Path(temporary)
+        finally:
+            try:
+                if locked:
+                    platform.unlock_file(descriptor)
+            finally:
+                os.close(descriptor)
 
 
 SCHEMA_VERSION = 33
@@ -1108,6 +1242,9 @@ class RealmStore:
         self._admission_active = False
         self._last_idempotency_prune = time.monotonic()
         self._idempotency_prune_clocks = {None: self._last_idempotency_prune}
+        timing = current_timing()
+        timing.begin("realm_admission")
+        timing.begin("admission_lock")
         try:
             # Serialize the complete admission transition without creating a
             # persistent marker in the realm. This closes the gap between
@@ -1137,9 +1274,14 @@ class RealmStore:
             from .v33_lifecycle import check_startup
             check_startup(self.root)
             owner_marker_present = self.lock_path.exists() or self.lock_path.is_symlink()
+            timing.end("admission_lock")
             if acquire_owner and owner_marker_present:
+                timing.begin("owner_lock")
                 self._acquire_owner()
+                timing.end("owner_lock")
+            timing.begin("realm_inspection")
             self.admission_report = self.inspect_realm(self.root, timeout_seconds=admission_timeout, allow_active_marker=False)
+            timing.end("realm_inspection")
             from .history_verification import DeferredHistoryVerification, may_defer_history
             deferred = (allow_deferred_history and acquire_owner and _admission_fd is None
                         and may_defer_history(self.admission_report, self.root))
@@ -1155,8 +1297,13 @@ class RealmStore:
                     f"realm failed startup admission: {reason}. {recovery}", details=self.admission_report,
                 )
             if acquire_owner and not owner_marker_present:
+                timing.begin("owner_lock")
                 self._acquire_owner()
+                timing.end("owner_lock")
+            timing.begin("open_connection")
             self._open(fresh=False)
+            timing.end("open_connection")
+            timing.begin("history_guards")
             from .history_guards import (
                 HISTORY_GUARD_RECOVERY, HistoryGuardManifestError, history_guard_manifest, install_history_guards,
             )
@@ -1182,16 +1329,22 @@ class RealmStore:
                     details={"issues": ["history_guards"], "checks": {"history_guards": {"ok": False, "reason": str(exc)}},
                              "recovery_action": HISTORY_GUARD_RECOVERY, "next_action": HISTORY_GUARD_RECOVERY},
                 ) from exc
+            timing.end("history_guards")
             if deferred:
+                timing.begin("deferred_history")
                 # Keep the existing guard installation above under both owner
                 # fences. Only the verified late-history timeout may reach here.
                 self._history_verification = DeferredHistoryVerification(self)
                 self.conn.execute("PRAGMA query_only=ON")
+                timing.end("deferred_history")
             if acquire_owner:
+                timing.begin("admission_state")
                 self._begin_admission_session()
+                timing.end("admission_state")
             self._release_admission_lock()
             if _start_history_verification:
                 self.start_history_verification()
+            timing.end("realm_admission")
         except Exception:
             self.close(orderly=False)
             raise
@@ -1422,6 +1575,7 @@ class RealmStore:
         therefore diagnoses and stops; it never attempts automatic salvage.
         """
         cancellation.check()
+        _remove_stale_realm_snapshot_dirs()
         root = Path(root).expanduser().resolve()
         db_path = root / "realm.sqlite3"
         if timeout_seconds <= 0:
@@ -1435,6 +1589,8 @@ class RealmStore:
                     "unreadable", "realm.sqlite3 is missing while SQLite sidecars exist"
                 )
             return {"status": "ok", "state": "uninitialized", "ok": True, "issues": [], "checks": {}}
+        timing = current_timing()
+        timing.begin("snapshot_copy")
         try:
             identities = {}
             background_identities = {}
@@ -1458,7 +1614,7 @@ class RealmStore:
                     else (*identities[path], metadata.st_ctime_ns)
                 )
                 components.append(path)
-            with tempfile.TemporaryDirectory(prefix="astrid-runtime-realm-preflight-") as temporary:
+            with _realm_snapshot_directory("astrid-runtime-realm-preflight-") as temporary:
                 snapshot_root = Path(temporary)
                 for source in components:
                     try:
@@ -1489,6 +1645,8 @@ class RealmStore:
                             return cls._integrity_not_checked(timeout_seconds, "SQLite snapshot moved during inspection; retry.")
                     elif actual != expected:
                         raise OSError(f"realm SQLite component changed during inspection: {path.name}")
+                timing.count("database_bytes", identities[db_path][2])
+                timing.end("snapshot_copy")
                 connection = sqlite3.connect(snapshot_root / "realm.sqlite3", timeout=max(0.001, deadline - time.monotonic()))
                 connection.row_factory = sqlite3.Row
                 inspector = object.__new__(cls)
@@ -1506,12 +1664,14 @@ class RealmStore:
                     connection.execute("PRAGMA query_only=ON")
                     if _history_progress is not None:
                         inspector._history_progress = _history_progress
+                    timing.begin("integrity_report")
                     report = inspector.integrity_report(
                         catalog_path=catalog_path,
                         timeout_seconds=max(0.001, deadline - time.monotonic()),
                         deep=deep,
                         admission_state=admission_state,
                     )
+                    timing.end("integrity_report")
                     if _history_progress is not None and report.get("ok"):
                         from .history_verification import history_boundary
                         # The immutable, query-only image just verified owns
@@ -2370,6 +2530,33 @@ class RealmStore:
                 if asset_id not in source_asset_ids or asset_id in output_asset_ids
             }
         return projected_config, projected_registry
+
+    def freeze_clip_render_request(self, request):
+        """Resolve the browser's closed selector under the admission write fence.
+
+        The saved revision must still be the current head. Only Runtime may
+        construct the snapshot/authority passed to the trusted clip provider.
+        The HTTP route keeps this transaction through ordinary task admission.
+        """
+        required = {"project", "revision", "clip"}
+        if (not isinstance(request, dict) or not required <= set(request)
+                or set(request) - (required | {"quality"})
+                or any(not isinstance(request[field], str) or not request[field].strip() for field in required)):
+            raise ValidationError("clip render requires exactly project, revision and clip, with optional quality")
+        if request.get("quality", "full") not in ("full", "preview"):
+            raise ValidationError("clip render quality must be full or preview")
+        project_id = self._project(request["project"])["id"]
+        revision = self.conn.execute(
+            "SELECT timeline_id FROM parent_composition_revisions WHERE id=? AND project_id=?",
+            (request["revision"], project_id),
+        ).fetchone()
+        if revision is None:
+            raise NotFoundError("clip render revision is not in the selected project")
+        frozen, _, snapshot = self._freeze_managed_render_inputs(project_id, {"params": {
+            "timeline_ref": revision["timeline_id"],
+            "canonical_head_revision_id": request["revision"],
+        }}, [])
+        return snapshot, frozen["inputs"]["timeline_authority"]
 
     def _freeze_managed_render_inputs(self, project_id, spec, supplied_input_object_ids, replay_authority=None):
         """Freeze a managed ``rendering.render`` timeline at admission.
@@ -3416,13 +3603,26 @@ class RealmStore:
                         waiting_reason = "capability_unavailable"
                 storage_preflight = self.storage_preflight(capability, storage_estimate=storage_estimate)
                 if not storage_preflight["ok"]:
-                    raise ConflictError(
+                    message = (
                         f"task admission refused: needs {storage_preflight['required_bytes'] / 1e9:.2f} GB "
                         f"plus {storage_preflight['floor_bytes'] / 1e9:.2f} GB free-space reserve; "
                         f"{storage_preflight['available_bytes'] / 1e9:.2f} GB free. "
-                        "Free disk space and try again.",
-                        details=storage_preflight,
+                        "Free disk space and try again."
                     )
+                    # The Agent command that lists, and with --yes removes,
+                    # scratch kept by failed or cancelled attempts. The Runtime
+                    # does not inspect or delete that scratch itself.
+                    details = dict(storage_preflight)
+                    if self.conn.execute(
+                        "SELECT 1 FROM tasks WHERE status IN ('failed','cancelled') LIMIT 1"
+                    ).fetchone():
+                        details["reclaim_command"] = FAILED_ATTEMPT_RECLAIM_COMMAND
+                        message += (
+                            " Earlier failed or cancelled tasks may have left attempt scratch: "
+                            f"`{FAILED_ATTEMPT_RECLAIM_COMMAND}` lists it and "
+                            f"`{FAILED_ATTEMPT_RECLAIM_COMMAND} --yes` removes it."
+                        )
+                    raise ConflictError(message, details=details)
                 if predecessors:
                     self._validate_continuation_predecessors(predecessors, project_id)
                     waiting_reason = "waiting_for_dependencies"
@@ -4284,20 +4484,63 @@ class RealmStore:
                 overdue.append(row)
         return overdue
 
+    def _due_temporary_output_rows(self):
+        """Temporary outputs whose retention deadline has passed and are unprotected."""
+        current = datetime.now(timezone.utc)
+        rows = self.conn.execute(
+            "SELECT association_id, version, expires_at, pinned_at, lease_id, lease_expires_at "
+            "FROM managed_output_lifecycle WHERE state='temporary' AND expires_at IS NOT NULL"
+        ).fetchall()
+        due = []
+        for row in rows:
+            if row["pinned_at"]:
+                continue
+            if row["lease_id"] and row["lease_expires_at"]:
+                try:
+                    if datetime.fromisoformat(str(row["lease_expires_at"]).replace("Z", "+00:00")) > current:
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            try:
+                expires = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                continue
+            if expires <= current:
+                due.append(row)
+        return due
+
+    def _sweep_expired_temporary_outputs(self):
+        """Expire due temporary outputs, mirroring the manual expire operation.
+
+        Pinned or actively leased outputs stay temporary; the CAS object is
+        retained and reclaim remains a separate lifecycle transition.
+        """
+        timestamp = now()
+        for row in self._due_temporary_output_rows():
+            self.conn.execute(
+                "UPDATE managed_output_lifecycle SET state='expired', version=version+1, updated_at=? "
+                "WHERE association_id=? AND version=? AND state='temporary'",
+                (timestamp, row["association_id"], int(row["version"])),
+            )
+
     def reap_overdue_leases(self):
         """Apply the claim path's lifetime checks outside a claim.
 
         Reads and the server's poll hook share the claim path's reaper.
         Ordinary expiry revokes worker authority, but is not stop evidence.
+        The same reaper sweeps temporary outputs past their retention.
         """
         with self._mutex:
             verification = self.history_verification_status()
             if verification is not None and verification["state"] != "complete":
                 # Task reads must remain reads while the integrity gate is held.
                 return
-            if self.conn.in_transaction or not self._overdue_lease_rows():
+            if self.conn.in_transaction:
+                return
+            if not self._overdue_lease_rows() and not self._due_temporary_output_rows():
                 return
             with self._transaction():
+                self._sweep_expired_temporary_outputs()
                 self._reap_expired_leases()
 
     def _reap_expired_leases(self):
@@ -6194,6 +6437,31 @@ class RealmStore:
                 generation_id = None
             role = output.get("role") or "output"
             durability = output.get("durability", "durable")
+            retention_seconds = output.get("retention_seconds")
+            output_expires_at = None
+            if retention_seconds is not None:
+                if durability != "temporary":
+                    raise ValidationError("only temporary outputs can carry retention_seconds", details={"field": "retention_seconds"})
+                if (
+                    isinstance(retention_seconds, bool)
+                    or not isinstance(retention_seconds, int)
+                    or retention_seconds <= 0
+                    or retention_seconds > MAX_OUTPUT_RETENTION_SECONDS
+                ):
+                    raise ValidationError(
+                        f"output retention_seconds must be a positive integer no greater than {MAX_OUTPUT_RETENTION_SECONDS}",
+                        details={"field": "retention_seconds", "maximum": MAX_OUTPUT_RETENTION_SECONDS},
+                    )
+                try:
+                    output_expires_at = (
+                        datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+                        + timedelta(seconds=retention_seconds)
+                    ).isoformat(timespec="milliseconds")
+                except OverflowError as error:
+                    raise ValidationError(
+                        "output retention_seconds puts the retention deadline out of range",
+                        details={"field": "retention_seconds", "maximum": MAX_OUTPUT_RETENTION_SECONDS},
+                    ) from error
             if role == "log" and output_port == "logs" and durability == "durable" and group_key == "default":
                 # Default job-log selectors repeat on every owner retry. Scope
                 # new associations to the fenced attempt without changing the
@@ -6307,8 +6575,8 @@ class RealmStore:
             association_id = existing["association_id"]
             lifecycle_state = "temporary" if durability == "temporary" else "available"
             self.conn.execute(
-                "INSERT OR IGNORE INTO managed_output_lifecycle(association_id, state, version, expires_at, pinned_at, lease_id, lease_owner, lease_expires_at, updated_at, created_at) VALUES (?, ?, 1, NULL, NULL, NULL, NULL, NULL, ?, ?)",
-                (association_id, lifecycle_state, timestamp, timestamp),
+                "INSERT OR IGNORE INTO managed_output_lifecycle(association_id, state, version, expires_at, pinned_at, lease_id, lease_owner, lease_expires_at, updated_at, created_at) VALUES (?, ?, 1, ?, NULL, NULL, NULL, NULL, ?, ?)",
+                (association_id, lifecycle_state, output_expires_at, timestamp, timestamp),
             )
             row = self.conn.execute(
                 self._managed_output_select() +
@@ -6593,7 +6861,7 @@ class RealmStore:
                 raise LeaseError("attempt fence is stale", details={"expected": task["lease_fence"], "actual": fence})
             try:
                 if task["lease_expires_at"] and datetime.fromisoformat(task["lease_expires_at"]) <= datetime.now(timezone.utc):
-                    raise LeaseError("attempt lease has expired")
+                    raise LeaseError("attempt lease has expired", details={"lease_expires_at": task["lease_expires_at"]})
             except ValueError as exc:
                 raise LeaseError("attempt lease deadline is invalid") from exc
             deadline = self._task_lease_deadline(task, int(lease_seconds)).isoformat(timespec="milliseconds")
@@ -6917,7 +7185,7 @@ class RealmStore:
                         or runtime_epoch != self._current_runtime_epoch()):
                     raise LeaseError("cancellation attempt lease is stale or already settled")
                 if task["lease_expires_at"] and datetime.fromisoformat(task["lease_expires_at"]) <= datetime.now(timezone.utc):
-                    raise LeaseError("attempt lease has expired")
+                    raise LeaseError("attempt lease has expired", details={"lease_expires_at": task["lease_expires_at"]})
             if (task["status"] in ("completed", "failed", "cancelled")
                     or (task["status"] == "cancel_requested" and attempt_id is None)):
                 value = self.get_task(task_id)
@@ -7245,6 +7513,8 @@ class RealmStore:
                 self.conn.set_progress_handler(None, 0)
 
     def _integrity_report(self, *, catalog_path=None, deadline=None, deep=True, admission_state=None):
+        timing = current_timing()
+        timing.begin("sqlite_quick_check")
         try:
             quick_rows = [str(row[0]) for row in self.conn.execute("PRAGMA quick_check").fetchall()]
             quick = "ok" if quick_rows == ["ok"] else quick_rows
@@ -7253,6 +7523,8 @@ class RealmStore:
             if deadline is not None and time.monotonic() >= deadline:
                 raise IntegrityDeadlineExceeded("realm inspection timed out") from exc
             quick = f"error: {exc}"
+        timing.end("sqlite_quick_check")
+        timing.begin("foreign_key_check")
         try:
             fk_rows = self.conn.execute("PRAGMA foreign_key_check").fetchall()
         except sqlite3.DatabaseError as exc:
@@ -7261,6 +7533,8 @@ class RealmStore:
                 raise IntegrityDeadlineExceeded("realm inspection timed out") from exc
             fk_rows = [("error", str(exc))]
         fk = [tuple(row) for row in fk_rows]
+        timing.end("foreign_key_check")
+        timing.begin("schema")
         actual_tables = {row[0] for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         missing_tables = sorted(REQUIRED_SCHEMA_TABLES - actual_tables)
         missing_columns = {}
@@ -7335,7 +7609,10 @@ class RealmStore:
             and bool(previous_verification["deep_verified_at"])
         )
         run_deep = deep or not trusted_previous or quick != "ok" or bool(fk) or not schema_ok or not realm_identity["ok"]
+        timing.end("schema")
+        timing.begin("cas_objects")
         objects = self.conn.execute("SELECT digest, size FROM objects").fetchall() if "objects" in actual_tables else []
+        timing.count("objects", len(objects))
         reachable = {str(row[0]) for row in objects}
         missing = []
         corrupt = []
@@ -7362,6 +7639,8 @@ class RealmStore:
                     "expected_size": int(object_row["size"]),
                     "actual_size": actual_size,
                 })
+        timing.end("cas_objects")
+        timing.begin("cas_orphans")
         try:
             orphaned = self._cas_orphans(reachable, deadline=deadline) if run_deep else []
         except IntegrityDeadlineExceeded:
@@ -7370,6 +7649,8 @@ class RealmStore:
             cancellation.check()
             orphaned = []
             cas_read_errors.append({"reason": "orphan_scan_timeout", "message": str(exc)})
+        timing.end("cas_orphans")
+        timing.begin("event_chain")
         cas_ok = not missing and not corrupt and not cas_read_errors
         event_errors = []
         if run_deep and {"runs", "events"}.issubset(actual_tables):
@@ -7382,6 +7663,8 @@ class RealmStore:
                     if expected != event["event_hash"]:
                         event_errors.append({"run_id": run[0], "event_id": event["id"], "reason": "hash_mismatch"})
                     previous = event["event_hash"]
+        timing.end("event_chain")
+        timing.begin("timeline_event_chain")
         publication_events = {}
         timeline_chain_valid = {}
         if "timeline_events" in actual_tables:
@@ -7409,6 +7692,8 @@ class RealmStore:
                             "payload": payload,
                             "chain_valid": timeline_chain_valid[timeline_id],
                         })
+        timing.end("timeline_event_chain")
+        timing.begin("relational_rows")
         relational_errors = []
         revision_errors = []
         if run_deep and "task_specs" in actual_tables:
@@ -7428,6 +7713,8 @@ class RealmStore:
                         for row in bad
                     )
 
+        timing.end("relational_rows")
+        timing.begin("revision_closure")
         def revision_issue(table, identity, reason, **details):
             item = {"table": table, "identity": identity, "reason": reason}
             item.update(details)
@@ -7801,6 +8088,8 @@ class RealmStore:
                 duplicate_dependencies = len(actual) != len(actual_set)
                 if missing_dependencies or invalid_extra or duplicate_dependencies or [int(row["ordinal"]) for row in actual_rows] != list(range(len(actual_rows))):
                     revision_issue("composition_revision_dependencies", parent_id, "dependency_graph_mismatch", expected=expected, actual=actual, actual_ordinals=[int(row["ordinal"]) for row in actual_rows])
+        timing.end("revision_closure")
+        timing.begin("managed_outputs")
         if realm_identity["ok"] and {"realm", "realm_lifecycle"}.issubset(actual_tables):
             lifecycle_rows = self.conn.execute(
                 "SELECT realm_id, state FROM realm_lifecycle"
@@ -7839,6 +8128,8 @@ class RealmStore:
                 {"association_id": row["association_id"], "reason": "lifecycle_orphan"}
                 for row in orphan_lifecycle
             )
+        timing.end("managed_outputs")
+        timing.begin("catalog")
         sqlite_ok = quick == "ok"
         catalog_check = {"status": "not_configured", "ok": True, "issues": []}
         activation_check = {"status": "not_configured", "ok": True, "issues": []}
@@ -7859,6 +8150,8 @@ class RealmStore:
                 "SELECT 1 FROM parent_composition_heads WHERE revision_id IS NOT NULL "
                 "AND publication_id IS NULL LIMIT 1"
             ).fetchone() is not None
+        timing.end("catalog")
+        timing.begin("timeline_history")
         if {"timeline_commit_history", "timeline_document_input_contents", "timeline_document_input_links"}.issubset(actual_tables):
             from .timeline_commit_store import TimelineCommitStore
             history_errors = []
@@ -7883,6 +8176,7 @@ class RealmStore:
                     raise
                 history_incomplete = True
             revision_errors.extend(history_errors)
+        timing.end("timeline_history")
         healthy = not history_incomplete and sqlite_ok and not fk and schema_ok and identity_ok and cas_ok and not event_errors and not relational_errors and not revision_errors and catalog_check["ok"] and activation_check["ok"]
         issues = []
         if not sqlite_ok: issues.append("sqlite_integrity")

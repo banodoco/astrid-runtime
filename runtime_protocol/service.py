@@ -6,6 +6,7 @@ from .cas import ContentAddressedStore, StagedObject, DEFAULT_MAX_OBJECT_BYTES, 
 from .canonical_schema import generation_tag_expression
 from .backup import create_backup, restore_backup, structured_export
 from .store import (
+    MAX_OUTPUT_RETENTION_SECONDS,
     GENERATION_INTENT_STORAGE_KEY,
     OBJECT_ID_RE,
     RealmStore,
@@ -24,6 +25,7 @@ from .store import (
     IDEMPOTENCY_RESULT_MARKER,
     IDEMPOTENCY_RESULT_WINDOW_SECONDS,
 )
+from .startup_timing import current_timing
 from .util import atomic_json_write
 from .util import canonical_json, durable_json_bytes, new_id, now, sha256_bytes
 from .render_observer import admitted_run_id
@@ -704,6 +706,8 @@ class RuntimeService:
         self._timeline_commit_started = False
         self._timeline_commit_store = None
         self._timeline_commit_coordinator = None
+        timing = current_timing()
+        timing.begin("realm_session")
         try:
             if (not self.store.admission_report.get("ok")
                     and self.store.history_verification_status() is None):
@@ -736,6 +740,8 @@ class RuntimeService:
         except Exception:
             self.store.close()
             raise
+        timing.end("realm_session")
+        timing.begin("startup_recovery")
         self.support_root = Path(support_root).expanduser().resolve() if support_root else None
         # Reconstruct before any admission/replay. An unreadable existing fence
         # is uncertainty, never an unfenced generation. The daemon installs the
@@ -771,6 +777,7 @@ class RuntimeService:
                 os.fsync(fd)
             finally:
                 os.close(fd)
+        timing.end("startup_recovery")
         self.store.start_history_verification()
 
     def close(self):
@@ -3362,7 +3369,6 @@ class RuntimeService:
             check()
         return check
 
-    @_clear_replay_on_refusal
     @timed_timeline_commit
     def commit_timeline(self, project_id, timeline_id, body, *, idempotency_key,
                         publisher, invocation_path, authorize, public_request_id=None):
@@ -3380,7 +3386,6 @@ class RuntimeService:
             public_request_id=public_request_id,
         )
 
-    @_clear_replay_on_refusal
     def _execute_timeline_commit(self, project_id, timeline_id, request, original_body, *,
                                  operation, idempotency_key, publisher, invocation_path, authorize,
                                  public_request_id=None):
@@ -6373,6 +6378,10 @@ class RuntimeService:
             "height": prepared["request"]["height"],
             "duration_seconds": prepared["request"]["duration_seconds"],
         }
+        if prepared["content_type"] == "image" and prepared.get("probed_dimensions"):
+            for key in ("width", "height"):
+                if details[key] is None:
+                    details[key] = prepared["probed_dimensions"][key]
         provenance = {
             "source": "external_upload",
             "origin": "imported",
@@ -6496,6 +6505,11 @@ class RuntimeService:
                 "-threads", "1", "-f", "framehash", "-"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=True)
             if not any(line and not line.startswith(b"#") for line in decoded.stdout.splitlines()):
                 raise ValidationError("media import has no decodable media frames")
+            if kind == "video":
+                width, height = streams[0].get("width"), streams[0].get("height")
+                if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+                    raise ValidationError("media import has invalid visual dimensions")
+                return {"width": width, "height": height}
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise ValidationError("media import is not locally decodable (ffprobe and ffmpeg are required)") from exc
 
@@ -6517,7 +6531,7 @@ class RuntimeService:
                     project, data, media_type=media_type, original_name=original_name,
                     expected_digest=expected_digest, actor_id=actor_id, width=width, height=height,
                     duration_seconds=duration_seconds, idempotency_key=idempotency_key)
-            self._validate_media_file(data, media_type)
+            prepared["probed_dimensions"] = self._validate_media_file(data, media_type)
             ingested = self.ingest(prepared["project"]["id"], data,
                 media_type=prepared["request"]["media_type"], original_name=prepared["request"]["original_name"],
                 expected_digest=prepared["request"]["expected_digest"],
@@ -10073,7 +10087,7 @@ class RuntimeService:
                 allowed = {
                     "name", "filename", "output_port", "selector", "group_key", "variant_key", "generation_id",
                     "kind", "digest", "media_type", "size", "data_base64", "ordinal", "role",
-                    "is_primary", "duration_seconds", "durability", "producer", "provenance",
+                    "is_primary", "duration_seconds", "durability", "retention_seconds", "producer", "provenance",
                     "regeneration", "coverage",
                 }
                 unknown = sorted(set(output) - allowed)
@@ -10218,6 +10232,20 @@ class RuntimeService:
                     raise ValidationError("output durability is invalid")
                 if durability == "temporary" and is_primary is True:
                     raise ValidationError("primary outputs must be durable")
+                retention_seconds = output.get("retention_seconds")
+                if retention_seconds is not None:
+                    if (
+                        isinstance(retention_seconds, bool)
+                        or not isinstance(retention_seconds, int)
+                        or retention_seconds <= 0
+                        or retention_seconds > MAX_OUTPUT_RETENTION_SECONDS
+                    ):
+                        raise ValidationError(
+                            f"output retention_seconds must be a positive integer no greater than {MAX_OUTPUT_RETENTION_SECONDS}",
+                            details={"field": "retention_seconds", "maximum": MAX_OUTPUT_RETENTION_SECONDS},
+                        )
+                    if durability != "temporary":
+                        raise ValidationError("only temporary outputs can carry retention_seconds", details={"field": "retention_seconds"})
                 producer = output.get("producer", {})
                 provenance = output.get("provenance", {})
                 if not isinstance(producer, dict) or not isinstance(provenance, dict):
@@ -10294,6 +10322,8 @@ class RuntimeService:
                     )] = duration_seconds
                 if durability != "durable":
                     normalized["durability"] = durability
+                if retention_seconds is not None:
+                    normalized["retention_seconds"] = retention_seconds
                 if producer:
                     normalized["producer"] = producer
                 if provenance:
@@ -10705,7 +10735,7 @@ class RuntimeService:
         if not allow_expired and row["lease_expires_at"]:
             try:
                 if datetime.fromisoformat(row["lease_expires_at"]) <= datetime.now(timezone.utc):
-                    raise LeaseError("attempt lease has expired")
+                    raise LeaseError("attempt lease has expired", details={"lease_expires_at": row["lease_expires_at"]})
             except ValueError as exc:
                 raise LeaseError("attempt lease deadline is invalid") from exc
     @_verified_mutation
@@ -11075,7 +11105,9 @@ class RuntimeService:
                     self.store._append_event(task["run_id"], row["task_id"], "task.progress", progress)
                 result = {"attempt_id": attempt_id, "task_id": row["task_id"], "lease_id": row["lease_id"], "fence": row["fence"], "lease_expires_at": expires, "runtime_epoch": self.store._current_runtime_epoch()}
                 recorded = self._command_record("attempt.heartbeat", attempt_id, idempotency_key, request_hash, result, project_id=project_id or "unscoped")
-            self.store.heartbeat_task(row["task_id"], row["lease_id"], fence=row["fence"], lease_seconds=body.get("lease_seconds", runtime_store.LEASE_SECONDS), record=record)
+            # The Runtime declares the lease once; a client-supplied
+            # lease_seconds value has no effect on the renewal length.
+            self.store.heartbeat_task(row["task_id"], row["lease_id"], fence=row["fence"], lease_seconds=runtime_store.LEASE_SECONDS, record=record)
             return recorded
 
     @_verified_mutation
@@ -11164,12 +11196,10 @@ class RuntimeService:
             if after > 2**63 - 1:
                 raise InvalidRequestError("cursor is invalid")
         polling = decoded is not None and decoded.get("numeric") is True
+        # Event ids are integers, so the numeric id > ? filter also applies to
+        # old string cursors; text order would drop ids across digit boundaries.
         where = " WHERE id > ?" + (" AND (task_id = ? OR run_id = ?)" if aggregate_id else "")
         args = (after, *filter_args)
-        if decoded is not None and not polling:
-            # Old cursors used string keys; preserve their historical page bytes.
-            where += " AND CAST(id AS TEXT) > ?"
-            args += (key[0],)
         rows = self.store.conn.execute(
             "SELECT * FROM events" + where + " ORDER BY id LIMIT ?",
             (*args, limit + 1),

@@ -762,7 +762,7 @@ def retained_host_cleanup(tmp_path, monkeypatch):
         custody_scope=str(tmp_path),
         preparation={"version": "runtime.local-execution-preparation/v1", "operation_id": "op",
             "channel_id": "channel", "owner_epoch": "epoch"},
-        broker=SimpleNamespace(signal=signal))
+        broker=SimpleNamespace(signal=signal, close=lambda: None))
     preparer._active = handle
     monkeypatch.setattr(preparer, "_host_only_report", lambda _: {
         "profile_binding_digest": _digest("1"), "custody_capabilities": {"host": {"pid": child.pid}}})
@@ -787,7 +787,8 @@ def retained_host_cleanup(tmp_path, monkeypatch):
     monkeypatch.setattr(retained, "wait", wait)
     try:
         yield SimpleNamespace(preparer=preparer, handle=handle, child=child, retained=retained,
-            events=events, receive=receive, original_wait=original_wait)
+            events=events, receive=receive, original_wait=original_wait,
+            control=control, activation=activation)
     finally:
         child.stdin.close()
         for channel in (control, peer, activation, activation_peer):
@@ -891,7 +892,11 @@ def test_terminal_shutdown_child_exit_without_valid_ack_releases_channels_but_ke
     assert case.retained.exit_code == case.child.returncode == 23
     assert case.preparer.current_handle() is case.handle and not case.handle.closed
     assert case.handle.cleanup_abandoned and case.preparer.cleanup_uncertain
-    assert case.handle.control.fileno() == case.handle.activation.fileno() == -1
+    assert case.control.fileno() == case.activation.fileno() == -1
+    if sys.platform == "darwin":
+        assert case.handle.control is case.handle.activation is None
+    else:
+        assert case.handle.control is case.control and case.handle.activation is case.activation
 
 
 def test_terminal_shutdown_timeout_prevents_late_cleanup_from_clearing_custody(
@@ -919,7 +924,11 @@ def test_terminal_shutdown_timeout_prevents_late_cleanup_from_clearing_custody(
         with pytest.raises(ConflictError, match="bounded deadline"):
             _terminal_cleanup_launcher(case.preparer).finish_shutdown([case.handle])
         assert entered.is_set()
-        assert case.handle.control.fileno() == case.handle.activation.fileno() == -1
+        assert case.control.fileno() == case.activation.fileno() == -1
+        if sys.platform == "darwin":
+            assert case.handle.control is case.handle.activation is None
+        else:
+            assert case.handle.control is case.control and case.handle.activation is case.activation
     finally:
         release.set()
         assert completed.wait(5.0)
@@ -954,7 +963,9 @@ def test_host_only_preparer_projects_admitted_slots_and_canonical_binding_withou
         def bind_child(self,proof,**kwargs):assert kwargs['child'] is original
         def verify_child(self,proof,**kwargs):assert kwargs['child'] is original
     class Retained:
-        def __init__(self,process):assert process is original
+        def __init__(self,process):
+            assert process is original
+            self.guard=threading.RLock();captures['retained']=self
         def bind_actor(self):pass
         def verify(self):return identity
     class Broker:
@@ -964,7 +975,12 @@ def test_host_only_preparer_projects_admitted_slots_and_canonical_binding_withou
             os.close(descriptor)
             self.role_authority=SimpleNamespace(reference=lambda:{'role':'host'})
         def child_environment(self,argv,**kwargs):return {}
-        def wait_until_sealed(self):pass
+        def bind_original_child(self,child,*,reap_guard):
+            assert child is original and reap_guard is captures['retained'].guard
+            assert preparer._active.worker is original
+            captures['original_child']=child
+        def wait_until_sealed(self):
+            if sys.platform=='darwin':assert captures['original_child'] is original
     def popen(argv,**kwargs):
         captures['pass_fds']=kwargs['pass_fds']
         observer=int(kwargs['env']['ASTRID_TIMELINE_OBSERVER_FD'])

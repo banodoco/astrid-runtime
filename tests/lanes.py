@@ -19,6 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import NamedTuple
+from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
@@ -34,6 +35,7 @@ LANE_MARKERS = {
     "integration": "needs a long-lived subprocess, Node, ffmpeg, the network, or a second checkout",
     "darwin_native": "needs native macOS APIs; skipped elsewhere",
     "live": "needs real provider credentials",
+    "host_spawn": "installed-pair tests, automatically run by the three-OS host-spawn job",
     "needs_real_pidfd": "exercises the real Linux pidfd syscalls; only the seccomp sandbox-process-control job deselects it",
 }
 
@@ -134,7 +136,7 @@ def _xfail_reason(name: str, reason: str) -> str:
     return f"[declared-xfail:{name}] {reason}"
 
 
-# Renew at Release 15 freeze per Lead 7067409632.
+# Renewed to 2026-12-19 for Release 17 (Lead ruling, 12 Dec 2026; qualifier REQUEST astrid-dev#2686 7660892493); second-client-core removed: its test passes.
 DECLARED_XFAILS = {
     "runtime-domains-publication": DeclaredXfail(
         "runtime-domains-publication",
@@ -143,7 +145,7 @@ DECLARED_XFAILS = {
         "tests.test_runtime_domains._RetiredTimelinePublication",
         issue="https://github.com/banodoco/astrid-dev/issues/805",
         owner="R14 Lead",
-        expires="2026-12-12",
+        expires="2026-12-19",
     ),
     "runtime-domains-update": DeclaredXfail(
         "runtime-domains-update",
@@ -152,16 +154,7 @@ DECLARED_XFAILS = {
         "tests.test_runtime_domains._RetiredTimelineUpdate",
         issue="https://github.com/banodoco/astrid-dev/issues/805",
         owner="R14 Lead",
-        expires="2026-12-12",
-    ),
-    "second-client-core": DeclaredXfail(
-        "second-client-core",
-        ("tests/test_second_client_e2e.py::test_second_client_core_journey_is_executable",),
-        _xfail_reason("second-client-core", "RT02/D04 held: direct shot writes and legacy timeline publication are retired (410); the actor is ported with their replacements"),
-        "subprocess.CalledProcessError",
-        issue="https://github.com/banodoco/astrid-dev/issues/805",
-        owner="R14 Lead",
-        expires="2026-12-12",
+        expires="2026-12-19",
     ),
     "snapshot-legacy-certification": DeclaredXfail(
         "snapshot-legacy-certification",
@@ -173,7 +166,7 @@ DECLARED_XFAILS = {
         "tests.test_snapshot_legacy_certification.LegacyGenuineUncertified",
         issue="https://github.com/banodoco/astrid-dev/issues/806",
         owner="R14 Lead",
-        expires="2026-12-12",
+        expires="2026-12-19",
     ),
     "stage1-runtime-contract": DeclaredXfail(
         "stage1-runtime-contract",
@@ -182,7 +175,7 @@ DECLARED_XFAILS = {
         "runtime_protocol.errors.RetiredRouteError",
         issue="https://github.com/banodoco/astrid-dev/issues/805",
         owner="R14 Lead",
-        expires="2026-12-12",
+        expires="2026-12-19",
     ),
     "timeline-clip-replacement": DeclaredXfail(
         "timeline-clip-replacement",
@@ -202,7 +195,7 @@ DECLARED_XFAILS = {
         "runtime_protocol.errors.RetiredRouteError",
         issue="https://github.com/banodoco/astrid-dev/issues/805",
         owner="R14 Lead",
-        expires="2026-12-12",
+        expires="2026-12-19",
     ),
     "timeline-public-s2-historical-audio": DeclaredXfail(
         "timeline-public-s2-historical-audio",
@@ -214,20 +207,7 @@ DECLARED_XFAILS = {
         "tests.test_timeline_public_s2_mixed_cli_journey.HistoricalAudioCaptureGap",
         issue="https://github.com/banodoco/astrid-dev/issues/807",
         owner="R14 Lead",
-        expires="2026-12-12",
-    ),
-    "installed-pair-source-closure": DeclaredXfail(
-        "installed-pair-source-closure",
-        ("tests/test_installed_pack_custody_spawn.py::test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungranted",),
-        _xfail_reason("installed-pair-source-closure",
-                      "the Agent and Runtime measure different source-closure digests for an installed pair, so "
-                      "the darwin custody spawn is refused as 'differs from original launch'; proven by CI run "
-                      "42602337622 (darwin-native job 129109610936 at 49a062c raised KnownSourceClosureMismatch "
-                      "under the strict xfail); fixed by astrid-dev Plan 38"),
-        "tests.test_installed_pack_custody_spawn.KnownSourceClosureMismatch",
-        issue="https://github.com/banodoco/astrid-dev/issues/808",
-        owner="R14 Lead",
-        expires="2026-12-12",
+        expires="2026-12-19",
     ),
     "p1-top-level-text-hook": DeclaredXfail(
         "p1-top-level-text-hook",
@@ -236,12 +216,21 @@ DECLARED_XFAILS = {
         "runtime_protocol.errors.RuntimeErrorBase",
         issue="https://github.com/banodoco/astrid-dev/issues/809",
         owner="R14 Lead",
-        expires="2026-12-12",
+        expires="2026-12-19",
+    ),
+    "38-l9-owner-loss": DeclaredXfail(
+        "38-l9-owner-loss",
+        ("tests/test_l9a_interruption_matrix.py::test_b6_owner_loss_leaves_no_unowned_survivor",),
+        _xfail_reason("38-l9-owner-loss", "loss of the owning supervisor process leaves its pack-host running unowned: nothing binds the private group's lifetime to the original owner"),
+        "builtins.AssertionError",
+        issue="https://github.com/banodoco/astrid-dev/issues/810",
+        owner="R17 Lead",
+        expires="2026-12-19",
     ),
 }
 
 # Release 14 quarantine ceiling. Lower it as quarantines are retired.
-MAX_DECLARED_XFAIL_TESTS = 20
+MAX_DECLARED_XFAIL_TESTS = 19
 MAX_XFAIL_DAYS = 14
 
 
@@ -350,6 +339,15 @@ requires_case_sensitive_filesystem = _declare(
     "case-sensitive-filesystem", "sys_platform in ('darwin', 'win32')",
     "the collision can't exist on a case-insensitive filesystem; it still runs on Linux", ("unit",),
 ).mark()
+# The registry evaluates skip_when for every CI host (linux, macos, windows) on
+# the machine running the registry check, so it cannot probe a runner's filesystem.
+# Keep the platform proxy used by the neighbouring case-sensitive lane: the
+# default macOS and Windows filesystems are case-insensitive, Linux's are not.
+requires_case_insensitive_filesystem = _declare(
+    "case-insensitive-filesystem", "sys_platform == 'linux'",
+    "a case-only difference names a different directory on a case-sensitive filesystem; it still runs on macOS and Windows",
+    ("unit", "portability-lifecycle", "windows-realm-publication"),
+).mark()
 requires_posix_inherited_descriptors = _declare(
     "posix-inherited-descriptors", "os_name == 'nt'",
     "relay integration requires POSIX inherited descriptors", ("integration",),
@@ -418,6 +416,14 @@ requires_posix_interval_timers = _declare(
 requires_linux_retained_listener = _declare(
     "linux-retained-listener", "sys_platform != 'linux'",
     "Linux retained listener primitive", ("unit",),
+).mark()
+
+# Guards a test that drives real child processes. The capability exists on every
+# POSIX host in HOSTS and on no other, so the platform stands in for the probe
+# the test used to run itself.
+requires_posix_stop_signals = _declare(
+    "posix-stop-signals", "sys_platform == 'win32'",
+    "stop handlers are installed through POSIX signals", ("unit",),
 ).mark()
 
 _WINDOWS_OPEN_SQLITE_REPLACEMENT = _declare(
@@ -640,6 +646,15 @@ def pytest_configure(config):
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
+    # The ordinary suites install editable checkouts. The installed-pair job
+    # explicitly selects these files on all three OSes; it never skips them.
+    explicit = {Path(arg.split("::", 1)[0]).resolve() for arg in config.args}
+    deferred = [item for item in items if item.get_closest_marker("host_spawn")
+                and item.path.resolve() not in explicit]
+    if deferred:
+        config.hook.pytest_deselected(items=deferred)
+        deferred_ids = {id(item) for item in deferred}
+        items[:] = [item for item in items if id(item) not in deferred_ids]
     for item in items:
         if _DARWIN_NATIVE.applies(CURRENT) and item.get_closest_marker("darwin_native"):
             item.add_marker(pytest.mark.skip(reason=f"{_DARWIN_NATIVE.tag} {_DARWIN_NATIVE.reason}"))
