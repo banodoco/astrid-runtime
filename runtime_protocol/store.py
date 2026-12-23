@@ -8659,6 +8659,8 @@ class RequirementsOperationStore:
             retained = state["operations"].get(record["operation_id"])
             if retained is not None and retained["committed_phase"] != "reserved":
                 raise ConflictError("requirements operation is retained but missing from the typed store")
+            if state["pending"] and state["pending"] != [record["operation_id"]]:
+                raise ConflictError("requirements operation custody has a pending transition")
             prepared = self._witness_prepare(record, transition, retained=retained, state=state)
             row = self._commit_admission(record, envelope, body, prepared, conflicts)
             return self._witness_finalize(record, transition, row=row,
@@ -8677,7 +8679,13 @@ class RequirementsOperationStore:
             state = self._custody_state()
             row = self._row(operation_id)
             if row is None:
-                raise ConflictError("requirements operation is not admitted")
+                if state["pending"] and state["pending"] != [operation_id]:
+                    raise ConflictError("requirements operation custody has a pending transition")
+                retained = state["operations"].get(operation_id)
+                if retained is None or retained["committed_phase"] == "reserved":
+                    raise ConflictError("requirements operation is not admitted")
+                raise ConflictError(
+                    "requirements operation is retained but missing from the typed store")
             self._assert_agrees(row, state)
             if row["state"] == "terminal":
                 raise ConflictError("requirements operation is already terminal")
@@ -8693,7 +8701,15 @@ class RequirementsOperationStore:
             replayed = self._existing_event(row["operation_id"], kind=kind, action_ref=action_ref,
                                             attempt=attempt)
             if replayed is not None:
-                if replayed["phase"] != phase or replayed["publication_ref"] != publication_ref:
+                if requirements_operation_event_sha256(replayed) != requirements_operation_event_sha256(
+                        _requirements_event_body_checked(requirements_operation_event_body(
+                            row, sequence=replayed["sequence"],
+                            previous_event_sha256=replayed["previous_event_sha256"], kind=kind,
+                            action_ref=action_ref, attempt=attempt, phase=phase,
+                            publication_ref=publication_ref, input_identity_ref=input_identity_ref,
+                            target_binding_ref=target_binding_ref, writer_ref=writer_ref,
+                            evidence_ref=evidence_ref, known_effects=known_effects,
+                            error_code=error_code, retry_disposition=retry_disposition))):
                     raise ConflictError("requirements event conflicts with the committed event")
                 return self._receipt(row, replay=True)
             if (kind not in REQUIREMENTS_OPERATION_ACTION_KINDS
@@ -8891,10 +8907,7 @@ class RequirementsOperationStore:
                 (operation_id, kind, attempt, action_ref)).fetchall()
         if not rows:
             return None
-        row = dict(rows[0])
-        body = json.loads(row["body_json"])
-        row["phase"] = body["phase"]
-        row["publication_ref"] = body["publication_ref"]
+        return json.loads(rows[0]["body_json"])
 
     def _assert_journal_room(self, operation_id, body):
         with self._connection() as connection:

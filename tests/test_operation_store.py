@@ -388,7 +388,12 @@ def test_concurrent_event_append_compares_and_advances(instance):
     assert witness_sequence(instance.support_root) == 3
     assert [event["sequence"] for event in instance.read(OP)["events"]] == [0, 1]
 
-    assert instance.append_event(OP, kind="action_started", action_ref="action-0",
+    # Replay whichever action actually won the race: the loser's action is not a
+    # legal successor of the committed phase and must stay refused.
+    winner = next(result for result in outcomes if isinstance(result, dict))
+    started = json.loads(instance.read(OP)["events"][1]["body_json"])["action_ref"]
+    assert winner["replay"] is False
+    assert instance.append_event(OP, kind="action_started", action_ref=started,
                                  attempt=1)["replay"] is True
     assert witness_sequence(instance.support_root) == 3
 
@@ -465,13 +470,15 @@ def test_pending_or_mismatched_custody_refuses_admission_and_currentness(instanc
     with pytest.raises(ConflictError, match="missing from the typed store"):
         instance.append_event(OP, kind="action_started", action_ref="action-0")
 
-    other = instance.admit(header(operation_id=OP2, request_id="request-2"))
+    other = instance.admit(header(operation_id=OP2, request_id="request-2",
+                                  entry={"entry": "other", "destination": "/srv/comfy/entries/other"},
+                                  target={"installation": "install-2", "root": "/srv/comfy"}))
     assert other["replay"] is False
     custody.prepare_transition(
         instance.support_root, BINDING, operation_id=OP2,
         transition={"event_sha256": "cc" * 32, "phase": "action_started",
                     "publication_ref": None, "terminal": False},
-        expected_sequence=2)
+        expected_sequence=other["witness_sequence"])
     assert custody.read_witness(instance.support_root, BINDING)["pending"] == [OP2]
     with pytest.raises(ConflictError, match="pending transition"):
         instance.admit(header(operation_id="55" * 16, request_id="request-5",
