@@ -226,6 +226,30 @@ paths:
       responses:
         '201': { description: Completed Runtime media import with committed receipt, content: { application/json: { schema: { $ref: '#/components/schemas/CommittedMutation' } } } }
         '409': { $ref: '#/components/responses/Conflict' }
+  /v1/projects/{project_id}/media-imports/clones:
+    post:
+      operationId: cloneProjectMedia
+      description: |
+        Clone one local regular file into Runtime staging, then settle it as an
+        ordinary media import. The Runtime opens the source once with O_NOFOLLOW
+        and checks and clones through that one descriptor (fclonefileat on macOS);
+        there is no copy fallback. It refuses a host with no clone call
+        (clone-unsupported), a source that is not an accessible regular file
+        (source-unreadable), a source whose fstat identity differs from the
+        caller's observed dev/ino/size/mtime_ns (source-changed) and a source
+        over the object limit (too-large); every refusal is typed, records
+        nothing under the idempotency key and leaves no staging file. The browsed
+        door does not forward this route.
+      parameters:
+        - { $ref: '#/components/parameters/ProjectId' }
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/MediaCloneRequest' } }
+      responses:
+        '201': { description: Completed Runtime media clone import with committed receipt, content: { application/json: { schema: { $ref: '#/components/schemas/CommittedMutation' } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
   /v1/projects/{project_id}/media-imports/{import_operation_id}:
     get:
       operationId: getProjectMediaImport
@@ -1105,6 +1129,28 @@ components:
         width: { type: [integer, 'null'], minimum: 1 }
         height: { type: [integer, 'null'], minimum: 1 }
         duration_seconds: { type: [number, 'null'], exclusiveMinimum: 0 }
+        transfer: { type: string, enum: [cloned], description: This import moved no bytes through the Runtime; it cloned a local file. }
+    MediaCloneRequest:
+      type: object
+      additionalProperties: false
+      required: [path, identity, media_type]
+      properties:
+        path: { type: string, minLength: 1, description: Absolute path of the local file the caller observed. It is read once and never retained. }
+        identity:
+          type: object
+          additionalProperties: false
+          required: [dev, ino, size, mtime_ns]
+          properties:
+            dev: { type: integer, minimum: 0 }
+            ino: { type: integer, minimum: 0 }
+            size: { type: integer, minimum: 0 }
+            mtime_ns: { type: integer, minimum: 0 }
+        media_type: { type: string, minLength: 1, maxLength: 255 }
+        original_name: { type: string, minLength: 1, maxLength: 512 }
+        expected_digest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        width: { type: integer, minimum: 1 }
+        height: { type: integer, minimum: 1 }
+        duration_seconds: { type: number, exclusiveMinimum: 0 }
     RunAction:
       type: object
       additionalProperties: false

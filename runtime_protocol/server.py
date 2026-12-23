@@ -668,6 +668,17 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         return (self.command == "POST" and len(path) == 4 and path[:2] == ["v1", "projects"]
                 and path[3] in ("objects", "media-imports"))
 
+    def _is_media_clone_import(self):
+        """The clone route's JSON body is small, but its clone and hash are not.
+
+        It is deliberately not binary I/O (the request body is JSON), yet the
+        file read and hash must stay outside the shared SQLite writer.
+        """
+        path = [unquote(x) for x in urlsplit(getattr(self, "path", "")).path.split("/") if x]
+        return (getattr(self, "command", None) == "POST"
+                and len(path) == 5 and path[:2] == ["v1", "projects"]
+                and path[3] == "media-imports" and path[4] == "clones")
+
     def _is_timeline_commit(self):
         path = [unquote(x) for x in urlsplit(getattr(self, "path", "")).path.split("/") if x]
         if getattr(self, "command", None) != "POST" or path[:2] != ["v1", "projects"]:
@@ -1298,6 +1309,26 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                         idempotency_key=key,
                     )
                 return self._send(201, result)
+            if len(path) == 5 and path[3] == "media-imports" and path[4] == "clones" and method == "POST":
+                # A local path in, a staged clone out. Deliberately not binary
+                # I/O: the body is JSON and no request bytes are the media.
+                identity = self._identity("projects:write")
+                body = self._body()
+                if not isinstance(body, dict):
+                    raise InvalidRequestError("clone import body must be a JSON object")
+                return self._send(201, self.runtime.import_media_clone(
+                    selector,
+                    path=body.get("path"),
+                    identity=body.get("identity"),
+                    media_type=body.get("media_type"),
+                    original_name=body.get("original_name"),
+                    expected_digest=body.get("expected_digest"),
+                    actor_id=identity["actor"],
+                    width=body.get("width"),
+                    height=body.get("height"),
+                    duration_seconds=body.get("duration_seconds"),
+                    idempotency_key=self._idempotency_key(),
+                ))
             if len(path) == 5 and path[3] == "media-imports" and method == "GET":
                 self._identity("projects:read")
                 return self._send(200, self.runtime.get_media_import(selector, path[4]))
@@ -1766,7 +1797,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                     # These readers own their live admission and finalization.
                     # Verification and response assembly run on a pinned reader.
                     self._route()
-                elif self._is_remote_credential_control() or self._is_binary_io() or self._is_timeline_commit():
+                elif self._is_remote_credential_control() or self._is_binary_io() or self._is_timeline_commit() or self._is_media_clone_import():
                     # Both routes own short store sections. Transfer, hashing,
                     # and daemon actor ownership must stay outside this lock.
                     if self._is_timeline_commit():

@@ -50,6 +50,8 @@ from types import SimpleNamespace
 from urllib.parse import quote
 from .errors import RuntimeErrorBase, AuthorizationError, ForbiddenError, ConflictError, HeadBusyError, NotFoundError, ValidationError, LeaseError, InvalidRequestError, RealmAdmissionError, RetiredRouteError
 from .errors import VerificationReceiptMissingError, CandidateNotVerifiedError, VerificationDigestMismatchError
+from .errors import CloneUnsupportedError, SourceUnreadableError, SourceChangedError, SourceTooLargeError
+from .fsclone import clone_descriptor, descriptor_clone_supported, normalize_clone
 from .contract_metadata import PROTOCOL, SCHEMA_DIGEST
 from .dirfd import close_pinned as _close_pinned, mkdir_chain_at as _mkdir_chain_at, open_directory_chain as _open_directory_chain, pin_directory as _pin_directory, write_bytes_at as _write_bytes_at
 from .timeline_commit_store import timeline_scope_is_empty
@@ -6207,6 +6209,97 @@ class RuntimeService:
         finally:
             if owned_stage:
                 data.discard()
+
+    def import_media_clone(self, project, *, path, identity, media_type, original_name=None,
+                           expected_digest=None, actor_id, width=None, height=None,
+                           duration_seconds=None, idempotency_key=None):
+        """Clone one local file into staging, then run the ordinary media import.
+
+        The source is opened once with ``O_NOFOLLOW`` and every check reads that
+        descriptor, so a rename under a path cannot redirect the clone and no
+        copy fallback exists.  A refusal is typed and leaves no catalog row, no
+        idempotency record and no staging file.
+        """
+        if not descriptor_clone_supported():
+            raise CloneUnsupportedError("this host has no filesystem clone call; stream the file instead")
+        if not isinstance(path, str) or not path or not os.path.isabs(path):
+            raise ValidationError("clone source must be an absolute path")
+        declared = self._media_clone_identity(identity)
+        source_fd = self._open_clone_source(path)
+        uploads_fd = staging_fd = -1
+        name = uuid.uuid4().hex + ".upload"
+        staged_path = self.store.staging_root / "uploads" / name
+        staged = None
+        try:
+            opened = os.fstat(source_fd)
+            if not stat.S_ISREG(opened.st_mode):
+                raise SourceUnreadableError("clone source must be a regular file")
+            observed = (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns)
+            if observed != declared:
+                raise SourceChangedError("clone source changed since it was observed")
+            if opened.st_size > self.max_object_bytes:
+                raise SourceTooLargeError(
+                    f"clone source exceeds {self.max_object_bytes} byte limit",
+                    limit=self.max_object_bytes, size=opened.st_size)
+            staging_fd = _open_directory_chain(self.store.staging_root)
+            uploads_fd = _mkdir_chain_at(staging_fd, "uploads")
+            if not clone_descriptor(source_fd, uploads_fd, name):
+                raise CloneUnsupportedError("this volume cannot clone the source; stream the file instead")
+            # The descriptor is the authority: confirm the name still resolves
+            # to the file we opened before trusting the clone.
+            try:
+                still = os.stat(path, follow_symlinks=False)
+            except OSError as exc:
+                raise SourceChangedError("clone source disappeared while it was read") from exc
+            if file_identity(still)[:4] != observed:
+                raise SourceChangedError("clone source was swapped while it was read")
+            clone_fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=uploads_fd)
+            try:
+                normalize_clone(clone_fd, staged_path)
+            finally:
+                os.close(clone_fd)
+            staged = self.cas.stage_existing_file(
+                staged_path, max_bytes=self.max_object_bytes, expected_digest=expected_digest)
+            result = self.import_media(
+                project, staged, media_type=media_type, original_name=original_name,
+                expected_digest=expected_digest, actor_id=actor_id, width=width, height=height,
+                duration_seconds=duration_seconds, idempotency_key=idempotency_key)
+            result["data"]["transfer"] = "cloned"
+            return result
+        finally:
+            os.close(source_fd)
+            if staged is not None:
+                staged.discard()
+            else:
+                staged_path.unlink(missing_ok=True)
+            if uploads_fd >= 0:
+                os.close(uploads_fd)
+            if staging_fd >= 0:
+                os.close(staging_fd)
+
+    @staticmethod
+    def _media_clone_identity(identity):
+        """The Agent-observed ``(dev, ino, size, mtime_ns)`` tuple, validated."""
+        fields = ("dev", "ino", "size", "mtime_ns")
+        if not isinstance(identity, Mapping) or set(identity) != set(fields):
+            raise ValidationError("clone identity must carry exactly dev, ino, size and mtime_ns")
+        values = []
+        for name in fields:
+            value = identity[name]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValidationError(f"clone identity {name} must be a non-negative integer")
+            values.append(value)
+        return tuple(values)
+
+    @staticmethod
+    def _open_clone_source(path):
+        """Open the named source once, without following a final symlink."""
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            raise SourceUnreadableError(f"clone source is unreadable: {exc.strerror or exc}") from exc
+        return fd
 
     def get_media_import(self, project, operation_id):
         """Recover a completed import or its durable pre-settlement ingest."""

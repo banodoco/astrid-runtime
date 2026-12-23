@@ -93,6 +93,39 @@ class ContentAddressedStore:
                 os.close(uploads_fd)
             os.close(root_fd)
 
+    @staticmethod
+    def stage_existing_file(path, *, max_bytes=DEFAULT_MAX_OBJECT_BYTES, expected_digest=None):
+        """Hash an already-materialized staging file in chunks into a ``StagedObject``.
+
+        The clone route never passes the bytes through ``stage``: the kernel
+        writes the clone, so this reads it back to check its size and digest
+        before the ordinary publication path runs.  The file must be a plain
+        regular file below the caller's own staging root.
+        """
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not 0 < max_bytes <= DEFAULT_MAX_OBJECT_BYTES:
+            raise ValidationError("object byte limit must be between 1 and 5368709120")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        hasher = hashlib.sha256()
+        size = 0
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ConflictError("staged object must be a regular file")
+            with os.fdopen(fd, "rb") as stream:
+                fd = -1
+                while chunk := stream.read(IO_CHUNK_BYTES):
+                    size += len(chunk)
+                    if size > max_bytes:
+                        raise ValidationError(f"object exceeds {max_bytes} byte limit")
+                    hasher.update(chunk)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        digest = hasher.hexdigest()
+        expected = (expected_digest or "").removeprefix("sha256:") or None
+        if expected and expected != digest:
+            raise ConflictError("content hash does not match expected digest", details={"expected": expected, "actual": digest})
+        return StagedObject(Path(path), digest, size)
+
     def open(self, digest):
         self.path_for(digest)
         root_fd = open_directory_chain(self.root)

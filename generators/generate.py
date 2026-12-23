@@ -309,6 +309,24 @@ def render_typescript_client() -> str:
         'export interface ThumbnailDescriptor { object_id: string; source_object_id: string; recipe_version: number; selection?: { kind: "variant" | "source_frame"; source_time_seconds?: number } }\nexport interface GenerationVariant { variant_id: string; generation_id: string; object_id?: string | null; variant_type: string; metadata: Record<string, unknown>; thumbnail?: ThumbnailDescriptor | null; viewed_at?: string | null; created_at: string }',
         1,
     )
+    clone_types = ('export interface MediaCloneIdentity { dev: number; ino: number; size: number; mtime_ns: number }\n'
+        'export interface MediaCloneRequest { path: string; identity: MediaCloneIdentity; media_type: string; original_name?: string; expected_digest?: string; width?: number; height?: number; duration_seconds?: number }')
+    if "export interface MediaCloneRequest " not in source:
+        anchor = "export interface ChildAuthorityChild"
+        if anchor not in source:
+            raise SystemExit("TypeScript client is missing the media-clone type insertion point")
+        source = source.replace(anchor, clone_types + "\n" + anchor, 1)
+    clone_method = '  async cloneProjectMedia(projectId: string, body: MediaCloneRequest, idempotencyKey: string): Promise<MutationResult<MediaImportOperation>> { return this.mutation<MediaImportOperation>((await this.request("POST", `/v1/projects/${encodeURIComponent(projectId)}/media-imports/clones`, new TextEncoder().encode(JSON.stringify(body)), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey }, [200, 201])).body) }'
+    if "  async cloneProjectMedia(" not in source:
+        anchor = "  async getProjectMediaImport("
+        if anchor not in source:
+            raise SystemExit("TypeScript client is missing the media-import insertion point")
+        source = source.replace(anchor, clone_method + "\n" + anchor, 1)
+    source = source.replace(
+        'export interface MediaImportOperation { provider: "runtime"; project: string; import_operation_id: string; status: "pending" | "completed"; task_id: string | null; generation_id: string | null; variant_id: string | null; asset_id: string; entry: { object_id: string; media_type: string; size: number; filename: string | null }; provenance?: Record<string, unknown>; actor_id?: string; filename?: string | null; mime_type?: string; size?: number; width?: number | null; height?: number | null; duration_seconds?: number | null }',
+        'export interface MediaImportOperation { provider: "runtime"; project: string; import_operation_id: string; status: "pending" | "completed"; task_id: string | null; generation_id: string | null; variant_id: string | null; asset_id: string; entry: { object_id: string; media_type: string; size: number; filename: string | null }; provenance?: Record<string, unknown>; actor_id?: string; filename?: string | null; mime_type?: string; size?: number; width?: number | null; height?: number | null; duration_seconds?: number | null; transfer?: "cloned" }',
+        1,
+    )
     get_method = '  async getSourceFrameThumbnail(projectId: string, sourceObjectId: string, sourceTimeSeconds: number, recipeVersion = 1): Promise<Record<string, unknown> | null> { const query = `source_object_id=${encodeURIComponent(sourceObjectId)}&source_time_seconds=${sourceTimeSeconds.toFixed(6)}&recipe_version=${recipeVersion}`; return this.json<{ thumbnail: Record<string, unknown> | null }>((await this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/thumbnails/source-frame?${query}`)).body).thumbnail }'
     ensure_method = '  async ensureSourceFrameThumbnail(projectId: string, thumbnail: Record<string, unknown>, idempotencyKey: string): Promise<MutationResult<Record<string, unknown>>> { return this.mutation<Record<string, unknown>>((await this.request("POST", `/v1/projects/${encodeURIComponent(projectId)}/thumbnails/source-frame`, new TextEncoder().encode(JSON.stringify(thumbnail)), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey }, [200, 201])).body) }'
     markers = ("  async getSourceFrameThumbnail(", "  async ensureSourceFrameThumbnail(")

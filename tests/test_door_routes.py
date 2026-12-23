@@ -162,6 +162,8 @@ FORBIDDEN = [
     ("GET", runtime(f"/v1/projects/{P}/timelines/{T}/inspect/../../../../doctor")),
     ("GET", runtime(f"/v1/projects/{P}/thumbnails/other")),
     ("GET", runtime(f"/v1/projects/{P}/objects/obj-1/location/extra")),
+    # The local clone import is Runtime-only: the hosted page never names a path.
+    ("POST", runtime(f"/v1/projects/{P}/media-imports/clones")),
     ("GET", runtime("/v1/unknown")),
     # Transcript documents are never deleted through the product surface.
     ("DELETE", runtime(f"/v1/projects/{P}/documents/transcript:{DIGEST}")),
