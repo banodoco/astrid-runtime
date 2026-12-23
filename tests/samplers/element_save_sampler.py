@@ -30,6 +30,8 @@ SEED_CLIPS = 24
 SAMPLES = 5
 TIMING_FIELDS = {
     "handler", "service_admission", "initial_replay_lookup", "provider_commit",
+    "base_load", "runtime_checks", "store_write",
+    "delta_gate", "compile_evaluate", "document_build", "reader_check", "records",
     "port_store_accept", "close", "durable_reconciliation", "wire_response", "total",
 }
 
