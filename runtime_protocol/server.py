@@ -24,6 +24,12 @@ from .cas import IO_CHUNK_BYTES
 from .store import PACK_ID_RE, PACK_DIGEST_RE, pack_asset_path
 
 REPLY_PIECE_BYTES = 64 * 1024
+# A started /v1/objects body waits at most this long for the reader to make
+# progress (per send, never for the whole transfer). It must outlive the
+# door idle timeout (60 s): media readers pause while buffered. It must
+# stay finite: a reader that never resumes is cut off, releasing the
+# handler thread, the socket and the CAS stream.
+OBJECT_STALL_TIMEOUT_SECONDS = 300.0
 
 
 PROJECT_ID_TEXT = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
@@ -222,9 +228,22 @@ class _ReplyWriter:
     propagates unchanged.
     """
 
+    @staticmethod
+    def _checked_timeout(timeout):
+        value = float(timeout)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("reply timeout must be a finite positive number of seconds")
+        return value
+
     def __init__(self, sock, timeout):
         self._sock = sock
-        self._timeout = timeout or 30
+        self._timeout = self._checked_timeout(timeout or 30)
+
+    def set_timeout(self, timeout):
+        """Set the per-progress write timeout; return the previous value."""
+        previous = self._timeout
+        self._timeout = self._checked_timeout(timeout)
+        return previous
 
     def write(self, data):
         view = memoryview(data)
@@ -600,13 +619,36 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             if self.command != "HEAD":
                 stream.seek(start)
                 remaining = length
-                while remaining:
-                    chunk = stream.read(min(remaining, IO_CHUNK_BYTES))
-                    if not chunk:
-                        self.close_connection = True
-                        return
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
+                # A started file response must outlive the idle timeout: media
+                # readers pause while buffered, longer than the idle bound.
+                # The wait is still bounded per send/progress by the stall
+                # timeout, on both the socket and the reply writer, so a
+                # reader that never resumes is cut off and the handler
+                # thread, socket and stream are released. The idle timeout
+                # returns for the next request on a kept-alive socket.
+                stall_timeout = OBJECT_STALL_TIMEOUT_SECONDS
+                # An in-process transport may drive the handler without a socket
+                # (object.__new__), so a missing connection is not an error; the
+                # stall bound still applies to the reply writer below.
+                connection = getattr(self, "connection", None)
+                previous_timeout = connection.gettimeout() if connection is not None else None
+                set_timeout = getattr(self.wfile, "set_timeout", None)
+                previous_reply_timeout = set_timeout(stall_timeout) if callable(set_timeout) else None
+                if connection is not None:
+                    connection.settimeout(stall_timeout)
+                try:
+                    while remaining:
+                        chunk = stream.read(min(remaining, IO_CHUNK_BYTES))
+                        if not chunk:
+                            self.close_connection = True
+                            return
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+                finally:
+                    if connection is not None:
+                        connection.settimeout(previous_timeout)
+                    if callable(set_timeout) and previous_reply_timeout is not None:
+                        set_timeout(previous_reply_timeout)
         finally:
             stream.close()
 
@@ -686,9 +728,6 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 and path[3] == "timelines" and path[5] in ("commits", "verified-head"))
 
     def _error(self, exc):
-        commits = getattr(self.runtime, "_timeline_commit_store", None)
-        if commits is not None:
-            commits.clear_replay_memo()
         if isinstance(exc, RuntimeErrorBase):
             payload = exc.as_dict()
             payload["request_id"] = self._request_id()
@@ -1731,6 +1770,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         timing = token = None
         dispatch_started_ns = time.monotonic_ns()
         store_lock_wait_ns = 0
+        store_lock_held_ns = 0
         wire_started = False
         if self._is_timeline_commit():
             from .timeline_commit_execution import start_commit_timing
@@ -1782,8 +1822,12 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                     self._prefetch_body()
                     lock_started_ns = time.monotonic_ns()
                     with self.runtime.store._mutex:
-                        store_lock_wait_ns = max(0, time.monotonic_ns() - lock_started_ns)
-                        self._route()
+                        lock_acquired_ns = time.monotonic_ns()
+                        store_lock_wait_ns = max(0, lock_acquired_ns - lock_started_ns)
+                        try:
+                            self._route()
+                        finally:
+                            store_lock_held_ns = max(0, time.monotonic_ns() - lock_acquired_ns)
             finally:
                 self._defer_response = False
             if self._pending_response is not None:
@@ -1834,9 +1878,9 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 from .timeline_commit_execution import finish_commit_timing
                 finish_commit_timing(timing, token)
             elapsed_ns = max(0, time.monotonic_ns() - dispatch_started_ns)
-            self._log_slow_request(elapsed_ns, store_lock_wait_ns)
+            self._log_slow_request(elapsed_ns, store_lock_wait_ns, store_lock_held_ns)
 
-    def _log_slow_request(self, elapsed_ns, store_lock_wait_ns):
+    def _log_slow_request(self, elapsed_ns, store_lock_wait_ns, store_lock_held_ns=0):
         """Emit bounded timing diagnostics without affecting request handling."""
         try:
             if store_lock_wait_ns <= _REQUEST_SLOW_THRESHOLD_NS and elapsed_ns <= _REQUEST_SLOW_THRESHOLD_NS:
@@ -1849,6 +1893,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 "path": request_path,
                 "total_ms": min(_REQUEST_LOG_MAX_MS, int(round(elapsed_ns / 1_000_000))),
                 "store_lock_wait_ms": min(_REQUEST_LOG_MAX_MS, int(round(store_lock_wait_ns / 1_000_000))),
+                "store_lock_held_ms": min(_REQUEST_LOG_MAX_MS, int(round(store_lock_held_ns / 1_000_000))),
             }
             if isinstance(public_id, str):
                 record["request_id_sha256"] = hashlib.sha256(public_id.encode("utf-8", "replace")).hexdigest()

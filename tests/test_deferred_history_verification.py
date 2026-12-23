@@ -411,6 +411,66 @@ def test_repeated_incomplete_background_scans_end_in_named_refusal(tmp_path, mon
     assert json.loads((root / "admission-state.json").read_text())["clean_shutdown"] is False
 
 
+def test_pending_refusal_carries_checked_total_and_estimated_wait(service, monkeypatch):
+    """3197 fallback: while verification is pending after a restart, the
+    write refusal must carry structured progress (checked/total) and an
+    estimated wait so a client can wait/poll instead of failing blindly.
+    The integrity gate itself is unchanged: writes stay refused until
+    verification completes, then they are admitted.
+    """
+    root, project, _, _ = _history_fixture(service, edits=4)
+    service.close()
+    runtime, release = _pending_owner(root, project, monkeypatch, pause_at=2)
+    try:
+        status = runtime.store.history_verification_status()
+        assert status["state"] == "pending"
+        assert status["history_rows_checked"] == 2
+        total = status["history_rows_total"]
+        assert total is not None and total >= 4
+        # Structured fields on the status itself.
+        assert status["estimated_wait_seconds"] is not None
+        assert isinstance(status["estimated_wait_seconds"], (int, float))
+        assert status["estimated_wait_seconds"] >= 0
+        assert isinstance(status["retry_after_seconds"], (int, float))
+        assert status["retry_after_seconds"] >= 0
+
+        with pytest.raises(RealmAdmissionError) as refused:
+            runtime.create_project({"slug": "blocked3197", "name": "Blocked"})
+        error = refused.value
+        assert error.code == "realm_admission_failed"
+        assert _PENDING in str(error)
+        # Message carries checked/total and an estimated wait.
+        assert f"2/{total}" in str(error)
+        assert "estimated wait" in str(error)
+        # Details carry the same structured progress, nested and flat.
+        details = error.details
+        assert details["verification"]["history_rows_checked"] == 2
+        assert details["verification"]["history_rows_total"] == total
+        assert details["verification"]["estimated_wait_seconds"] is not None
+        assert details["verification"]["retry_after_seconds"] is not None
+        assert details["history_rows_checked"] == 2
+        assert details["history_rows_total"] == total
+        assert details["estimated_wait_seconds"] is not None
+        assert details["retry_after_seconds"] is not None
+
+        # Doctor surfaces the same structured pending state.
+        report = runtime.doctor()
+        assert report["verification"]["history_rows_checked"] == 2
+        assert report["verification"]["history_rows_total"] == total
+        assert report["verification"]["estimated_wait_seconds"] is not None
+        assert _PENDING in report["message"]
+        assert f"2/{total}" in report["message"]
+        assert "estimated wait" in report["message"]
+
+        release.set()
+        complete = _wait_state(runtime, "complete")
+        assert complete["estimated_wait_seconds"] == 0
+        assert runtime.create_project({"slug": "allowed3197", "name": "Allowed"})["name"] == "Allowed"
+    finally:
+        release.set()
+        runtime.close()
+
+
 @pytest.mark.parametrize("command", ["backup", "export", "purge"])
 def test_offline_cli_refuses_even_eligible_incomplete_history(tmp_path, monkeypatch, command):
     root = tmp_path / "realm"
