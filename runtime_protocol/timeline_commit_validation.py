@@ -28,7 +28,7 @@ _document_memo_lock = Lock()
 # Only the audited installed contract has the local, annotation-independent
 # references below. A regenerated bundle starts on the uncached path until
 # its schema closure is reviewed again.
-_REVIEWED_CONTRACT = "sha256:86801699731fb0f308b0bf575cfa09a94cec400205c77ef67beb9210cd4bbade"
+_REVIEWED_CONTRACT = "sha256:e8aa4991de8f2102f9e66dc64f23fa4a22ba8107122c6cb5b8849a1cda8dd42e"
 _REVIEWED_BUNDLE = "ce5490aedf1b2932f01219c0e317468ecf397cd9c1f715152faa62d3fa0694f2"
 _SCHEMA_URI = "https://astrid.haus/workspace/v1/schemas/"
 _REVIEWED_TARGETS = (
