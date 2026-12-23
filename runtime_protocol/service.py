@@ -898,7 +898,13 @@ class RuntimeService:
     def backup(self, destination, *, binding=None, destination_identity=None):
         self.store.assert_history_write_admitted()
         key_path = (self.support_root / "backup-auth.key") if self.support_root else (self.store.root / ".operator-backup-key")
-        return create_backup(self.store, destination, binding=binding, key_path=key_path, destination_identity=destination_identity)
+        with self.store._mutex:
+            journal = None
+            if self.support_root is not None:
+                snapshot = self._seed_grant_revocation_journal(initialize=True)
+                journal = {field: snapshot[field] for field in ("sequence", "key_id")}
+            return create_backup(self.store, destination, binding=binding, key_path=key_path,
+                                 destination_identity=destination_identity, revocation_journal=journal)
 
     def restore(self, backup_dir, destination, *, destination_identity=None, source_identity=None):
         self.store.assert_history_write_admitted()
@@ -907,7 +913,10 @@ class RuntimeService:
         # may have been signed by the destination realm's key while the
         # active service is restoring it. ``restore_backup`` resolves the
         # manifest key through descriptor-pinned I/O and checks its key id.
-        return restore_backup(backup_dir, destination, destination_identity=destination_identity, source_identity=source_identity)
+        with self.store._mutex:
+            self._seed_grant_revocation_journal()
+            return restore_backup(backup_dir, destination, destination_identity=destination_identity,
+                                  source_identity=source_identity, revocation_support_root=self.support_root)
 
     def export_structured(self, destination=None):
         value = structured_export(self.store)
@@ -1673,6 +1682,27 @@ class RuntimeService:
             "project": self._project_resource(value["project"]),
             "updated_at": value["updated_at"],
         }
+
+    @_verified_mutation
+    def clear_project_selection(self, actor_id, *, idempotency_key):
+        require_idempotency_key(idempotency_key)
+        kind = "project.selection.clear"
+        request_hash = hashlib.sha256(canonical_json({
+            "actor_id": actor_id, "scopes": ["user", "workspace"],
+        }).encode()).hexdigest()
+        with self.store._transaction():
+            replayed, result = self._command_replay_state(
+                kind, actor_id, idempotency_key, request_hash,
+            )
+            if replayed:
+                return result
+            self.store.clear_project_selection(actor_id)
+            # A completed empty clear still fences retries after a later select.
+            # This actor command has no single project or project sequence.
+            return self._command_record(
+                kind, actor_id, idempotency_key, request_hash,
+                result=None, project_id=None,
+            )
 
     def current_project(self, actor_id):
         value = self.store.current_project(actor_id)
@@ -5063,18 +5093,51 @@ class RuntimeService:
             "updated_at": row["updated_at"] if row else None,
         }
 
-    def get_app_state(self, key, *, identity):
+    def get_app_state(self, key, *, identity, expected_authority=None, _listener=None):
         # Absent state reads as version zero and writes nothing.
         with self.store._mutex:
             actor = self._app_state_target(key, identity)
+            if expected_authority is not None:
+                self._assert_app_state_authority(actor, expected_authority, _listener)
             row = self.store.conn.execute("SELECT * FROM user_app_state WHERE actor_id=? AND key=?", (actor, key)).fetchone()
             return self._app_state_resource(key, actor, row)
 
+    def _assert_app_state_authority(self, actor, expected, listener):
+        fields = {"actor_id", "realm_id", "runtime_instance_id", "runtime_session_id"}
+        if (not isinstance(expected, dict) or set(expected) != fields
+                or any(not isinstance(value, str) or not value.strip() for value in expected.values())):
+            raise ValidationError("expected_authority requires exactly four nonempty identity strings")
+
+        # The route supplies its actual server, never a request-supplied
+        # instance. Check ownership here, under the durable mutation fence,
+        # rather than treating an earlier health/handshake as write authority.
+        daemon = getattr(listener, "daemon_runtime", None)
+        instance = getattr(daemon, "startup_identity_instance_id", None)
+        realm = self.store.realm
+        boot = self.store.conn.execute("SELECT boot_id FROM runtime_lifecycle WHERE id=1").fetchone()
+        if (daemon is None or getattr(listener, "runtime", None) is not self
+                or getattr(daemon, "service", None) is not self
+                or not (listener is getattr(daemon, "httpd", None)
+                        or listener is getattr(daemon, "door_httpd", None))
+                or not getattr(listener, "accepting_authenticated_requests", False)
+                or not isinstance(instance, str) or not instance
+                or instance != getattr(daemon, "instance_id", None)
+                or realm is None or realm["id"] != self.realm["id"]
+                or boot is None or boot[0] != self.runtime_session_id
+                or expected != {"actor_id": actor, "realm_id": realm["id"],
+                                "runtime_instance_id": instance,
+                                "runtime_session_id": self.runtime_session_id}):
+            raise ConflictError("app-state authority mismatch",
+                                details={"reason": "app_state_authority_mismatch"})
+
     @_durable_mutation
-    def update_app_state(self, key, content, expected_version, idempotency_key, *, identity):
+    def update_app_state(self, key, content, expected_version, idempotency_key, *,
+                         identity, expected_authority=None, _listener=None):
         actor = self._app_state_target(key, identity)
         if key.startswith(self.GRANT_KEY_PREFIX):
             raise ValidationError("app-state keys starting with 'grants.' belong to the grant ledger")
+        if key.startswith("ext.") or expected_authority is not None:
+            self._assert_app_state_authority(actor, expected_authority, _listener)
         require_idempotency_key(idempotency_key)
         if not isinstance(content, dict):
             raise ValidationError("app-state content must be a JSON object")
@@ -5165,8 +5228,134 @@ class RuntimeService:
                 return kind
         raise NotFoundError("grant not found")
 
+    @staticmethod
+    def _revocation_entry(entry):
+        return {field: entry[field] for field in ("grant_id", "kind", "subject", "digest", "generation")}
+
+    def _journal_floor(self):
+        floor = getattr(self, "_grant_revocation_journal_floor", None)
+        return ({"required_sequence": floor["sequence"], "required_key_id": floor["key_id"]}
+                if floor is not None else {})
+
+    def _observe_grant_journal(self, snapshot):
+        if snapshot is not None:
+            self._grant_revocation_journal_floor = {
+                field: snapshot[field] for field in ("sequence", "key_id")}
+        return snapshot
+
+    def _record_grant_revocations(self, actor, entries):
+        if self.support_root is not None and entries:
+            from .revocation_journal import record_revocations
+            self._observe_grant_journal(record_revocations(
+                self.support_root, self.realm["id"], {actor: entries}, **self._journal_floor()))
+
+    def _record_grant_reapproval(self, actor, kind, grant_id, idempotency_key, *,
+                                 prior_revocation=None, require_new):
+        if self.support_root is not None:
+            from .revocation_journal import record_revocations
+            retry_digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
+            self._observe_grant_journal(record_revocations(
+                self.support_root, self.realm["id"],
+                {actor: [prior_revocation]} if prior_revocation is not None else {},
+                reapproval=(actor, kind, retry_digest, grant_id, require_new),
+                **self._journal_floor()))
+
+    def _seed_grant_revocation_journal(self, *, initialize=False):
+        """Retain known pre-journal revocations before a managed backup/restore."""
+        if self.support_root is None:
+            return None
+        from .revocation_journal import read_revocations, record_revocations
+        with self.store._mutex:
+            self.store.assert_history_write_admitted()
+            actors = {}
+            for row in self.store.conn.execute(
+                "SELECT DISTINCT actor_id FROM user_app_state WHERE key IN (?, ?, ?)",
+                tuple(self.GRANT_KEY_PREFIX + kind for kind in self.GRANT_KINDS),
+            ).fetchall():
+                actor = row["actor_id"]
+                entries = []
+                for kind in self.GRANT_KINDS:
+                    _, document = self._grant_document(kind, {"actor": actor})
+                    for grant_id, entry in document["grants"].items():
+                        if entry["state"] == "revoked":
+                            entries.append(self._revocation_entry({"grant_id": grant_id, "kind": kind, **entry}))
+                        elif entry["generation"] > 1:
+                            # Reapproval can only follow revocation; preserve
+                            # the prior floor, never the approved generation.
+                            entries.append(self._revocation_entry({
+                                "grant_id": grant_id, "kind": kind, **entry,
+                                "generation": entry["generation"] - 1}))
+                if entries:
+                    actors[actor] = entries
+            if initialize or actors:
+                snapshot = record_revocations(
+                    self.support_root, self.realm["id"], actors, **self._journal_floor())
+            else:
+                snapshot = read_revocations(
+                    self.support_root, self.realm["id"], **self._journal_floor())
+            return self._observe_grant_journal(snapshot)
+
+    @staticmethod
+    def _revocation_pending(stored, entry):
+        return (stored is None or stored["generation"] < entry["generation"]
+                or (stored["generation"] == entry["generation"] and stored["state"] != "revoked"))
+
+    def _require_current_grant_journal(self, identity):
+        # The support journal is authoritative even if SQLite failed to commit
+        # after a durable journal write or a second restored realm advanced it.
+        # A stale/unreadable ledger must never report an authorized grant.
+        actor = self._app_state_target(self.GRANT_KEY_PREFIX + "pack", identity)
+        if self.support_root is None:
+            return
+        from .revocation_journal import read_revocations
+        snapshot = self._observe_grant_journal(read_revocations(
+            self.support_root, self.realm["id"], **self._journal_floor()))
+        if snapshot is None:
+            return
+        documents = {}
+        for entry in snapshot["actors"].get(actor, {}).values():
+            kind = entry["kind"]
+            if kind not in documents:
+                documents[kind] = self._grant_document(kind, identity)[1]
+            stored = documents[kind]["grants"].get(entry["grant_id"])
+            if self._revocation_pending(stored, entry):
+                raise ConflictError("grant ledger requires revocation journal replay before authorization")
+
+    @classmethod
+    def _replay_grant_revocations(cls, connection, actors):
+        """Use the apply_revocations transaction body on a private SQLite copy.
+
+        The caller owns an unpublished database and its single encompassing
+        transaction. No live service boot, CAS, support-root writes or owner
+        admission occurs here; the same ledger validation and command receipts
+        are used as on the public service. Fresh keys avoid historical receipt
+        replay when a backup predates a later revocation.
+        """
+        from threading import RLock
+        replay = object.__new__(cls)
+        replay.store = SimpleNamespace(conn=connection, _mutex=RLock())
+        replay.support_root = None
+        changed = False
+        for actor, grants in sorted(actors.items()):
+            identity = {"actor": actor}
+            documents = {}
+            pending = []
+            for entry in grants.values():
+                kind = entry["kind"]
+                if kind not in documents:
+                    documents[kind] = replay._grant_document(kind, identity)[1]
+                stored = documents[kind]["grants"].get(entry["grant_id"])
+                if replay._revocation_pending(stored, entry):
+                    pending.append(entry)
+            if pending:
+                replay._apply_revocations(pending, "restore-revocations-" + uuid.uuid4().hex,
+                                          identity=identity)
+                changed = True
+        return changed
+
     def list_grants(self, kind=None, *, identity):
         with self.store._mutex:
+            self._require_current_grant_journal(identity)
             kinds = self.GRANT_KINDS if kind is None else (self._grant_kind(kind),)
             grants = []
             for grant_kind in kinds:
@@ -5178,6 +5367,7 @@ class RuntimeService:
     def grant_status(self, kind, subject, digest, *, identity):
         grant_id = self._grant_identity(kind, subject, digest)
         with self.store._mutex:
+            self._require_current_grant_journal(identity)
             _, document = self._grant_document(kind, identity)
             entry = document["grants"].get(grant_id)
             state = entry["state"] if entry else "absent"
@@ -5188,6 +5378,7 @@ class RuntimeService:
     def approve_grant(self, kind, subject, digest, idempotency_key, *, identity, credential_ref=None):
         grant_id = self._grant_identity(kind, subject, digest)
         actor = self._app_state_target(self.GRANT_KEY_PREFIX + kind, identity)
+        self._require_current_grant_journal(identity)
         require_idempotency_key(idempotency_key)
         if credential_ref is not None and (
             not isinstance(credential_ref, str) or not self.GRANT_REF.fullmatch(credential_ref)
@@ -5230,25 +5421,41 @@ class RuntimeService:
     def _change_grant_state(self, grant_id, idempotency_key, identity, *, reapprove):
         kind = self._grant_id_kind(grant_id, identity)
         actor = self._app_state_target(self.GRANT_KEY_PREFIX + kind, identity)
+        self._require_current_grant_journal(identity)
         require_idempotency_key(idempotency_key)
         command = "grant.reapprove" if reapprove else "grant.revoke"
         aggregate_id = f"grants:{actor}:{kind}"
         request_hash = hashlib.sha256(canonical_json({"owner": actor, "grant_id": grant_id}).encode()).hexdigest()
         replay = self._command_replay(command, aggregate_id, idempotency_key, request_hash)
         if replay is not None:
+            if reapprove:
+                self._record_grant_reapproval(actor, kind, grant_id, idempotency_key, require_new=False)
+            else:
+                self._record_grant_revocations(actor, [self._revocation_entry(replay)])
             return replay
         current, document = self._grant_document(kind, identity)
         entry = document["grants"].get(grant_id)
         if entry is None:
             raise NotFoundError("grant not found")
+        prior_revocation = None
         if reapprove and entry["state"] == "revoked":
+            prior_revocation = self._revocation_entry({"grant_id": grant_id, "kind": kind, **entry})
             entry.update(state="approved", generation=entry["generation"] + 1, approved_at=now(), revoked_at=None)
             self._write_grant_document(current, document, reserve_reapproval=False)
         elif not reapprove and entry["state"] == "approved":
             entry.update(state="revoked", revoked_at=now())
             self._write_grant_document(current, document, reserve_reapproval=False)
         result = {"grant_id": grant_id, "kind": kind, **entry}
-        return self._command_record(command, aggregate_id, idempotency_key, request_hash, result)
+        receipt = self._command_record(command, aggregate_id, idempotency_key, request_hash, result)
+        if not reapprove:
+            self._record_grant_revocations(actor, [self._revocation_entry(result)])
+        else:
+            # The journal lock fences the retry identity even when SQLite's
+            # original receipt was not present in the restored database.
+            # Refusal here rolls back the ledger change and its new receipt.
+            self._record_grant_reapproval(actor, kind, grant_id, idempotency_key,
+                                          prior_revocation=prior_revocation, require_new=True)
+        return receipt
 
     def export_revocations(self, *, identity):
         return [{field: entry[field] for field in ("grant_id", "kind", "subject", "digest", "generation")}
@@ -5256,6 +5463,9 @@ class RuntimeService:
 
     @_durable_mutation
     def apply_revocations(self, entries, idempotency_key, *, identity):
+        return self._apply_revocations(entries, idempotency_key, identity=identity)
+
+    def _apply_revocations(self, entries, idempotency_key, *, identity):
         actor = self._app_state_target(self.GRANT_KEY_PREFIX + "pack", identity)
         require_idempotency_key(idempotency_key)
         if not isinstance(entries, list):
@@ -5276,6 +5486,7 @@ class RuntimeService:
             raise ValidationError("revocation generation is too large to serialize") from exc
         replay = self._command_replay("grant.apply_revocations", aggregate_id, idempotency_key, request_hash)
         if replay is not None:
+            self._record_grant_revocations(actor, entries)
             return replay
         applied = ignored_newer = 0
         documents = {}
@@ -5293,7 +5504,7 @@ class RuntimeService:
                     "generation": generation, "approved_at": None, "revoked_at": now(),
                 }
                 growing.add(kind)
-            elif stored["state"] == "revoked":
+            elif stored["state"] == "revoked" and stored["generation"] >= generation:
                 continue
             elif stored["generation"] > generation:
                 ignored_newer += 1
@@ -5310,7 +5521,9 @@ class RuntimeService:
             if kind in changed:
                 self._write_grant_document(*documents[kind], reserve_reapproval=kind in growing)
         result = {"applied": applied, "ignored_newer": ignored_newer}
-        return self._command_record("grant.apply_revocations", aggregate_id, idempotency_key, request_hash, result)
+        receipt = self._command_record("grant.apply_revocations", aggregate_id, idempotency_key, request_hash, result)
+        self._record_grant_revocations(actor, entries)
+        return receipt
 
     @staticmethod
     def _transcript_document_id(project_id, media_id, source_id):
@@ -5434,9 +5647,85 @@ class RuntimeService:
         if carries_timeline_id or str(document_id).startswith("timeline:") or kind == "timeline.composition":
             RuntimeService._require_timeline_command()
 
+    _PRIVATE_DOCUMENT_KINDS = (
+        "ui.hidden-shots", "media.stroke-draft", "editor.effect-drafts", "join.pending-clips",
+    )
+    _DOCUMENT_AUTHORITY_FIELDS = frozenset({
+        "actor", "actor_id", "owner", "owner_actor", "owner_actor_id",
+        "owner_id", "realm", "realm_id", "owner_realm_id", "authenticated_actor", "identity",
+    })
+
+    @classmethod
+    def _reject_document_authority_fields(cls, fields):
+        if cls._DOCUMENT_AUTHORITY_FIELDS.intersection(fields):
+            raise InvalidRequestError("document ownership is Runtime-owned")
+
+    def _document_actor(self, project, identity):
+        # The project's realm is resolved from the admitted Runtime, not the
+        # request or credential metadata. Internal shared-document callers may
+        # omit identity, but never gain a private-document authority that way.
+        if project["realm_id"] != self.realm["id"]:
+            raise NotFoundError("document not found")
+        actor = identity.get("actor") if isinstance(identity, dict) else None
+        return actor if isinstance(actor, str) and actor else None
+
+    def _read_with_history_authority(self, identity, expected, listener, reader):
+        """Check the receiving authenticated authority before lookup or projection."""
+        actor = identity.get("actor") if isinstance(identity, dict) else None
+        with self.store._mutex:
+            try:
+                self._assert_app_state_authority(actor, expected, listener)
+            except ConflictError as exc:
+                raise ConflictError("generation-history authority mismatch",
+                                    details={"reason": "generation_history_authority_mismatch"}) from exc
+            return reader()
+
+    def _assert_document_expected_authority(self, identity, expected, listener):
+        actor = identity.get("actor") if isinstance(identity, dict) else None
+        # Reuse the live-listener/realm/boot check, not caller-supplied ownership.
+        # Run before project/document lookup or receipt replay under the store fence.
+        try:
+            self._assert_app_state_authority(actor, expected, listener)
+        except ConflictError as exc:
+            raise ConflictError("project-document authority mismatch",
+                                details={"reason": "project_document_authority_mismatch"}) from exc
+
+    def _document_mutation_authority(self, body, identity, listener):
+        if "expected_authority" not in body:
+            return body
+        self._assert_document_expected_authority(identity, body["expected_authority"], listener)
+        # A verified epoch is an admission condition, not logical command content.
+        # A freshly verified epoch may replay the same owner/key/content.
+        return {key: value for key, value in body.items() if key != "expected_authority"}
+
+    def _visible_document_rows(self, project, actor, *, document_id=None, kind=None):
+        # Filter before exposing content, ordering keys or pagination. A missing
+        # private owner (or an owner attached to a shared row) is not visible.
+        private = self._PRIVATE_DOCUMENT_KINDS
+        slots = ",".join("?" for _ in private)
+        sql = (
+            "SELECT d.* FROM project_documents d "
+            "LEFT JOIN project_document_owners o ON o.document_id=d.id "
+            "WHERE d.project_id=? AND "
+            f"((d.kind NOT IN ({slots}) AND o.document_id IS NULL) OR "
+            f"(d.kind IN ({slots}) AND o.project_id=d.project_id AND o.realm_id=? AND o.actor_id=?))"
+        )
+        args = [project["id"], *private, *private, project["realm_id"], actor]
+        if document_id is not None:
+            sql += " AND d.id=?"
+            args.append(document_id)
+        else:
+            sql += " AND d.id NOT LIKE 'timeline:%'"
+            if kind is not None:
+                sql += " AND d.kind=?"
+                args.append(kind)
+        return self.store.conn.execute(sql + " ORDER BY d.created_at, d.id", args).fetchall()
+
     @_durable_mutation
-    def create_document(self, project_id, body, *, idempotency_key=None):
+    def create_document(self, project_id, body, *, idempotency_key=None, identity=None, _listener=None):
         self._require_object_body(body)
+        self._reject_document_authority_fields(body)
+        body = self._document_mutation_authority(body, identity, _listener)
         project = self.store.get_project(project_id)
         document_id = str(body.get("document_id") or "")
         kind = str(body.get("kind") or "")
@@ -5445,12 +5734,26 @@ class RuntimeService:
         self._reject_canonical_document_write(
             document_id, kind, carries_timeline_id="timeline_id" in body,
         )
-        existing = self.store.conn.execute("SELECT * FROM project_documents WHERE project_id=? AND id=?", (project["id"], document_id)).fetchone()
+        actor = self._document_actor(project, identity)
+        private = kind in self._PRIVATE_DOCUMENT_KINDS
+        existing = self.store.conn.execute("SELECT * FROM project_documents WHERE id=?", (document_id,)).fetchone()
         if existing:
-            self._reject_canonical_document_write(existing["id"], existing["kind"])
+            if existing["project_id"] != project["id"]:
+                if private or existing["kind"] in self._PRIVATE_DOCUMENT_KINDS:
+                    raise NotFoundError("document not found")
+                existing = None
+            else:
+                if not self._visible_document_rows(project, actor, document_id=document_id):
+                    raise NotFoundError("document not found")
+                self._reject_canonical_document_write(existing["id"], existing["kind"])
+        if private and actor is None:
+            raise AuthorizationError("authenticated actor is required")
         content = body["content"]
         self._validate_project_document(project["id"], document_id, kind, content)
-        request_hash = hashlib.sha256(canonical_json({"project_id": project["id"], "document_id": document_id, "kind": kind, "content": content}).encode()).hexdigest()
+        request = {"project_id": project["id"], "document_id": document_id, "kind": kind, "content": content}
+        if private:
+            request["owner"] = [project["realm_id"], actor]
+        request_hash = hashlib.sha256(canonical_json(request).encode()).hexdigest()
         replay = self._command_replay("document.create", document_id, idempotency_key, request_hash, project_id=project["id"])
         if replay is not None:
             return replay
@@ -5460,34 +5763,52 @@ class RuntimeService:
             raise ConflictError("document already exists", details={"document_id": document_id})
         timestamp = now()
         self.store.conn.execute("INSERT INTO project_documents VALUES (?, ?, ?, ?, 1, ?, ?)", (document_id, project["id"], kind, canonical_json(content), timestamp, timestamp))
+        if private:
+            self.store.conn.execute(
+                "INSERT INTO project_document_owners(document_id, project_id, realm_id, actor_id) VALUES (?, ?, ?, ?)",
+                (document_id, project["id"], project["realm_id"], actor),
+            )
         result = self._document_resource(self.store.conn.execute("SELECT * FROM project_documents WHERE id=?", (document_id,)).fetchone())
         return self._command_record("document.create", document_id, idempotency_key, request_hash, result, project_id=project["id"])
 
-    def list_documents(self, project_id, *, cursor=None, limit=PAGE_DEFAULT_LIMIT, kind=None):
-        project = self.store.get_project(project_id)
-        # Timeline composition documents are immutable recovery material, not
-        # a public document authority. Keep ordinary project documents
-        # listable while forcing timeline callers through inspectTimeline.
-        rows = self.store.conn.execute(
-            "SELECT * FROM project_documents WHERE project_id=? AND id NOT LIKE 'timeline:%' AND (? IS NULL OR kind=?) ORDER BY created_at, id",
-            (project["id"], kind, kind),
-        ).fetchall()
-        return _page_rows(rows, scope=f"documents:{project['id']}" if kind is None else canonical_json({"documents": project["id"], "kind": kind}), cursor=cursor, limit=limit,
-                          key_fn=lambda row: (str(row["created_at"]), str(row["id"])),
-                          resource_fn=self._document_resource)
+    def list_documents(self, project_id, *, cursor=None, limit=PAGE_DEFAULT_LIMIT, kind=None, identity=None,
+                       expected_authority=None, _listener=None):
+        with self.store._mutex:
+            if expected_authority is not None:
+                self._assert_document_expected_authority(identity, expected_authority, _listener)
+            project = self.store.get_project(project_id)
+            actor = self._document_actor(project, identity)
+            # Timeline composition documents are immutable recovery material,
+            # not public document authority. Preserve the existing exclusion.
+            rows = self._visible_document_rows(project, actor, kind=kind)
+            scope = f"documents:{project['id']}" if kind is None else canonical_json({"documents": project["id"], "kind": kind})
+            if kind is None or kind in self._PRIVATE_DOCUMENT_KINDS:
+                scope = canonical_json({"collection": scope, "realm": project["realm_id"], "actor": actor})
+            return _page_rows(rows, scope=scope, cursor=cursor, limit=limit,
+                              key_fn=lambda row: (str(row["created_at"]), str(row["id"])),
+                              resource_fn=self._document_resource)
 
-    def get_document(self, project_id, document_id):
-        project = self.store.get_project(project_id)
-        row = self.store.conn.execute("SELECT * FROM project_documents WHERE project_id=? AND id=?", (project["id"], document_id)).fetchone()
-        if not row:
-            raise NotFoundError("document not found")
-        return self._document_resource(row)
+    def get_document(self, project_id, document_id, *, identity=None, expected_authority=None, _listener=None):
+        with self.store._mutex:
+            if expected_authority is not None:
+                self._assert_document_expected_authority(identity, expected_authority, _listener)
+            if document_id is None:
+                raise NotFoundError("document not found")
+            project = self.store.get_project(project_id)
+            actor = self._document_actor(project, identity)
+            rows = self._visible_document_rows(project, actor, document_id=document_id)
+            if not rows:
+                raise NotFoundError("document not found")
+            return self._document_resource(rows[0])
 
     @_durable_mutation
-    def update_document(self, project_id, document_id, body, *, idempotency_key=None):
+    def update_document(self, project_id, document_id, body, *, idempotency_key=None, identity=None, _listener=None):
         self._require_object_body(body)
+        self._reject_document_authority_fields(body)
+        body = self._document_mutation_authority(body, identity, _listener)
         expected = self._expected_version(body)
         project = self.store.get_project(project_id)
+        actor = self._document_actor(project, identity)
         carries_timeline_id = "timeline_id" in body
         self._reject_canonical_document_write(
             document_id, body.get("kind"), carries_timeline_id=carries_timeline_id,
@@ -5496,21 +5817,31 @@ class RuntimeService:
             body.get("document_id", document_id), body.get("kind"),
             carries_timeline_id=carries_timeline_id,
         )
-        row = self.store.conn.execute("SELECT * FROM project_documents WHERE project_id=? AND id=?", (project["id"], document_id)).fetchone()
-        if row:
-            self._reject_canonical_document_write(row["id"], row["kind"])
-        request_hash = hashlib.sha256(canonical_json({"project_id": project["id"], "document_id": document_id, "body": body}).encode()).hexdigest()
+        if document_id is None:
+            raise NotFoundError("document not found")
+        rows = self._visible_document_rows(project, actor, document_id=document_id)
+        if not rows:
+            raise NotFoundError("document not found")
+        row = rows[0]
+        self._reject_canonical_document_write(row["id"], row["kind"])
+        private = row["kind"] in self._PRIVATE_DOCUMENT_KINDS
+        request = {"project_id": project["id"], "document_id": document_id, "body": body}
+        if private:
+            request["owner"] = [project["realm_id"], actor]
+        request_hash = hashlib.sha256(canonical_json(request).encode()).hexdigest()
         replay = self._command_replay("document.update", document_id, idempotency_key, request_hash, project_id=project["id"])
         if replay is not None:
             return replay
-        if not row:
-            raise NotFoundError("document not found")
         if int(row["version"]) != expected:
             raise ConflictError("document version conflict", details={"expected": expected, "actual": int(row["version"])})
         kind = str(body.get("kind", row["kind"]))
         content = body.get("content", json.loads(row["content_json"]))
         if not kind:
             raise ValidationError("document kind is required")
+        # A CAS update must neither publish a private draft nor seize an
+        # existing shared document as private state.
+        if private != (kind in self._PRIVATE_DOCUMENT_KINDS):
+            raise ValidationError("document ownership class is immutable")
         previous_content = json.loads(row["content_json"])
         self._validate_project_document(project["id"], document_id, row["kind"], previous_content)
         self._validate_project_document(project["id"], document_id, kind, content)
