@@ -223,11 +223,13 @@ def _patch_shot(service, commits, project, timeline, *, name, key):
 
 
 def _assert_legacy_guard(error, reason="destination_occupied"):
-    assert error.value.as_dict() == {
-        "code": "conflict", "message": reason,
-        "details": {"status": "refused", "reason": reason,
-                     "base": None, "current": None, "conflicts": []},
-    }
+    failure = error.value.as_dict()
+    assert failure["code"] == "conflict"
+    assert failure["message"].startswith(reason)
+    if reason == "destination_occupied":
+        assert "shot-1" in failure["message"]
+    assert failure["details"] == {"status": "refused", "reason": reason,
+                                   "base": None, "current": None, "conflicts": []}
 
 
 def _historical_shared_request(*, project_id, timeline_id, base_revision_id,
@@ -358,10 +360,12 @@ def test_exact_f1_over_http(tmp_path, occupancy_provider):
         client = WorkspaceClient(daemon.endpoint, daemon.token)
         with _validation_no_writes(daemon.service), pytest.raises(ApiError) as error:
             client.commit_timeline(project, "target", body, idempotency_key="intruder")
-        assert (error.value.status, error.value.code, error.value.message, error.value.details) == (
-            409, "conflict", "destination_occupied",
+        assert (error.value.status, error.value.code) == (409, "conflict")
+        assert error.value.message.startswith("destination_occupied")
+        assert "shot-1" in error.value.message
+        assert error.value.details == (
             {"status": "refused", "reason": "destination_occupied",
-             "base": None, "current": None, "conflicts": []},
+             "base": None, "current": None, "conflicts": []}
         )
         assert _head(daemon.service, project, "target") == target_head
         assert _head(daemon.service, owner_project, "owner") == owner_head
