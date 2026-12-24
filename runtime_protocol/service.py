@@ -6021,7 +6021,7 @@ class RuntimeService:
         }
 
     @_durable_mutation
-    def _settle_media_import_catalog(self, prepared, object_resource, verified_objects):
+    def _settle_media_import_catalog(self, prepared, object_resource, verified_objects, transfer=None):
         """Atomically settle the host-owned task and publish one catalog pair."""
         project = prepared["project"]
         operation_id = prepared["operation_id"]
@@ -6131,6 +6131,10 @@ class RuntimeService:
             "actor_id": prepared["request"]["actor_id"],
             **details,
         }
+        if transfer is not None:
+            # Record the transfer marker as part of the durable result so the
+            # recovery read (GET .../media-imports/{key}) agrees with the POST.
+            result["transfer"] = transfer
         return self._command_record(
             "media.import",
             self._media_import_aggregate_id(project["id"], operation_id),
@@ -6181,7 +6185,7 @@ class RuntimeService:
 
     def import_media(self, project, data, *, media_type, original_name=None,
                      expected_digest=None, actor_id, width=None, height=None,
-                     duration_seconds=None, idempotency_key=None):
+                     duration_seconds=None, idempotency_key=None, transfer=None):
         """Transfer/decode outside SQLite, then reuse fenced host settlement."""
         owned_stage = not isinstance(data, StagedObject)
         if owned_stage:
@@ -6205,7 +6209,8 @@ class RuntimeService:
             verified = self.cas.existing_identity(data.digest, data.size)
             if verified is None:
                 raise ConflictError("imported CAS object is missing")
-            return self._settle_media_import_catalog(prepared, ingested["data"], {data.digest: verified})
+            return self._settle_media_import_catalog(
+                prepared, ingested["data"], {data.digest: verified}, transfer=transfer)
         finally:
             if owned_stage:
                 data.discard()
@@ -6224,6 +6229,8 @@ class RuntimeService:
             raise CloneUnsupportedError("this host has no filesystem clone call; stream the file instead")
         if not isinstance(path, str) or not path or not os.path.isabs(path):
             raise ValidationError("clone source must be an absolute path")
+        if expected_digest is not None and not isinstance(expected_digest, str):
+            raise ValidationError("clone expected_digest must be a sha256 string or null")
         declared = self._media_clone_identity(identity)
         source_fd = self._open_clone_source(path)
         uploads_fd = staging_fd = -1
@@ -6260,12 +6267,11 @@ class RuntimeService:
                 os.close(clone_fd)
             staged = self.cas.stage_existing_file(
                 staged_path, max_bytes=self.max_object_bytes, expected_digest=expected_digest)
-            result = self.import_media(
+            return self.import_media(
                 project, staged, media_type=media_type, original_name=original_name,
                 expected_digest=expected_digest, actor_id=actor_id, width=width, height=height,
-                duration_seconds=duration_seconds, idempotency_key=idempotency_key)
-            result["data"]["transfer"] = "cloned"
-            return result
+                duration_seconds=duration_seconds, idempotency_key=idempotency_key,
+                transfer="cloned")
         finally:
             os.close(source_fd)
             if staged is not None:
@@ -6297,8 +6303,12 @@ class RuntimeService:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(path, flags)
-        except OSError as exc:
-            raise SourceUnreadableError(f"clone source is unreadable: {exc.strerror or exc}") from exc
+        except (OSError, ValueError) as exc:
+            # A JSON path can carry an embedded NUL (ValueError) or an unpaired
+            # surrogate (UnicodeEncodeError, a ValueError subclass); both are
+            # caller input and must refuse typed, never escape as a 500.
+            detail = getattr(exc, "strerror", None) or str(exc)
+            raise SourceUnreadableError(f"clone source is unreadable: {detail}") from exc
         return fd
 
     def get_media_import(self, project, operation_id):

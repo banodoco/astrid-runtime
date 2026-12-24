@@ -308,6 +308,49 @@ def test_wrong_expected_digest_is_refused_and_discards_the_clone(service: Runtim
     _assert_untouched(service, "digest")
 
 
+def test_non_string_expected_digest_is_a_validation_error(service: RuntimeService, generated_video: Path, monkeypatch) -> None:
+    """RS1.2: a JSON body with a non-string expected_digest must refuse typed, before any read."""
+    clone = _install_clone(monkeypatch)
+    project = _project(service)
+    with pytest.raises(ValidationError) as refused:
+        service.import_media_clone(
+            project["id"], path=str(generated_video), identity=_identity(generated_video),
+            media_type="video/mp4", actor_id="owner", expected_digest=5, idempotency_key="digest-type",
+        )
+    assert refused.value.as_dict()["code"] == "validation_error"
+    assert clone["calls"] == [], "the clone route opened and hashed the source before refusing"
+    _assert_untouched(service, "digest-type")
+
+
+@pytest.mark.parametrize("suffix", ["\x00", "\ud800"])
+def test_an_unencodable_path_is_source_unreadable(service: RuntimeService, generated_video: Path, monkeypatch, suffix: str) -> None:
+    """RS1.3: an embedded NUL or an unpaired surrogate is caller input, not a 500."""
+    _install_clone(monkeypatch)
+    project = _project(service)
+    with pytest.raises(SourceUnreadableError) as refused:
+        service.import_media_clone(
+            project["id"], path=str(generated_video) + suffix, identity=_identity(generated_video),
+            media_type="video/mp4", actor_id="owner", idempotency_key="bad-path",
+        )
+    assert refused.value.as_dict()["code"] == "source-unreadable"
+    _assert_untouched(service, "bad-path")
+
+
+def test_durable_record_carries_the_transfer_marker(service: RuntimeService, generated_video: Path, monkeypatch) -> None:
+    """RS1.4: the recovery read for a lost acknowledgement agrees with the POST."""
+    _install_clone(monkeypatch)
+    project = _project(service)
+    result = service.import_media_clone(
+        project["id"], path=str(generated_video), identity=_identity(generated_video),
+        media_type="video/mp4", original_name="clip.mp4", actor_id="owner",
+        width=64, height=48, duration_seconds=1.0, idempotency_key="durable-transfer",
+    )
+    assert result["data"]["transfer"] == "cloned"
+    recovered = service.get_media_import(project["id"], "durable-transfer")
+    assert recovered["transfer"] == "cloned"
+    assert recovered == result["data"]
+
+
 def _transport(service: RuntimeService):
     identities = {
         "owner-token": {"actor": "owner", "scopes": ["projects:read", "projects:write"]},
