@@ -299,12 +299,9 @@ export class WorkspaceClient {
     if (v.scope !== "user" || typeof v.actor_id !== "string" || !v.actor_id || v.key !== key || !(content === null || (typeof content === "object" && !Array.isArray(content))) || !Number.isInteger(v.version) || (v.version as number) < 0 || (content === null) !== (v.version === 0) || [v.created_at, v.updated_at].some(item => item !== null && typeof item !== "string")) throw new Error("invalid app-state resource ownership, content or version");
     return v as unknown as AppStateResource;
   }
-  private authorityQuery(expectedAuthority: AppStateAuthority | undefined): string {
-    if (expectedAuthority === undefined) throw new Error("expected_authority is required for this read");
-    return "expected_authority=" + encodeURIComponent(JSON.stringify(expectedAuthority));
-  }
   async getUserAppState(key: string, expectedAuthority?: AppStateAuthority): Promise<AppStateResource> {
-    return this.appStateResource(this.json((await this.call("getUserAppState", "GET", "/v1/app-state/user/" + encodeURIComponent(key) + "?" + this.authorityQuery(expectedAuthority))).body), key);
+    const query = expectedAuthority === undefined ? "" : "?expected_authority=" + encodeURIComponent(JSON.stringify(expectedAuthority));
+    return this.appStateResource(this.json((await this.call("getUserAppState", "GET", "/v1/app-state/user/" + encodeURIComponent(key) + query)).body), key);
   }
   async updateUserAppState(key: string, content: Record<string, unknown>, expectedVersion: number, idempotencyKey: string, expectedAuthority?: AppStateAuthority): Promise<AppStateResource> {
     if (key.startsWith("ext.") && expectedAuthority === undefined) throw new Error("expected_authority is required for extension app-state");

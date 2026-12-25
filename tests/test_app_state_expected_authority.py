@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from runtime_protocol.daemon import RuntimeDaemon
-from runtime_protocol.errors import ConflictError, ValidationError
+from runtime_protocol.errors import ConflictError
 from runtime_protocol.store import RealmStore
 from tests.test_app_state import ledger_snapshot, provision, verified_authority
 from tests.test_project_document_actor_ownership import request
@@ -171,35 +171,45 @@ def test_app_state_expected_authority_rejects_malformed_and_unauthenticated_requ
 
 
 @pytest.mark.parametrize("key", KEYS)
-def test_app_state_read_refuses_a_missing_expected_authority(tmp_path, key):
+def test_app_state_read_keeps_its_unbound_contract(tmp_path, key):
+    """A user app-state read is not one of the bound enumeration/event reads.
+
+    S35-2b3 binds project-scoped enumeration and lifecycle-event reads to the
+    frozen authority. Settings and preferences keep the S35-2dS contract: an
+    actor's own ordinary authenticated read never depends on the condition, a
+    condition that does not match the receiving Runtime is refused 409 before
+    any lookup, and a present-but-malformed condition still fails closed.
+    """
     root = tmp_path / "realm"
     RealmStore.initialize(root).close()
     with RuntimeDaemon(root, support_root=tmp_path / "support") as daemon:
-        token = provision(daemon, "alice")
-        authority = verified_authority(daemon, token, "alice")
+        alice, bob = provision(daemon, "alice"), provision(daemon, "bob")
+        authority = verified_authority(daemon, alice, "alice")
         route = "/v1/app-state/user/" + key
-        status, saved = request(daemon, token, "PUT", route, mutation(authority), "seed")
+        status, saved = request(daemon, alice, "PUT", route, mutation(authority), "seed")
         assert status == 200 and saved["data"]["version"] == 1
         before = ledger_snapshot(daemon)
 
-        # An omitted or empty condition is refused before lookup. It never
-        # becomes an ordinary authenticated read, on the route or in the service.
-        for query in ("", "?expected_authority"):
-            status, error = request(daemon, token, "GET", route + query)
+        # Omission stays an ordinary authenticated read of the caller's record.
+        assert request(daemon, alice, "GET", route) == (200, saved["data"])
+        assert daemon.service.get_app_state(key, identity={"actor": "alice"}) == saved["data"]
+
+        # Presence is not omission: an empty or repeated condition fails closed
+        # without disclosing the record.
+        encoded = urlencode({"expected_authority": json.dumps(authority)})
+        for query in ("?expected_authority", "?" + encoded + "&" + encoded):
+            status, error = request(daemon, alice, "GET", route + query)
             assert status == 400 and error["code"] == "protocol_error"
             assert not ({"data", "content", "version", "actor_id"} & error.keys())
-        with pytest.raises(ValidationError):
-            daemon.service.get_app_state(key, identity={"actor": "alice"}, expected_authority=None,
-                                         _listener=daemon.httpd)
 
-        # The generated client refuses before transport rather than retrying
-        # without the condition.
+        # The generated client omits the condition instead of inventing one.
         from astrid_runtime_client import WorkspaceClient
-        with pytest.raises(ValueError, match="expected_authority"):
-            WorkspaceClient(daemon.endpoint, token).get_user_app_state(key)
+        unbound = WorkspaceClient(daemon.endpoint, alice).get_user_app_state(key)
+        assert (unbound.actor_id, unbound.key, unbound.version) == ("alice", key, 1)
+        assert unbound.content == saved["data"]["content"]
 
-        # The matching frozen authority stays the one read that discloses.
-        assert request(daemon, token, "GET", bound(route, authority)) == (200, saved["data"])
+        # A different actor's frozen authority is refused before any lookup.
+        assert_refused(daemon, bob, "GET", bound(route, authority))
         assert ledger_snapshot(daemon) == before
 
 
