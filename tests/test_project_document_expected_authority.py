@@ -9,7 +9,7 @@ import pytest
 from runtime_protocol.daemon import RuntimeDaemon
 from runtime_protocol.store import RealmStore
 from tests.test_app_state import provision, verified_authority
-from tests.test_project_document_actor_ownership import PRIVATE_KINDS, request, state
+from tests.test_project_document_actor_ownership import PRIVATE_KINDS, request, state, without_request_id
 
 
 def read_route(route, authority, **query):
@@ -103,3 +103,106 @@ def test_document_expected_authority_rejects_malformed_conditions(tmp_path):
         assert request(daemon, token, "GET", route + "?" + encoded + "&" + encoded)[0] == 400
         assert request(daemon, token, "POST", route + "?" + encoded, body, "bad")[0] == 400
         assert state(daemon) == before
+
+
+READ_SCOPES = ["handshake", "projects:read", "projects:write", "tasks:read", "tasks:write"]
+# Route template -> the service projection that a bound read must reproduce.
+BOUND_READS = {
+    "listProjects": ("/v1/projects", lambda service, ids, **query: service.list_projects(**query)),
+    "listTimelines": ("/v1/projects/{project}/timelines",
+                      lambda service, ids, **query: service.list_timelines(ids["project"], **query)),
+    "listProjectTasks": ("/v1/projects/{project}/tasks",
+                        lambda service, ids, **query: service.list_project_tasks(ids["project"], **query)),
+    "listEvents": ("/v1/events", lambda service, ids, **query: service.events_page(None, **query)),
+    "listRunEvents": ("/v1/runs/{run}/events",
+                      lambda service, ids, **query: service.events_page(ids["run"], **query)),
+    "taskEvents": ("/v1/tasks/{task}/events",
+                   lambda service, ids, **query: service.events_page(ids["run"], **query)),
+}
+
+
+def seed_bound_reads(daemon):
+    """Two rows in each enumerated home and two lifecycle events on the bound run."""
+    service = daemon.service
+    project = service.create_project({"slug": "bound", "name": "Bound"})
+    service.create_project({"slug": "second", "name": "Second"})
+    for name in ("main", "cutaway"):
+        service.create_timeline(project["id"], name, name=name, idempotency_key="timeline-" + name)
+    tasks = [service.create_task({"capability_id": "render.basic", "project": project["id"],
+                                  "spec": {"params": {"prompt": prompt}}}) for prompt in ("first", "second")]
+    task_id, run_id = tasks[0]["task"]["id"], tasks[0]["run"]["id"]
+    with service.store._transaction():
+        service.store._append_event(run_id, task_id, "task.progress", {"phase": "render"})
+    return {"project": project["id"], "task": task_id, "run": run_id}
+
+
+def read_state(daemon):
+    with daemon.service.store._mutex:
+        return {table: [tuple(row) for row in daemon.service.store.conn.execute(
+            "SELECT * FROM " + table + " ORDER BY 1")]
+                for table in ("projects", "timelines", "tasks", "runs", "events")}
+
+
+@pytest.mark.parametrize("operation", sorted(BOUND_READS))
+def test_enumeration_and_event_reads_bind_the_frozen_authority(tmp_path, operation):
+    for name in ("first", "second"):
+        RealmStore.initialize(tmp_path / name).close()
+    with RuntimeDaemon(tmp_path / "first", support_root=tmp_path / "support-a") as a, \
+            RuntimeDaemon(tmp_path / "second", support_root=tmp_path / "support-b") as b:
+        alice, bob, other_alice = (daemon.credentials.provision(actor, READ_SCOPES)[0]
+                                   for daemon, actor in ((a, "alice"), (a, "bob"), (b, "alice")))
+        original = verified_authority(a, alice, "alice")
+        bob_authority = verified_authority(a, bob, "bob")
+        other_authority = verified_authority(b, other_alice, "alice")
+        assert original["realm_id"] != other_authority["realm_id"]
+        assert original["runtime_instance_id"] != other_authority["runtime_instance_id"]
+        template, projection = BOUND_READS[operation]
+
+        for daemon, token, authority in ((a, bob, bob_authority), (b, other_alice, other_authority)):
+            ids = seed_bound_reads(daemon)
+            route = template.format(**ids)
+            before = read_state(daemon)
+
+            # An omitted condition is refused before lookup. The enumeration
+            # or event read never falls back to an ordinary authenticated read.
+            for query in ("", "?limit=1"):
+                status, error = request(daemon, token, "GET", route + query)
+                assert status == 400 and error["code"] == "protocol_error"
+                assert not ({"data", "items", "next_cursor"} & error.keys())
+
+            # The bearer or the receiving Runtime really differs from the
+            # verified authority, as a whole and one field at a time. A
+            # missing selector is refused the same way, before its lookup.
+            for stale in (original, *({**authority, field: "wrong-" + field} for field in authority)):
+                status, error = request(daemon, token, "GET", read_route(route, stale, limit="1"))
+                assert status == 409 and error["code"] == "conflict"
+                assert error["details"] == {"reason": "generation_history_authority_mismatch"}
+                assert not ({"data", "items", "next_cursor"} & error.keys())
+                selector = next((ids[field] for field in ("project", "run", "task") if ids[field] in route), None)
+                if selector is not None:
+                    missing = request(daemon, token, "GET", read_route(route.replace(selector, "missing"), stale))
+                    assert missing[0] == 409
+
+            # Presence is not omission: malformed, empty and duplicate
+            # conditions fail closed without disclosing anything.
+            for malformed in (None, [], {}, {**authority, "actor_id": ""}):
+                status, _ = request(daemon, token, "GET", read_route(route, malformed, limit="1"))
+                assert status == (400 if malformed is None or malformed == [] else 422)
+            assert request(daemon, token, "GET", route + "?expected_authority=")[0] == 400
+            duplicate = read_route(route, authority) + "&" + urlencode({"expected_authority": json.dumps(authority)})
+            assert request(daemon, token, "GET", duplicate)[0] == 400
+
+            # The matching frozen authority reads exactly what the service
+            # projects, page by page, with each cursor continuation bound too.
+            items, cursor = [], None
+            for _ in range(8):
+                query = {"limit": "1", **({"cursor": cursor} if cursor else {})}
+                page = without_request_id(request(daemon, token, "GET", read_route(route, authority, **query)))
+                assert page == (200, projection(daemon.service, ids, **query))
+                items.extend(page[1]["items"])
+                cursor = page[1]["next_cursor"]
+                if cursor is None:
+                    break
+            assert cursor is None and len(items) >= 2
+            assert items == projection(daemon.service, ids)["items"]
+            assert read_state(daemon) == before

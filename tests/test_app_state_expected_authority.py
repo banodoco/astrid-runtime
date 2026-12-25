@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from runtime_protocol.daemon import RuntimeDaemon
-from runtime_protocol.errors import ConflictError
+from runtime_protocol.errors import ConflictError, ValidationError
 from runtime_protocol.store import RealmStore
 from tests.test_app_state import ledger_snapshot, provision, verified_authority
 from tests.test_project_document_actor_ownership import request
@@ -167,6 +167,39 @@ def test_app_state_expected_authority_rejects_malformed_and_unauthenticated_requ
         for credential, expected_authority in (("unknown", authority), (revoked, revoked_authority)):
             assert request(daemon, credential, "GET", bound(route, expected_authority))[0] == 401
             assert request(daemon, credential, "PUT", route, mutation(expected_authority), "denied")[0] == 401
+        assert ledger_snapshot(daemon) == before
+
+
+@pytest.mark.parametrize("key", KEYS)
+def test_app_state_read_refuses_a_missing_expected_authority(tmp_path, key):
+    root = tmp_path / "realm"
+    RealmStore.initialize(root).close()
+    with RuntimeDaemon(root, support_root=tmp_path / "support") as daemon:
+        token = provision(daemon, "alice")
+        authority = verified_authority(daemon, token, "alice")
+        route = "/v1/app-state/user/" + key
+        status, saved = request(daemon, token, "PUT", route, mutation(authority), "seed")
+        assert status == 200 and saved["data"]["version"] == 1
+        before = ledger_snapshot(daemon)
+
+        # An omitted or empty condition is refused before lookup. It never
+        # becomes an ordinary authenticated read, on the route or in the service.
+        for query in ("", "?expected_authority"):
+            status, error = request(daemon, token, "GET", route + query)
+            assert status == 400 and error["code"] == "protocol_error"
+            assert not ({"data", "content", "version", "actor_id"} & error.keys())
+        with pytest.raises(ValidationError):
+            daemon.service.get_app_state(key, identity={"actor": "alice"}, expected_authority=None,
+                                         _listener=daemon.httpd)
+
+        # The generated client refuses before transport rather than retrying
+        # without the condition.
+        from astrid_runtime_client import WorkspaceClient
+        with pytest.raises(ValueError, match="expected_authority"):
+            WorkspaceClient(daemon.endpoint, token).get_user_app_state(key)
+
+        # The matching frozen authority stays the one read that discloses.
+        assert request(daemon, token, "GET", bound(route, authority)) == (200, saved["data"])
         assert ledger_snapshot(daemon) == before
 
 

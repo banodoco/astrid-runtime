@@ -65,9 +65,10 @@ paths:
   /v1/projects:
     get:
       operationId: listProjects
-      parameters: [ { $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' } ]
+      parameters: [ { $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }, { $ref: '#/components/parameters/ExpectedAuthority' } ]
       responses:
         '200': { description: Projects, content: { application/json: { schema: { $ref: '#/components/schemas/ProjectPage' } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
     post:
       operationId: createProject
       parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
@@ -80,7 +81,7 @@ paths:
   /v1/projects/{project_id}:
     get:
       operationId: getProject
-      parameters: [ { $ref: '#/components/parameters/ProjectId' }, { name: expected_authority, in: query, required: false, description: JSON-encoded frozen verified actor/realm/instance/boot identity. Omission retains ordinary authenticated read semantics. A mismatch returns 409 with details.reason generation_history_authority_mismatch before lookup., schema: { type: string } } ]
+      parameters: [ { $ref: '#/components/parameters/ProjectId' }, { $ref: '#/components/parameters/ExpectedAuthority' } ]
       responses:
         '200': { description: Project, content: { application/json: { schema: { $ref: './schemas/project.json' } } } }
         '409': { $ref: '#/components/responses/Conflict' }
@@ -179,8 +180,8 @@ paths:
   /v1/app-state/user/{key}:
     get:
       operationId: getUserAppState
-      description: Read one actor-owned app-state record, a small JSON object an application keeps for its own use (for example a first-run flag). Ownership comes exclusively from bearer identity. Absent state returns null content and version zero without writing. Optional expected_authority binds the read to the previously verified actor, realm, Runtime instance and boot; a mismatch returns 409 with details.reason app_state_authority_mismatch before lookup. Omission retains ordinary authenticated read semantics.
-      parameters: [ { $ref: '#/components/parameters/AppStateKey' }, { name: expected_authority, in: query, required: false, description: JSON-encoded frozen verified actor/realm/instance/boot identity (same shape as the mutation field)., schema: { type: string } } ]
+      description: Read one actor-owned app-state record, a small JSON object an application keeps for its own use (for example a first-run flag). Ownership comes exclusively from bearer identity. Absent state returns null content and version zero without writing. expected_authority is required and binds the read to the previously verified actor, realm, Runtime instance and boot; an omitted condition is refused with 400 and never becomes an ordinary authenticated read. A mismatch returns 409 with details.reason app_state_authority_mismatch before lookup.
+      parameters: [ { $ref: '#/components/parameters/AppStateKey' }, { name: expected_authority, in: query, required: true, description: JSON-encoded frozen verified actor/realm/instance/boot identity (same shape as the mutation field)., schema: { type: string } } ]
       responses:
         '200': { description: App-state resource, content: { application/json: { schema: { $ref: '#/components/schemas/AppStateResource' } } } }
         '409': { $ref: '#/components/responses/Conflict' }
@@ -314,6 +315,7 @@ paths:
         - { $ref: '#/components/parameters/ProjectId' }
         - { $ref: '#/components/parameters/Cursor' }
         - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/ExpectedAuthority' }
         - { name: kind, in: query, schema: { type: string, enum: [root_generation] } }
         - { name: order, in: query, schema: { type: string, enum: [admitted_desc] } }
       responses:
@@ -367,8 +369,8 @@ paths:
       responses: { '201': { description: Timeline with committed receipt, content: { application/json: { schema: { $ref: '#/components/schemas/CommittedMutation' } } } }, '409': { $ref: '#/components/responses/Conflict' } }
     get:
       operationId: listTimelines
-      parameters: [ { $ref: '#/components/parameters/ProjectId' }, { $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' } ]
-      responses: { '200': { description: Timelines, content: { application/json: { schema: { $ref: '#/components/schemas/TimelinePage' } } } } }
+      parameters: [ { $ref: '#/components/parameters/ProjectId' }, { $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }, { $ref: '#/components/parameters/ExpectedAuthority' } ]
+      responses: { '200': { description: Timelines, content: { application/json: { schema: { $ref: '#/components/schemas/TimelinePage' } } } }, '409': { $ref: '#/components/responses/Conflict' } }
   /v1/projects/{project_id}/timelines/{timeline_id}:
     get:
       operationId: getProjectTimeline
@@ -810,7 +812,7 @@ paths:
   /v1/tasks/{task_id}:
     get:
       operationId: getTask
-      parameters: [ { $ref: '#/components/parameters/TaskId' }, { name: expected_authority, in: query, required: false, description: JSON-encoded frozen verified actor/realm/instance/boot identity. Omission retains ordinary authenticated read semantics. A mismatch returns 409 with details.reason generation_history_authority_mismatch before lookup., schema: { type: string } } ]
+      parameters: [ { $ref: '#/components/parameters/TaskId' }, { $ref: '#/components/parameters/ExpectedAuthority' } ]
       responses: { '200': { description: Task, content: { application/json: { schema: { $ref: './schemas/task.json' } } } }, '409': { $ref: '#/components/responses/Conflict' } }
   /v1/tasks/{task_id}/cancel:
     post:
@@ -873,13 +875,13 @@ paths:
   /v1/runs/{run_id}/events:
     get:
       operationId: listRunEvents
-      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' } ]
-      responses: { '200': { description: Ordered run events, content: { application/json: { schema: { $ref: '#/components/schemas/EventPage' } } } } }
+      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }, { $ref: '#/components/parameters/ExpectedAuthority' } ]
+      responses: { '200': { description: Ordered run events, content: { application/json: { schema: { $ref: '#/components/schemas/EventPage' } } } }, '409': { $ref: '#/components/responses/Conflict' } }
   /v1/events:
     get:
       operationId: listEvents
-      parameters: [ { $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }, { name: aggregate_id, in: query, required: false, schema: { type: string } }, { name: from, in: query, required: false, schema: { type: string, enum: [latest] }, description: Start after the newest matching event; returns an empty page and a polling cursor. } ]
-      responses: { '200': { description: Events, content: { application/json: { schema: { $ref: '#/components/schemas/EventPage' } } } } }
+      parameters: [ { $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }, { name: aggregate_id, in: query, required: false, schema: { type: string } }, { name: from, in: query, required: false, schema: { type: string, enum: [latest] }, description: Start after the newest matching event; returns an empty page and a polling cursor. }, { $ref: '#/components/parameters/ExpectedAuthority' } ]
+      responses: { '200': { description: Events, content: { application/json: { schema: { $ref: '#/components/schemas/EventPage' } } } }, '409': { $ref: '#/components/responses/Conflict' } }
   /v1/executors:
     post:
       operationId: registerExecutor
@@ -937,7 +939,7 @@ paths:
       operationId: listGenerations
       description: All supplied filters match the same generation's metadata.gen. String comparisons and tag membership are exact and case-sensitive; absent or malformed optional values do not match. Cursor continuation requires the same project and complete filter set.
       parameters:
-        - { name: expected_authority, in: query, required: false, description: JSON-encoded frozen verified actor/realm/instance/boot identity. Omission retains ordinary authenticated read semantics. A mismatch returns 409 with details.reason generation_history_authority_mismatch before lookup., schema: { type: string } }
+        - { $ref: '#/components/parameters/ExpectedAuthority' }
         - { $ref: '#/components/parameters/ProjectId' }
         - { $ref: '#/components/parameters/Cursor' }
         - { $ref: '#/components/parameters/Limit' }
@@ -959,7 +961,7 @@ paths:
   /v1/generations/{generation_id}/variants:
     get:
       operationId: listVariants
-      parameters: [ { $ref: '#/components/parameters/GenerationId' }, { $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }, { name: expected_authority, in: query, required: false, description: JSON-encoded frozen verified actor/realm/instance/boot identity. Omission retains ordinary authenticated read semantics. A mismatch returns 409 with details.reason generation_history_authority_mismatch before lookup., schema: { type: string } } ]
+      parameters: [ { $ref: '#/components/parameters/GenerationId' }, { $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }, { $ref: '#/components/parameters/ExpectedAuthority' } ]
       responses: { '200': { description: Generation variants, content: { application/json: { schema: { $ref: '#/components/schemas/VariantPage' } } } }, '409': { $ref: '#/components/responses/Conflict' } }
     post:
       operationId: createVariant
@@ -1090,6 +1092,7 @@ components:
     DocumentId: { name: document_id, in: path, required: true, schema: { type: string } }
     GenerationId: { name: generation_id, in: path, required: true, schema: { type: string } }
     Range: { name: Range, in: header, required: false, schema: { type: string, pattern: '^bytes=[0-9]+-[0-9]*$' } }
+    ExpectedAuthority: { name: expected_authority, in: query, required: true, description: JSON-encoded frozen verified actor/realm/instance/boot identity. An omitted condition is refused with 400 and never becomes an ordinary authenticated read. A mismatch returns 409 with details.reason generation_history_authority_mismatch before lookup., schema: { type: string } }
   headers:
     ETag: { description: Strong digest validator, schema: { type: string, pattern: '^"sha256:[0-9a-f]{64}"$' } }
     AcceptRanges: { description: Supported range unit, schema: { type: string, const: bytes } }

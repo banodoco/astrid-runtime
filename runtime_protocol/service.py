@@ -5093,14 +5093,19 @@ class RuntimeService:
             "updated_at": row["updated_at"] if row else None,
         }
 
-    def get_app_state(self, key, *, identity, expected_authority=None, _listener=None):
+    def _app_state_value(self, key, actor):
         # Absent state reads as version zero and writes nothing.
+        row = self.store.conn.execute("SELECT * FROM user_app_state WHERE actor_id=? AND key=?", (actor, key)).fetchone()
+        return self._app_state_resource(key, actor, row)
+
+    def get_app_state(self, key, *, identity, expected_authority=None, _listener=None):
+        # A supplied condition is verified before disclosure; an actor's own
+        # ordinary authenticated read of their own choices stays available.
         with self.store._mutex:
             actor = self._app_state_target(key, identity)
             if expected_authority is not None:
                 self._assert_app_state_authority(actor, expected_authority, _listener)
-            row = self.store.conn.execute("SELECT * FROM user_app_state WHERE actor_id=? AND key=?", (actor, key)).fetchone()
-            return self._app_state_resource(key, actor, row)
+            return self._app_state_value(key, actor)
 
     def _assert_app_state_authority(self, actor, expected, listener):
         fields = {"actor_id", "realm_id", "runtime_instance_id", "runtime_session_id"}
@@ -5151,7 +5156,7 @@ class RuntimeService:
         replay = self._command_replay("app_state.update", aggregate_id, idempotency_key, request_hash)
         if replay is not None:
             return replay
-        current = self.get_app_state(key, identity=identity)
+        current = self._app_state_value(key, actor)
         if current["version"] != expected_version:
             raise ConflictError("app-state version conflict", details={"expected": expected_version, "actual": current["version"]})
         timestamp = now()
@@ -5159,7 +5164,7 @@ class RuntimeService:
             self.store.conn.execute("INSERT INTO user_app_state(actor_id, key, content_json, version, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)", (actor, key, encoded, timestamp, timestamp))
         else:
             self.store.conn.execute("UPDATE user_app_state SET content_json=?, version=?, updated_at=? WHERE actor_id=? AND key=?", (encoded, expected_version + 1, timestamp, actor, key))
-        result = self.get_app_state(key, identity=identity)
+        result = self._app_state_value(key, actor)
         return self._command_record("app_state.update", aggregate_id, idempotency_key, request_hash, {"data": result, "receipt": None})
 
     def _grant_kind(self, kind):
@@ -5181,7 +5186,7 @@ class RuntimeService:
 
     def _grant_document(self, kind, identity):
         key = self.GRANT_KEY_PREFIX + self._grant_kind(kind)
-        current = self.get_app_state(key, identity=identity)
+        current = self._app_state_value(key, self._app_state_target(key, identity))
         document = current["content"]
         if document is None:
             document = {"schema": "astrid.grants.v1", "kind": kind, "grants": {}}

@@ -17,7 +17,7 @@ from .timeline_commit_types import CommitAcceptedMutation, CommitPreviewResponse
 
 PROTOCOL = "workspace.v1"
 _UNSET = object()
-SCHEMA_DIGEST = "sha256:efe30411108eee342fd332885ee12e29420d0fa15a3b5aecd77cc3638184d62f"
+SCHEMA_DIGEST = "sha256:d85dc4a5bd93dcb9c162ac7c0851d92b9e3134fe8a7c9827644db4d2063215be"
 OPERATIONS = ('health', 'handshake', 'getRealm', 'doctor', 'createBackup', 'restoreBackup', 'exportRealm', 'tombstoneRealm', 'recoverRealm', 'purgeRealm', 'listProjects', 'createProject', 'getProject', 'updateProject', 'currentProject', 'selectProject', 'clearProjectSelection', 'getPreferences', 'updatePreferences', 'listGrants', 'getGrantStatus', 'approveGrant', 'revokeGrant', 'reapproveGrant', 'getUserAppState', 'updateUserAppState', 'listDocuments', 'createDocument', 'getDocument', 'updateDocument', 'listProjectObjects', 'ingestProjectObject', 'importProjectMedia', 'getProjectMediaImport', 'listProjectTasks', 'listManagedOutputs', 'getManagedOutput', 'adoptManagedOutput', 'getProjectObjectLocation', 'exportManagedOutput', 'updateManagedOutputLifecycle', 'listProjectRuns', 'createTimeline', 'listTimelines', 'getProjectTimeline', 'renameTimeline', 'importTimeline', 'inspectTimeline', 'createTimelineView', 'commitTimeline', 'listTimelineCommits', 'getProjectMediaSelection', 'getProjectVerifiedMedia', 'getProjectVerifiedDocumentObject', 'getProjectVerifiedDocument', 'listProjectParentCompositionRevisions', 'publishParentComposition', 'replaceParentCompositionMedia', 'getProjectParentCompositionRevision', 'restoreProjectParentCompositionRevision', 'createTimelineDocument', 'getProjectShotRevision', 'getProjectTimelineRevision', 'listTimelineHistory', 'replaceTimelineClip', 'diffTimeline', 'archiveTimeline', 'recoverTimeline', 'getShot', 'createProjectShot', 'listProjectShots', 'getProjectShot', 'updateProjectShot', 'archiveProjectShot', 'recoverProjectShot', 'addShotItem', 'removeShotItem', 'promoteProjectShotCandidate', 'reorderShotItems', 'listProjectShotTextBindings', 'setProjectShotTextBinding', 'getProjectShotTextBinding', 'setProjectShotTextBindingById', 'rebindProjectShotTextBinding', 'createProjectReference', 'listProjectReferences', 'getProjectReference', 'updateProjectReference', 'archiveProjectReference', 'recoverProjectReference', 'associateReference', 'setPrimaryReference', 'linkReferences', 'getReference', 'listMediaRelations', 'createMediaRelation', 'getSourceFrameThumbnail', 'ensureSourceFrameThumbnail', 'ingestObject', 'getObject', 'headObject', 'requestClipRender', 'lookupClipRender', 'admitTask', 'claimTask', 'claimDelegatedChild', 'admitDelegatedTask', 'getTask', 'cancelTask', 'retryTask', 'recoverTaskPlacement', 'recordRemoteActivation', 'controlRemoteCredential', 'revokeRemoteActivation', 'getRun', 'cancelRun', 'retryRun', 'listRunEvents', 'listEvents', 'registerExecutor', 'getExecutor', 'getTaskSettlement', 'confirmTaskStopped', 'abandonTask', 'getLocalWorkerGeneration', 'startLocalWorker', 'relinquishLocalWorker', 'listCapabilities', 'registerCapability', 'listGenerations', 'createGeneration', 'getGeneration', 'listVariants', 'createVariant', 'markGenerationVariantsViewed', 'getVariant', 'attachVariantThumbnail', 'markVariantViewed', 'settleAttempt', 'publishRecoverableSnapshot', 'issueChildAuthority', 'prepareReboot', 'checkpointAttempt', 'publishTimelineRender', 'failAttempt', 'heartbeatAttempt', 'requestReboot', 'resumeAttempt')
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -826,7 +826,7 @@ class WorkspaceClient:
         return self._mutation_json(body)
 
     def get_project(self, project_id: str, *, expected_authority: Mapping[str, str] | None = None) -> Project:
-        query = (f"?expected_authority={_path_part(json.dumps(dict(expected_authority), separators=(',', ':'), sort_keys=True))}" if expected_authority is not None else "")
+        query = "?" + _authority_query(expected_authority)
         _, _, body = self._request("GET", f"/v1/projects/{_path_part(project_id)}" + query)
         return Project.from_json(self._json(body))
 
@@ -897,8 +897,7 @@ class WorkspaceClient:
         return GrantRecord.from_json(self._json(body))
 
     def get_user_app_state(self, key: str, *, expected_authority: Mapping[str, str] | None = None) -> AppStateResource:
-        query = (f"?expected_authority={_path_part(json.dumps(dict(expected_authority), separators=(',', ':'), sort_keys=True))}"
-                 if expected_authority is not None else "")
+        query = "?" + _authority_query(expected_authority)
         return AppStateResource.from_json(self._json(self._request("GET", f"/v1/app-state/user/{_path_part(key)}" + query)[2]), key)
 
     def update_user_app_state(self, key: str, content: Mapping[str, Any], expected_version: int, idempotency_key: str, *,
@@ -993,8 +992,8 @@ class WorkspaceClient:
         result.update({"slug": content.get("slug", timeline_id), "name": content.get("name", timeline_id), "config_version": document.version, "config": dict(config), "registry": dict(registry)})
         return MutationResult(result, document.receipt)
 
-    def list_timelines(self, project_id: str, *, cursor: str | None = None, limit: int = 50) -> tuple[list[Mapping[str, Any]], str | None]:
-        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "")
+    def list_timelines(self, project_id: str, *, cursor: str | None = None, limit: int = 50, expected_authority: Mapping[str, str] | None = None) -> tuple[list[Mapping[str, Any]], str | None]:
+        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "") + f"&{_authority_query(expected_authority)}"
         value = self._json(self._request("GET", f"/v1/projects/{_path_part(project_id)}/timelines" + query)[2])
         items, next_cursor = self._page(value)
         return list(items), next_cursor
@@ -1244,8 +1243,8 @@ class WorkspaceClient:
     def link_references(self, project_id: str, link: Mapping[str, Any], *, idempotency_key: str) -> MutationResult:
         return self._mutation_json(self._request("POST", f"/v1/projects/{_path_part(project_id)}/reference-links", body=json.dumps(dict(link), separators=(",", ":")).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key})[2])
 
-    def list_projects(self, *, cursor: str | None = None, limit: int = 50) -> tuple[list[Project], str | None]:
-        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "")
+    def list_projects(self, *, cursor: str | None = None, limit: int = 50, expected_authority: Mapping[str, str] | None = None) -> tuple[list[Project], str | None]:
+        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "") + f"&{_authority_query(expected_authority)}"
         _, _, body = self._request("GET", "/v1/projects" + query)
         value = self._json(body)
         items, next_cursor = self._page(value)
@@ -1405,14 +1404,15 @@ class WorkspaceClient:
         return self._mutation_json(body)
 
     def get_task(self, task_id: str, *, expected_authority: Mapping[str, str] | None = None) -> Task:
-        query = (f"?expected_authority={_path_part(json.dumps(dict(expected_authority), separators=(',', ':'), sort_keys=True))}" if expected_authority is not None else "")
+        query = "?" + _authority_query(expected_authority)
         _, _, body = self._request("GET", f"/v1/tasks/{_path_part(task_id)}" + query)
         return Task.from_json(self._json(body))
 
-    def list_project_tasks(self, project_id: str, *, cursor: str | None = None, limit: int = 50, kind: Literal["root_generation"] | None = None, order: Literal["admitted_desc"] | None = None) -> tuple[list[Task], str | None]:
+    def list_project_tasks(self, project_id: str, *, cursor: str | None = None, limit: int = 50, kind: Literal["root_generation"] | None = None, order: Literal["admitted_desc"] | None = None, expected_authority: Mapping[str, str] | None = None) -> tuple[list[Task], str | None]:
         query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "")
         if kind is not None: query += f"&kind={_path_part(kind)}"
         if order is not None: query += f"&order={_path_part(order)}"
+        query += f"&{_authority_query(expected_authority)}"
         value = self._json(self._request("GET", f"/v1/projects/{_path_part(project_id)}/tasks" + query)[2])
         items, next_cursor = self._page(value)
         return [Task.from_json(item) for item in items], next_cursor
@@ -1573,22 +1573,22 @@ class WorkspaceClient:
         return list(items), next_cursor
 
 
-    def list_events(self, *, cursor: str | None = None, limit: int = 50, aggregate_id: str | None = None, from_: str | None = None) -> tuple[list[Event], str | None]:
-        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "") + (f"&aggregate_id={_path_part(aggregate_id)}" if aggregate_id else "") + (f"&from={_path_part(from_)}" if from_ else "")
+    def list_events(self, *, cursor: str | None = None, limit: int = 50, aggregate_id: str | None = None, from_: str | None = None, expected_authority: Mapping[str, str] | None = None) -> tuple[list[Event], str | None]:
+        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "") + (f"&aggregate_id={_path_part(aggregate_id)}" if aggregate_id else "") + (f"&from={_path_part(from_)}" if from_ else "") + f"&{_authority_query(expected_authority)}"
         _, _, body = self._request("GET", "/v1/events" + query)
         value = self._json(body)
         items, next_cursor = self._page(value)
         return [Event.from_json(item) for item in items], next_cursor
 
-    def list_run_events(self, run_id: str, *, cursor: str | None = None, limit: int = 50) -> tuple[list[Event], str | None]:
-        query = (f"?limit={int(limit)}" if cursor or int(limit) != 50 else "") + (f"&cursor={_path_part(cursor)}" if cursor else "")
+    def list_run_events(self, run_id: str, *, cursor: str | None = None, limit: int = 50, expected_authority: Mapping[str, str] | None = None) -> tuple[list[Event], str | None]:
+        query = "?" + (f"limit={int(limit)}&" if cursor or int(limit) != 50 else "") + (f"cursor={_path_part(cursor)}&" if cursor else "") + _authority_query(expected_authority)
         value = self._json(self._request("GET", f"/v1/runs/{_path_part(run_id)}/events" + query)[2])
         items, next_cursor = self._page(value)
         return [Event.from_json(item) for item in items], next_cursor
 
     def list_generations(self, project_id: str, *, cursor: str | None = None, limit: int = 50, kind: str | None = None, model: str | None = None, target: str | None = None, tag: str | None = None,
                          expected_authority: Mapping[str, str] | None = None) -> tuple[list[Generation], str | None]:
-        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "") + (f"&expected_authority={_path_part(json.dumps(dict(expected_authority), separators=(',', ':'), sort_keys=True))}" if expected_authority is not None else "")
+        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "") + f"&{_authority_query(expected_authority)}"
         for name, value in (("kind", kind), ("model", model), ("target", target), ("tag", tag)):
             if value is not None:
                 query += f"&{name}={_path_part(value)}"
@@ -1606,7 +1606,7 @@ class WorkspaceClient:
 
     def list_variants(self, generation_id: str, *, cursor: str | None = None, limit: int = 50,
                       expected_authority: Mapping[str, str] | None = None) -> tuple[list[GenerationVariant], str | None]:
-        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "") + (f"&expected_authority={_path_part(json.dumps(dict(expected_authority), separators=(',', ':'), sort_keys=True))}" if expected_authority is not None else "")
+        query = f"?limit={int(limit)}" + (f"&cursor={_path_part(cursor)}" if cursor else "") + f"&{_authority_query(expected_authority)}"
         value = self._json(self._request("GET", f"/v1/generations/{_path_part(generation_id)}/variants" + query)[2])
         items, next_cursor = self._page(value)
         return [GenerationVariant.from_json(item) for item in items], next_cursor
@@ -1692,3 +1692,10 @@ class WorkspaceClient:
 def _path_part(value: str) -> str:
     from urllib.parse import quote
     return quote(str(value), safe="")
+
+
+def _authority_query(expected_authority):
+    """Encode the frozen authority a bound read requires; omission never becomes an ordinary read."""
+    if expected_authority is None:
+        raise ValueError("expected_authority is required for this read")
+    return "expected_authority=" + _path_part(json.dumps(dict(expected_authority), separators=(',', ':'), sort_keys=True))

@@ -164,9 +164,9 @@ def render_typescript_client() -> str:
             source = '\n'.join(generated if line.startswith(f'  async {method}(') else line for line in source.split('\n'))
         else:
             source = source.replace('  async admitTask(', generated + '\n  async admitTask(', 1)
-    generation_query_method = '  async listGenerations(projectId: string, cursor?: string, limit = 50, filters: { kind?: string; model?: string; target?: string; tag?: string } = {}, expectedAuthority?: AppStateAuthority): Promise<Page<Generation>> { const query = new URLSearchParams({ limit: String(limit) }); if (cursor) query.set("cursor", cursor); for (const name of ["kind", "model", "target", "tag"] as const) { const value = filters[name]; if (value !== undefined) query.set(name, value); } if (expectedAuthority !== undefined) query.set("expected_authority", JSON.stringify(expectedAuthority)); return this.page((await this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/generations?${query}`)).body) }'
+    generation_query_method = '  async listGenerations(projectId: string, cursor?: string, limit = 50, filters: { kind?: string; model?: string; target?: string; tag?: string } = {}, expectedAuthority?: AppStateAuthority): Promise<Page<Generation>> { const query = new URLSearchParams({ limit: String(limit) }); if (cursor) query.set("cursor", cursor); for (const name of ["kind", "model", "target", "tag"] as const) { const value = filters[name]; if (value !== undefined) query.set(name, value); } if (expectedAuthority === undefined) throw new Error("expected_authority is required for this read"); query.set("expected_authority", JSON.stringify(expectedAuthority)); return this.page((await this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/generations?${query}`)).body) }'
     source = '\n'.join(generation_query_method if line.startswith('  async listGenerations(') else line for line in source.split('\n'))
-    task_query_method = '  async listProjectTasks(projectId: string, cursor?: string, limit = 50, kind?: "root_generation", order?: "admitted_desc"): Promise<Page<Task>> { return this.page((await this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/tasks?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}${kind !== undefined ? `&kind=${encodeURIComponent(kind)}` : ""}${order !== undefined ? `&order=${encodeURIComponent(order)}` : ""}`)).body) }'
+    task_query_method = '  async listProjectTasks(projectId: string, cursor?: string, limit = 50, kind?: "root_generation", order?: "admitted_desc", expectedAuthority?: AppStateAuthority): Promise<Page<Task>> { return this.page((await this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/tasks?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}${kind !== undefined ? `&kind=${encodeURIComponent(kind)}` : ""}${order !== undefined ? `&order=${encodeURIComponent(order)}` : ""}&${this.authorityQuery(expectedAuthority)}`)).body) }'
     source = '\n'.join(task_query_method if line.startswith('  async listProjectTasks(') else line for line in source.split('\n'))
     abandon_types = ('export interface TaskAbandonRequest { expected_task_version: number; attempt_id: string; lease_id: string; fence: number; runtime_epoch: number; execution_binding: NonNullable<Task["execution_binding"]>; reason: string }\n'
         'export interface TaskAbandonResult { task_id: string; run_id: string; attempt_id: string; disposition: "lost"; reason: string; remote_stop_confirmed: false; billing_stop_confirmed: false; task: Task }')
@@ -297,8 +297,7 @@ def render_typescript_client() -> str:
     return v as unknown as AppStateResource;
   }
   async getUserAppState(key: string, expectedAuthority?: AppStateAuthority): Promise<AppStateResource> {
-    const query = expectedAuthority === undefined ? "" : "?expected_authority=" + encodeURIComponent(JSON.stringify(expectedAuthority));
-    return this.appStateResource(this.json((await this.request("GET", `/v1/app-state/user/${encodeURIComponent(key)}` + query)).body), key);
+    return this.appStateResource(this.json((await this.request("GET", `/v1/app-state/user/${encodeURIComponent(key)}?${this.authorityQuery(expectedAuthority)}`)).body), key);
   }
   async updateUserAppState(key: string, content: Record<string, unknown>, expectedVersion: number, idempotencyKey: string, expectedAuthority?: AppStateAuthority): Promise<AppStateResource> {
     if (key.startsWith("ext.") && expectedAuthority === undefined) throw new Error("expected_authority is required for extension app-state");
@@ -369,7 +368,7 @@ def validate_typescript_client(manifest_path: Path = MANIFEST) -> None:
     required_fragments = (
         "async listDocuments(projectId: string, cursor?: string, limit = 50, kind?: string, expectedAuthority?: AppStateAuthority)",
         "kind=${encodeURIComponent(kind)}",
-        'async listEvents(cursor?: string, limit = 50, aggregateId?: string, from?: "latest")',
+        'async listEvents(cursor?: string, limit = 50, aggregateId?: string, from?: "latest", expectedAuthority?: AppStateAuthority)',
         "from=${encodeURIComponent(from)}",
         "actual_target?: ExecutionTarget",
         "verification?: ExecutionBindingVerification",
