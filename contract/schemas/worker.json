@@ -503,7 +503,8 @@
         "provenance": { "type": "object" },
         "regeneration": { "$ref": "./managed-output.json#/properties/regeneration" },
         "coverage": { "$ref": "./managed-output.json#/properties/coverage" },
-         "duration_seconds": { "type": "number", "exclusiveMinimum": 0 }
+         "duration_seconds": { "type": "number", "exclusiveMinimum": 0 },
+        "retention_seconds": { "type": "integer", "exclusiveMinimum": 0, "maximum": 315360000 }
       },
       "allOf": [
         {

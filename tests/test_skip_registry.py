@@ -537,3 +537,38 @@ def test_an_entry_with_neither_a_job_nor_no_ci_is_rejected(monkeypatch) -> None:
         test_every_declared_job_exists_and_runs_a_test_of_the_entry()
     monkeypatch.setattr(_this, "SKIP_REGISTRY", {"bare": DeclaredSkip("bare", "os_name == 'nt'", "demo", (), no_ci="not supported")})
     test_every_declared_job_exists_and_runs_a_test_of_the_entry()
+
+
+def test_installed_host_spawn_is_automatic_and_blocking_on_all_three_os() -> None:
+    job = _jobs()["host-spawn"]
+    assert job.workflow == "ci.yml"
+    assert job.oses == {"linux": True, "macos": True, "windows": True}
+    assert job.triggers & AUTOMATIC_TRIGGERS
+    assert len(job.commands) == 2
+    expected_paths = [
+        ["tests/test_host_only_spawn.py", "tests/test_installed_pack_custody_spawn.py"],
+        ["tests/test_installed_pack_custody_spawn.py"],
+    ]
+    for command, paths in zip(job.commands, expected_paths):
+        assert command.marker_expression == ""
+        assert command.keyword_expression is None
+        assert command.paths == paths
+        assert command.blocking == job.oses
+    # The generic workflow parser records commands for the job, not step-level OS
+    # conditions. Pin the actual per-OS selection directly for the split in 38-10.
+    workflow = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+    steps = [step for step in workflow["jobs"]["host-spawn"]["steps"]
+             if _pytest_commands(step.get("run", ""))]
+    assert [(step.get("if"), step["run"]) for step in steps] == [
+        ("runner.os != 'Windows'",
+         'python -m pytest -q -rA -m "" tests/test_host_only_spawn.py tests/test_installed_pack_custody_spawn.py'),
+        ("runner.os == 'Windows'",
+         'python -m pytest -q -rA -m "" tests/test_installed_pack_custody_spawn.py::test_core_hivemind_custody_requires_the_measured_installed_root'),
+    ]
+    assert "installed-pair-source-closure" not in lanes.DECLARED_XFAILS
+    for path in expected_paths[0]:
+        tree = ast.parse((REPO / path).read_text())
+        tests = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")]
+        assert tests
+        for node in tests:
+            assert {ast.unparse(decorator) for decorator in node.decorator_list} == {"pytest.mark.host_spawn"}

@@ -46,10 +46,28 @@ class Channel:
 
 @pytest.fixture
 def native_peer(monkeypatch):
+    # Portable transport tests inject native handle operations explicitly. The
+    # production provider never falls back to these PID-based fixture readers.
+    handles = {}
+    sequence = iter(range(10000, 20000))
+    def opened(pid):
+        handle = next(sequence)
+        handles[handle] = pid
+        return handle, windows._ACTION_ACCESS
+    def duplicate(handle, *, access=None):
+        return opened(handles[handle])[0]
+    monkeypatch.setattr(windows, "_open_process", opened)
+    monkeypatch.setattr(windows, "_duplicate_process", duplicate)
+    monkeypatch.setattr(windows, "_close_process", lambda handle: handles.pop(handle))
+    monkeypatch.setattr(windows, "_handle_identity", lambda handle: windows.identity(platform.process_identity(handles[handle])))
     monkeypatch.setattr(windows, "tcp_peer_pid", lambda channel: PEER["pid"])
     monkeypatch.setattr(platform, "process_identity", lambda pid: dict(PEER))
     monkeypatch.setattr(platform, "current_user", lambda: PEER["uid"])
-    return dict(PEER)
+    yield dict(PEER)
+    for peer, _ in list(windows._pins.values()):
+        if peer._handle in handles:
+            peer.close()
+    assert not handles
 
 
 @pytest.mark.parametrize("field,value", [("pid", 53), ("uid", 18), ("birth_id", "windows-creation:999")])
@@ -216,7 +234,7 @@ def test_windows_worker_authentication_retries_without_resetting_bootstrap_ack_b
     assert child.data == b""
 
 
-def _mock_windows_role_broker(monkeypatch, *, failure="token", capture_error=None):
+def _mock_windows_role_broker(monkeypatch, *, failure="token", capture_error=None, provider="mock"):
     """Simulate retained Windows authority while exercising the real dispatcher/broker."""
     from astrid_runtime import custody_broker as custody
     parent = {**PEER, "pid": 99}
@@ -226,8 +244,10 @@ def _mock_windows_role_broker(monkeypatch, *, failure="token", capture_error=Non
     })
     monkeypatch.setattr(custody, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(process_binding, "_platform", lambda: "win32")
-    token = {"pid": PEER["pid"], "uid": PEER["uid"], "pidversion": 123456789,
-             "sha256": "token-digest", "words": [1] * 8}
+    native_retain_peer = windows.retain_peer
+    token = (windows._identity_token(PEER) if provider == "windows" else
+             {"pid": PEER["pid"], "uid": PEER["uid"], "pidversion": 123456789,
+              "sha256": "token-digest", "words": [1] * 8})
     monkeypatch.setattr(custody, "_peer_token", lambda channel: pytest.fail("token-only peer fallback"))
     frame = {"version": custody.PROTOCOL_VERSION, "command": "register_pre_exec",
              "run_id": "run", "role": "relay", "pid": PEER["pid"],
@@ -257,7 +277,7 @@ def _mock_windows_role_broker(monkeypatch, *, failure="token", capture_error=Non
             self.closed = True
 
     peer = RetainedPeer()
-    events, captures, cleanup = [], [], []
+    events, captures, cleanup, provider_calls = [], [], [], []
     # Use the actual weakrefable broker type, with the constructor's initial
     # authority state, without opening a native listener or starting a thread.
     broker = custody.RoleBoundCustodyBroker.__new__(custody.RoleBoundCustodyBroker)
@@ -282,20 +302,53 @@ def _mock_windows_role_broker(monkeypatch, *, failure="token", capture_error=Non
         assert expected is None
         assert windows.verify_peer(channel) == peer.identity
         captures.append(channel)
+        if provider == "mock":
+            if capture_error is not None:
+                raise capture_error
+            return peer
+        # Keep #132's real provider exercise alongside Round D's explicit
+        # retained-peer double. Only kernel operations are injected by
+        # native_peer; the dispatcher and Windows capture/duplicate stay real.
+        provider_calls.append("retain_peer")
         if capture_error is not None:
-            raise capture_error
-        return peer
+            def refuse_duplicate(handle, *, access=None):
+                provider_calls.append("duplicate")
+                raise capture_error
+            with monkeypatch.context() as native:
+                native.setattr(windows, "_duplicate_process", refuse_duplicate)
+                return native_retain_peer(channel, expected=expected)
+        retained = native_retain_peer(channel, expected=expected)
+        retained.verifications = []
+        retained.closed = False
+        retained.close_calls = 0
+        original_verify, original_close = retained.verify, retained.close
 
-    # This provider hook is explicitly mocked; it does not qualify native Windows.
-    monkeypatch.setattr(windows, "retain_peer", retain_peer, raising=False)
-    return SimpleNamespace(broker=broker, selected=selected, rogue=rogue, child=child,
-                           peer=peer, token=token, events=events, captures=captures, cleanup=cleanup)
+        def verify(expected=None):
+            retained.verifications.append(None if expected is None else windows.identity(expected))
+            return original_verify(expected)
+
+        def close():
+            retained.close_calls += 1
+            original_close()
+            retained.closed = retained._handle is None
+
+        monkeypatch.setattr(retained, "verify", verify)
+        monkeypatch.setattr(retained, "close", close)
+        case.peer = retained
+        return retained
+
+    # Both variants are portable fixtures, never native Windows qualification.
+    monkeypatch.setattr(windows, "retain_peer", retain_peer)
+    case = SimpleNamespace(broker=broker, selected=selected, rogue=rogue, child=child,
+                           peer=peer, token=token, events=events, captures=captures, cleanup=cleanup,
+                           provider_calls=provider_calls)
+    return case
 
 
-@pytest.mark.parametrize("failure", ["token", "lineage"])
-def test_windows_role_broker_rejects_rogue_then_seals_real_child(native_peer, monkeypatch, failure):
+def _assert_rogue_is_rejected_then_child_sealed(native_peer, monkeypatch, *, provider, failure):
+    """The broker refuses the rogue connection, then seals the real child under retained authority."""
     from astrid_runtime import custody_broker as custody
-    case = _mock_windows_role_broker(monkeypatch, failure=failure)
+    case = _mock_windows_role_broker(monkeypatch, failure=failure, provider=provider)
     broker, events, selected, rogue, child = case.broker, case.events, case.selected, case.rogue, case.child
     try:
         custody.RoleBoundCustodyBroker._serve(broker)
@@ -308,6 +361,12 @@ def test_windows_role_broker_rejects_rogue_then_seals_real_child(native_peer, mo
         assert broker._native_peer is case.peer and broker._post_exec_authority_validated
         assert case.peer.verifications == [None, PEER, PEER]
         assert broker._close_native_peer.alive and not case.peer.closed
+        if provider == "windows":
+            assert isinstance(case.peer, windows.PeerHandle)
+            pin = windows._pins[child][0]
+            assert case.peer._handle != pin._handle
+            windows._close_channel_pin(child)
+            assert pin._handle is None
         assert case.peer.verify(selected) == case.token  # Authority outlives the closed channel.
     finally:
         broker.close()
@@ -316,6 +375,15 @@ def test_windows_role_broker_rejects_rogue_then_seals_real_child(native_peer, mo
     assert case.cleanup == ["unlink", "rmdir", "scope", "actor"]
     broker.close()
     assert case.peer.close_calls == 1
+
+
+# One axis with explicit ids: "token" and "lineage" are the ids the landing branch's base run
+# reports, so the CI comparison still sees them; the Windows-provider cases keep their own ids.
+@pytest.mark.parametrize("failure,provider",
+                         [("token", "mock"), ("lineage", "mock"), ("token", "windows"), ("lineage", "windows")],
+                         ids=["token", "lineage", "token-windows", "lineage-windows"])
+def test_windows_role_broker_rejects_rogue_then_seals_real_child(native_peer, monkeypatch, failure, provider):
+    _assert_rogue_is_rejected_then_child_sealed(native_peer, monkeypatch, provider=provider, failure=failure)
 
 
 def test_windows_role_broker_capture_refusal_closes_admission(native_peer, monkeypatch):
@@ -363,6 +431,67 @@ def test_windows_role_broker_retained_identity_mismatch_closes_admission(native_
     finally:
         broker.close()
     assert case.peer.close_calls == 1 and case.cleanup[-1] == "actor"
+
+
+@pytest.mark.parametrize("failure", ["token", "lineage"])
+def test_windows_role_broker_windows_provider_capture_refusal_closes_admission(native_peer, monkeypatch, failure):
+    refusal = windows.WindowsBindingError("injected Windows duplicate capture denied")
+    case = _mock_windows_role_broker(monkeypatch, provider="windows", failure=failure, capture_error=refusal)
+    broker = case.broker
+    try:
+        broker._serve()
+        assert isinstance(broker.error, process_binding.ProcessBindingError)
+        assert broker.error.__cause__ is refusal
+        assert case.provider_calls == ["retain_peer", "duplicate"]
+        assert broker.state == "accepting" and case.events == []
+        assert broker.registration is None and broker.ack is None
+        assert case.captures == [case.child]
+        assert broker._native_peer is None and broker._close_native_peer is None
+        assert not broker._post_exec_authority_validated
+        assert case.peer.verifications == [] and case.peer.close_calls == 0
+        assert case.child.sent == b"\x01"  # Transport ACK only; capture never admitted registration.
+        assert case.rogue.closed and not case.rogue.sent and case.child.closed and broker._ready.is_set()
+        assert broker.listener.used and broker.listener.socket.closed
+        assert case.cleanup == ["unlink", "rmdir", "scope"]
+    finally:
+        broker.close()
+        # Channel is a portable fixture; release its original authentication
+        # pin explicitly, as the native BoundSocket close does on Windows.
+        windows._close_channel_pin(case.child)
+    assert case.cleanup[-1] == "actor"
+    assert windows._pins[case.child][0]._handle is None
+
+
+@pytest.mark.parametrize("field,value", [("pid", 53), ("uid", 18), ("birth_id", "windows-creation:999")])
+def test_windows_role_broker_windows_provider_identity_mismatch_closes_admission(native_peer, monkeypatch, field, value):
+    from astrid_runtime import custody_broker as custody
+    case = _mock_windows_role_broker(monkeypatch, provider="windows")
+    broker = case.broker
+    changed = {**case.selected, field: value}
+    broker.identity_provider = lambda pid: dict(changed)
+    try:
+        broker._serve()
+        assert isinstance(broker.error, custody.CustodyError)
+        assert isinstance(broker.error.__cause__, windows.WindowsBindingError)
+        assert str(broker.error) == "Windows retained process differs from expected incarnation"
+        assert case.provider_calls == ["retain_peer"]
+        assert isinstance(case.peer, windows.PeerHandle) and broker._native_peer is case.peer
+        assert broker.state == "accepting" and case.events == []
+        assert broker.registration is None and broker.ack is None
+        assert case.captures == [case.child]
+        assert case.peer.verifications == [None, windows.identity(changed)]
+        assert case.peer.closed and case.peer.close_calls == 1 and case.peer._handle is None
+        assert case.peer._close_state == "closed"
+        assert not broker._close_native_peer.alive and not broker._post_exec_authority_validated
+        assert case.child.sent == b"\x01"
+        assert case.rogue.closed and not case.rogue.sent and case.child.closed and broker._ready.is_set()
+        assert broker.listener.used and broker.listener.socket.closed
+        assert case.cleanup == ["unlink", "rmdir", "scope"]
+    finally:
+        broker.close()
+        windows._close_channel_pin(case.child)
+    assert case.peer.close_calls == 1 and case.cleanup[-1] == "actor"
+    assert windows._pins[case.child][0]._handle is None
 
 
 class SharedSocket:
@@ -459,14 +588,19 @@ def test_one_venv_locator_preserves_lexical_environment(monkeypatch, tmp_path, s
     assert platform.venv_python(tmp_path) == tmp_path / suffix
 
 
-def test_windows_creation_token_roundtrip_and_safe_signal(monkeypatch):
-    monkeypatch.setattr(platform, "process_identity", lambda pid: PEER)
+def test_windows_creation_token_roundtrip_and_safe_signal(native_peer, monkeypatch):
     token = platform.handoff_token(PEER["pid"])
     assert platform.handoff_token_details(token["words"]) == {key: token[key] for key in ("pid", "uid", "pidversion", "sha256")}
+    monkeypatch.setattr(platform, "signal_process", lambda *args: pytest.fail("token must not reopen a PID"))
+    with pytest.raises(windows.WindowsBindingError, match="requires retained native authority"):
+        platform.handoff_signal_token(token["words"], platform.TERM)
+    channel = Channel()
+    windows.pin_peer(channel, native_peer)
     seen = []
-    monkeypatch.setattr(platform, "signal_process", lambda expected, signum: seen.append((expected, signum)))
-    platform.handoff_signal_token(token["words"], platform.TERM)
-    assert seen == [(PEER, platform.TERM)]
+    monkeypatch.setattr(windows, "_terminate_process", seen.append)
+    with windows.retain_peer(channel) as retained:
+        platform.handoff_signal_token(token["words"], platform.TERM, authority=retained)
+        assert seen == [retained._handle]
 
 
 WINDOWS_CHILD = r'''
@@ -672,8 +806,19 @@ def test_windows_no_site_bootstrap_authenticates_then_enters_network_site_and_ch
         return authenticated
     monkeypatch.setattr(windows, "connect", connect)
     monkeypatch.setattr(windows, "verify_peer", lambda channel: events.append("verify-owner") or PEER)
-    monkeypatch.setattr(windows, "pin_peer", lambda channel, owner: events.append(("adopt-owner", owner)) or owner)
+    retained = SimpleNamespace(close=lambda: events.append("owner-handle-close"))
+    def retain(channel, *, expected):
+        assert channel is authenticated and expected == PEER
+        events.append("retain-owner")
+        return retained
+    def pin(channel, owner, *, authority):
+        assert authority is retained
+        events.append(("adopt-owner", owner))
+        return owner
+    monkeypatch.setattr(windows, "retain_peer", retain)
+    monkeypatch.setattr(windows, "pin_peer", pin)
     monkeypatch.setattr(windows, "_inherited_owner", None)
+    monkeypatch.setattr(windows, "_inherited_peer", None)
     monkeypatch.setattr(windows, "_inherited_sockets", {})
     monkeypatch.setattr(sys, "argv", [])
     monkeypatch.setattr(sys, "flags", SimpleNamespace(utf8_mode=1))
@@ -708,9 +853,9 @@ def test_windows_no_site_bootstrap_authenticates_then_enters_network_site_and_ch
         monkeypatch.setenv("ASTRID_RUNTIME_WORKER_BOOTSTRAP", kwargs["env"]["ASTRID_RUNTIME_WORKER_BOOTSTRAP"])
         events.clear()
         windows.run_worker()
-        assert events == ["authenticate", "verify-owner", ("bootstrap-ack", b"\x02"), "bootstrap-close",
+        assert events == ["authenticate", "verify-owner", "retain-owner", ("bootstrap-ack", b"\x02"), "bootstrap-close",
                           ("inherit", 101, False), "network", "site", "worker", ("adopt-owner", PEER),
-                          ("worker-send", b"ready")]
+                          "owner-handle-close", ("worker-send", b"ready")]
         assert "unadmitted-import-root" not in sys.path
     finally:
         launch.close()
@@ -889,7 +1034,7 @@ def test_windows_role_broker_seals_the_same_child_creation_identity(tmp_path):
     target = [sys.executable, "-I", "-c",
         "import socket,sys; s=socket.socket(fileno=int(sys.argv[1])); s.sendall(b'ready'); assert s.recv(1)==b'x'", str(inherited.fileno())]
     environment = {**os.environ, **broker.child_environment(target, start_new_session=True)}
-    process = rogue = None
+    process = rogue = actor = None
     try:
         port = json.loads(broker.listener.endpoint)["port"]
         rogue = socket.create_connection(("127.0.0.1", port), timeout=10)
@@ -906,6 +1051,8 @@ def test_windows_role_broker_seals_the_same_child_creation_identity(tmp_path):
         control.sendall(b"x")
         assert process.wait(timeout=15) == 0
     finally:
+        if actor is not None:
+            actor.close()
         if rogue is not None:
             rogue.close()
         control.close(); inherited.close()
@@ -916,6 +1063,7 @@ def test_windows_role_broker_seals_the_same_child_creation_identity(tmp_path):
                 if process.poll() is None: platform.stop_tree(process, grace=1)
             finally:
                 process._runtime_job.close()
+        broker.close()
 
 
 def test_windows_peer_token_brackets_creation_time_observation(monkeypatch):
@@ -923,14 +1071,14 @@ def test_windows_peer_token_brackets_creation_time_observation(monkeypatch):
     def verify(channel):
         observations.append("verify")
         return PEER
-    def token(pid):
-        observations.append("token")
-        return {"uid": PEER["uid"], "pidversion": 123456789}
     monkeypatch.setattr(windows, "verify_peer", verify)
-    monkeypatch.setattr(platform, "handoff_token", token)
-    assert windows.peer_token(Channel())["pidversion"] == 123456789
-    assert observations == ["verify", "token", "verify"]
-    monkeypatch.setattr(platform, "handoff_token", lambda pid: {"uid": PEER["uid"], "pidversion": 999})
+    monkeypatch.setattr(platform, "handoff_token", lambda pid: pytest.fail("retained peer token must not reopen PID"))
+    token = windows.peer_token(Channel())
+    assert token["pidversion"] == 123456789 and token["pid"] == PEER["pid"] and token["uid"] == PEER["uid"]
+    assert observations == ["verify"]
+    def changed(channel):
+        raise ConflictError("peer incarnation changed")
+    monkeypatch.setattr(windows, "verify_peer", changed)
     with pytest.raises(ConflictError, match="incarnation changed"):
         windows.peer_token(Channel())
 

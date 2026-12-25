@@ -344,6 +344,22 @@ def test_restore_route_enforces_one_megabyte_limit_before_read():
         handler._route()
 
 
+def test_body_too_large_is_a_structured_413_with_limit():
+    handler = make_handler(
+        SimpleNamespace(), b"",
+        path=f"/v1/projects/{PROJECT}/timelines/{TIMELINE}/composition-revisions/revision-1/restore",
+        headers={"Content-Length": str(1024 * 1024 + 7)},
+    )
+    with pytest.raises(BodyTooLargeError) as caught:
+        handler._content_length(1024 * 1024)
+    assert caught.value.status == 413
+    assert caught.value.as_dict() == {
+        "code": "payload_too_large",
+        "message": "request body exceeds 1048576 byte limit",
+        "details": {"limit_bytes": 1048576, "size_bytes": 1048583},
+    }
+
+
 def test_restore_dispatch_runs_without_store_mutex_or_response_lock():
     class ExplodingMutex:
         def __enter__(self):

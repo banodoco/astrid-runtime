@@ -9,7 +9,8 @@ import pytest
 import test_timeline_commit_authentication as auth
 from test_timeline_commit_port import commit
 
-from runtime_protocol.errors import ProtocolError
+from runtime_protocol.errors import ForbiddenError, ProtocolError, RuntimeErrorBase, ValidationError
+from runtime_protocol.timeline_commit import CommitRejected
 from runtime_protocol.util import canonical_json
 
 service = auth.service
@@ -219,6 +220,58 @@ def test_public_authorization_refusal_discards_successful_replay(service, monkey
     assert not commits._replay_memo
     assert read(service, commits, publication) == expected
     assert list(calls.values()) == [2]
+
+
+def test_refused_commit_keeps_warm_replay(service, monkeypatch):
+    # Issue 846: a refused commit must not discard verified replay proofs.
+    # The next read re-fences the memo against the store version, so a
+    # refusal that wrote nothing keeps the warm path warm.
+    commits, publication, calls = accepted(service, monkeypatch)
+    expected = read(service, commits, publication)
+    assert commits._replay_memo
+    generation = commits._replay_generation
+    assert list(calls.values()) == [1]
+
+    def assert_warm():
+        assert commits._replay_generation == generation
+        assert commits._replay_memo
+        assert read(service, commits, publication) == expected
+        assert list(calls.values()) == [1]
+
+    mismatch = auth.body(service)
+    mismatch["project_id"] = "someone-else"
+    with pytest.raises(ValidationError):
+        commit(service, mismatch, key="refused-validation-846")
+    assert_warm()
+
+    def refuse():
+        raise ForbiddenError("authority changed")
+
+    with pytest.raises(ForbiddenError):
+        commit(service, auth.body(service), key="refused-authorize-846", authorize=refuse)
+    assert_warm()
+
+    failure = {"http_status": 409, "code": "conflict", "message": "edit refused",
+               "details": {"status": "refused", "reason": "edit_refused",
+                           "base": None, "current": None, "conflicts": []}}
+
+    def reject_outcome(context, port):
+        raise CommitRejected(failure)
+
+    service.test_provider.action = reject_outcome
+    with pytest.raises(RuntimeErrorBase) as caught:
+        commit(service, auth.body(service), key="refused-provider-raise-846")
+    assert caught.value.details["reason"] == "edit_refused"
+    assert_warm()
+
+    def refused_outcome(context, port):
+        return failure
+
+    service.test_provider.action = refused_outcome
+    with pytest.raises(RuntimeErrorBase) as caught:
+        commit(service, auth.body(service), key="refused-provider-outcome-846")
+    assert caught.value.details["reason"] == "edit_refused"
+    assert_warm()
 
 
 def test_retained_rehashed_step_forgery_refuses_with_warm_memo(service, monkeypatch):

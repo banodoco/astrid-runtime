@@ -149,7 +149,7 @@ def render_typescript_client() -> str:
     """Render contract response guards and resource operations into the TS client."""
     source = _regular(TYPESCRIPT_CLIENT_OUTPUT, "TypeScript client").decode("utf-8")
     clip_types = (
-        'export interface ClipRenderRequest { project: string; revision: string; clip: string }\n'
+        'export interface ClipRenderRequest { project: string; revision: string; clip: string; quality?: "full" | "preview" }\n'
         'export interface ClipRenderResult { project_id: string; timeline_id: string; revision_id: string; clip: string; phase: "check" | "copy" | "complete"; task: Task; copy: { task_id: string; attempt_id: string; current: boolean; render_identity: string; outputs: { clip_copy: ManagedOutput; contact_sheet: ManagedOutput } } | null }'
     )
     for declaration in clip_types.splitlines():
