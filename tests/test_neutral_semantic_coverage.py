@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from astrid_runtime_client import ApiError, WorkspaceClient
-from http_helpers import Api
+from http_helpers import Api, client_receiving_authority
 from runtime_protocol.daemon import RuntimeDaemon
 from runtime_protocol.store import RealmStore
 
@@ -31,7 +31,7 @@ def test_project_idempotency_mismatch_has_no_second_project(tmp_path):
         with pytest.raises(ApiError) as mismatch:
             client.create_project("Changed", slug="authoritative", idempotency_key="project")
         assert mismatch.value.status == 409
-        projects, cursor = client.list_projects()
+        projects, cursor = client.list_projects(expected_authority=client_receiving_authority(client))
         assert cursor is None
         assert [(project.slug, project.name) for project in projects] == [("authoritative", "Authoritative")]
         assert client.get_project(first.project_id).version == 1
@@ -83,7 +83,7 @@ def test_concurrent_task_replay_fans_in_to_one_runtime_admission(tmp_path):
         with ThreadPoolExecutor(max_workers=6) as pool:
             results = list(pool.map(admit, range(6)))
         assert {(item.task_id, item.run_id) for item in results} == {(results[0].task_id, results[0].run_id)}
-        tasks, cursor = client.list_project_tasks(project.project_id)
+        tasks, cursor = client.list_project_tasks(project.project_id, expected_authority=client_receiving_authority(client))
         runs, run_cursor = client.list_project_runs(project.project_id)
         assert cursor is None and run_cursor is None
         assert [item.task_id for item in tasks] == [results[0].task_id]

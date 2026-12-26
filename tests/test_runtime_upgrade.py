@@ -47,6 +47,7 @@ def _walk_back_to_v27(connection):
         connection.execute(f"ALTER TABLE {table} DROP COLUMN spec_digest")
     connection.execute("DROP TABLE task_specs")
     connection.execute("UPDATE runtime_schema SET version=27 WHERE id=1")
+    connection.execute("DROP TABLE project_document_owners")
     connection.commit()
 
 
@@ -311,6 +312,9 @@ def _canonical_fixture(root, version):
         if version == 24:
             for column in ("thumbnail_object_id", "thumbnail_source_object_id", "thumbnail_recipe_version", "viewed_at"):
                 connection.execute(f"ALTER TABLE generation_variants DROP COLUMN {column}")
+        if version < 33:
+            # Historical manifest targets predate the v33 owner relation.
+            connection.execute("DROP TABLE IF EXISTS project_document_owners")
         connection.execute("UPDATE runtime_schema SET version=? WHERE id=1", (version,))
         connection.commit()
     finally:

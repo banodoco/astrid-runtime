@@ -83,7 +83,10 @@ def test_identity_header_cannot_bypass_other_routes_or_mutation_guard(tmp_path, 
 
     def request():
         try:
-            results.append(Api(daemon.endpoint, daemon.token).request(method, path, body, headers={
+            api = Api(daemon.endpoint, daemon.token)
+            # The project listing is a bound enumeration read: it carries the
+            # actor's frozen receiving authority like every other caller.
+            results.append(api.request(method, api.bound(path) if (method, path) == ("GET", "/v1/projects") else path, body, headers={
                 "X-Astrid-Owner-Identity": marker, "Idempotency-Key": "guarded-request",
             }))
         except Exception as error:
