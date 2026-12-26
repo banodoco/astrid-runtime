@@ -5,6 +5,8 @@ import { ApiError, CONTRACT_VERSION, WorkspaceClient } from "@astrid/runtime-cli
 
 const json = (value) => new TextEncoder().encode(JSON.stringify(value));
 
+const AUTHORITY = { actor_id: "actor-1", realm_id: "realm-1", runtime_instance_id: "instance-1", runtime_session_id: "session-1" };
+
 test("generated TypeScript task query preserves default URL and forwards scoped generation query", async () => {
   const paths = [];
   const transport = async (method, path) => {
@@ -13,10 +15,10 @@ test("generated TypeScript task query preserves default URL and forwards scoped 
     return { status: 200, headers: {}, body: json({ items: [], next_cursor: null }) };
   };
   const client = new WorkspaceClient("http://runtime", undefined, transport);
-  assert.deepEqual(await client.listProjectTasks("p /"), { items: [], next_cursor: null });
-  await client.listProjectTasks("p /", "signed/cursor", 1, "root_generation", "admitted_desc");
-  assert.deepEqual(paths, ["/v1/projects/p%20%2F/tasks?limit=50",
-    "/v1/projects/p%20%2F/tasks?limit=1&cursor=signed%2Fcursor&kind=root_generation&order=admitted_desc"]);
+  assert.deepEqual(await client.listProjectTasks("p /", undefined, 50, undefined, undefined, AUTHORITY), { items: [], next_cursor: null });
+  await client.listProjectTasks("p /", "signed/cursor", 1, "root_generation", "admitted_desc", AUTHORITY);
+  assert.deepEqual(paths, ["/v1/projects/p%20%2F/tasks?limit=50&expected_authority=%7B%22actor_id%22%3A%22actor-1%22%2C%22realm_id%22%3A%22realm-1%22%2C%22runtime_instance_id%22%3A%22instance-1%22%2C%22runtime_session_id%22%3A%22session-1%22%7D",
+    "/v1/projects/p%20%2F/tasks?limit=1&cursor=signed%2Fcursor&kind=root_generation&order=admitted_desc&expected_authority=%7B%22actor_id%22%3A%22actor-1%22%2C%22realm_id%22%3A%22realm-1%22%2C%22runtime_instance_id%22%3A%22instance-1%22%2C%22runtime_session_id%22%3A%22session-1%22%7D"]);
 });
 
 test("public commit client preserves v2 requests, receipts, previews and historical rebased replies", async () => {
@@ -205,10 +207,10 @@ test("generated TypeScript client preserves the EventPage boundary", async () =>
   const event = { event_id: "1", sequence: 1, cursor: "1", event_type: "task.admitted", aggregate_type: "run", aggregate_id: "run-1", payload: {}, occurred_at: "2026-01-01T00:00:00Z" };
   const transport = async (method, path) => {
     assert.equal(method, "GET");
-    assert.equal(path, "/v1/runs/run-1/events");
+    assert.equal(path, "/v1/runs/run-1/events?expected_authority=%7B%22actor_id%22%3A%22actor-1%22%2C%22realm_id%22%3A%22realm-1%22%2C%22runtime_instance_id%22%3A%22instance-1%22%2C%22runtime_session_id%22%3A%22session-1%22%7D");
     return { status: 200, headers: {}, body: json({ items: [event], next_cursor: null }) };
   };
-  const page = await new WorkspaceClient("http://runtime", undefined, transport).listRunEvents("run-1");
+  const page = await new WorkspaceClient("http://runtime", undefined, transport).listRunEvents("run-1", undefined, 50, AUTHORITY);
   assert.deepEqual(page, { items: [event], next_cursor: null });
 });
 

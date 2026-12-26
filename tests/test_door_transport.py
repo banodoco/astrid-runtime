@@ -17,6 +17,7 @@ import urllib.parse
 
 import pytest
 
+from http_helpers import receiving_authority
 from tests.door_helpers import HOSTED, start_door_world
 
 API_RUNTIME = "/api/runtime"
@@ -400,7 +401,14 @@ def test_object_reads_range_head_and_caching(tmp_path):
         assert int(reply.headers["content-length"]) == size
         assert reply.body == b""
 
-        reply = world.call(f"{API_RUNTIME}/v1/projects")
+        # An enumeration read carries the frozen receiving authority of the provisioned
+        # product actor: the handshake actor/realm plus the health instance and boot session.
+        health = world.call(f"{API_RUNTIME}/v1/health").json()
+        handshake = world.call(f"{API_RUNTIME}/v1/handshake", "POST", body=json.dumps({
+            "protocol": health["protocol"], "client_name": "door-transport", "client_version": "1", "requested_scopes": [],
+        }).encode(), headers={"Content-Type": "application/json"}).json()
+        reply = world.call(f"{API_RUNTIME}/v1/projects?" + urllib.parse.urlencode({
+            "expected_authority": json.dumps(receiving_authority(health, handshake))}))
         assert reply.status == 200
         assert reply.headers["cache-control"] == "no-store"
     finally:

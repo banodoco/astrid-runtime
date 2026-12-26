@@ -209,7 +209,7 @@ def test_layer_has_separate_manifest_and_u33_fingerprint_is_unchanged():
 
     connection = database("U33")
     before = canonical_manifest(connection)
-    assert before["fingerprint"] == "6ed4d1f145aa5fd8d9691b8b7d072f4e176ad857d4dda586f72b4a64c0e09ff3"
+    assert before["fingerprint"] == "44b8048f8eb4e71707aa64bafc4f01d28636737bfa672369b1f35dfb69081a7d"
     assert history_guard_manifest(connection)["version"] == 0
     assert install_history_guards(connection)
     assert not install_history_guards(connection)

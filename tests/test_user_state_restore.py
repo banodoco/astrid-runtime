@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 from contextlib import closing
 
 import pytest
 
+from astrid_runtime_client import WorkspaceClient
+from runtime_protocol.daemon import RuntimeDaemon
 from runtime_protocol.errors import ConflictError
 from runtime_protocol.service import RuntimeService
 from runtime_protocol.store import RealmStore
@@ -47,7 +50,7 @@ def snapshot(service):
             )
         ],
         "documents": {
-            document_id: service.get_document(project_id, document_id)
+            document_id: service.get_document(project_id, document_id, identity=ALICE)
             for document_id in DOCUMENTS
         },
         "grants": service.list_grants(identity=ALICE),
@@ -55,19 +58,42 @@ def snapshot(service):
     }
 
 
-def seed_state(value):
+def disposable_listener(tmp_path):
+    root = tmp_path / "realm"
+    RealmStore.initialize(root).close()
+    return RuntimeDaemon(root, support_root=tmp_path / "support")
+
+
+def seed_state(value, daemon):
     project = value.create_project({"slug": "demo", "name": "Demo"})
     first = value.update_app_state("agent.choices", FIRST_CHOICES, 0, "alice-first", identity=ALICE)
     value.update_app_state("agent.choices", SECOND_CHOICES, 1, "alice-second", identity=ALICE)
+    alice, _ = daemon.credentials.provision("alice", ["handshake", "projects:read", "projects:write"])
+    client = WorkspaceClient(daemon.endpoint, alice)
+    health = client.health()
+    handshake = client.handshake("restore-fixture", "1", ["projects:read", "projects:write"])
+    realm = client.get_realm()
+    assert health.status == "ok" and handshake.actor_id == ALICE["actor"]
+    assert handshake.realm_id == realm.realm_id and handshake.schema_digest == health.schema_digest
+    current = client.health()
+    assert current.status == "ok" and current.runtime_instance_id == health.runtime_instance_id
+    assert current.runtime_session_id == health.runtime_session_id and current.schema_digest == health.schema_digest
+    authority = {"actor_id": handshake.actor_id, "realm_id": realm.realm_id,
+                 "runtime_instance_id": health.runtime_instance_id, "runtime_session_id": health.runtime_session_id}
     for key in KEYS[1:]:
-        value.update_app_state(key, {"setting": key}, 0, "alice-" + key, identity=ALICE)
+        if key == "ext.demo":
+            saved = client.update_user_app_state(key, {"setting": key}, 0, "alice-" + key,
+                                                 expected_authority=authority)
+            assert saved.actor_id == ALICE["actor"] and saved.version == 1 and saved.content == {"setting": key}
+        else:
+            value.update_app_state(key, {"setting": key}, 0, "alice-" + key, identity=ALICE)
     value.update_app_state("agent.choices", {"agent": "bob"}, 0, "bob-first", identity=BOB)
     value.select_project("alice", project["id"], scope="user")
     assert value.current_project("alice")["scope"] == "user"
     value.select_project("alice", project["id"], scope="workspace")
     for document_id, (kind, content) in DOCUMENTS.items():
-        value.create_document(
-            project["id"], {"document_id": document_id, "kind": kind, "content": content},
+        client.create_document(
+            project["id"], document_id, kind, content,
             idempotency_key="doc-" + document_id,
         )
     value.approve_grant("pack", "approved-pack", DIGEST, "approve-first", identity=ALICE)
@@ -85,8 +111,9 @@ def backup_restore(value, tmp_path):
 
 
 def test_backup_and_restore_keep_user_state(tmp_path):
-    with closing(service(tmp_path / "realm")) as original:
-        seed_state(original)
+    with disposable_listener(tmp_path) as daemon:
+        original = daemon.service
+        seed_state(original, daemon)
         before = snapshot(original)
         assert before["alice"]["agent.choices"]["version"] == 2
         assert all(before["alice"][key]["version"] == 1 for key in KEYS[1:])
@@ -100,8 +127,9 @@ def test_backup_and_restore_keep_user_state(tmp_path):
 
 
 def test_restored_runtime_replays_old_writes_and_refuses_stale_writers(tmp_path):
-    with closing(service(tmp_path / "realm")) as original:
-        first = seed_state(original)
+    with disposable_listener(tmp_path) as daemon:
+        original = daemon.service
+        first = seed_state(original, daemon)
         before = snapshot(original)
         restored_root = backup_restore(original, tmp_path)
     with closing(RuntimeService(restored_root)) as restored:
@@ -187,8 +215,9 @@ def test_restored_reapproval_replay_does_not_revive_a_later_revocation(tmp_path)
 
 
 def test_user_state_documents_are_in_the_sqlite_backup_not_the_json_export(tmp_path):
-    with closing(service(tmp_path / "realm")) as original:
-        seed_state(original)
+    with disposable_listener(tmp_path) as daemon:
+        original = daemon.service
+        seed_state(original, daemon)
         before = snapshot(original)
         exported = original.export_structured()
         # Plan 35 tracks this gap; a future structured-export change should update this assertion.
@@ -201,3 +230,61 @@ def test_user_state_documents_are_in_the_sqlite_backup_not_the_json_export(tmp_p
         restored_root = backup_restore(original, tmp_path)
     with closing(RuntimeService(restored_root)) as restored:
         assert snapshot(restored) == before
+
+
+def test_activation_binds_candidate_to_retained_witness_and_excludes_old_session(tmp_path):
+    from runtime_protocol import requirements_custody as custody
+
+    with disposable_listener(tmp_path) as daemon:
+        original = daemon.service
+        support = tmp_path / "support"
+        early = tmp_path / "early"
+        seed_state(original, daemon)
+        original.backup(early)
+        stale = tmp_path / "stale-candidate"
+        original.restore(early, stale)
+        # Custody provisioned after the candidate: it predates the witness and
+        # must not activate, even though its bytes and handoff are authentic.
+        binding = {"home_id": "home-1", "home_epoch": 1,
+                   "realm_id": original.realm["id"], "issuer_policy": "policy-1"}
+        custody.provision_witness(support, binding)
+        with pytest.raises(ConflictError, match="lacks requirements custody binding"):
+            daemon.activate_candidate(stale)
+        assert daemon.service.health()["status"] == "ok"
+        assert stale.is_dir() and daemon.service.realm["id"] == binding["realm_id"]
+        # A fresh restore binds the retained witness under the handoff HMAC.
+        bound = tmp_path / "bound-candidate"
+        daemon.service.restore(early, bound)
+        receipt = json.loads((bound / "activation-handoff.json").read_text())["requirements_custody"]
+        assert receipt["key_id"] == custody.read_witness(support, binding)["key_id"]
+        assert receipt["sequence"] == 0 and receipt["realm_id"] == binding["realm_id"]
+        verifying_session = daemon.service.runtime_session_id
+        result = daemon.activate_candidate(bound)
+        assert result["state"] == "complete"
+        # Old sessions are excluded: activation boots a distinct session and
+        # rotates credentials, so no authority bound to the verifying session survives.
+        assert daemon.service.runtime_session_id != verifying_session
+        assert daemon.service.health()["status"] == "ok"
+        assert daemon.service.realm["id"] == binding["realm_id"]
+        assert daemon.service.runtime_session_id == daemon.service.health()["runtime_session_id"]
+
+
+def test_activation_refuses_candidate_whose_witness_was_lost(tmp_path):
+    from runtime_protocol import requirements_custody as custody
+
+    with disposable_listener(tmp_path) as daemon:
+        original = daemon.service
+        support = tmp_path / "support"
+        early = tmp_path / "early"
+        seed_state(original, daemon)
+        original.backup(early)
+        binding = {"home_id": "home-1", "home_epoch": 1,
+                   "realm_id": original.realm["id"], "issuer_policy": "policy-1"}
+        custody.provision_witness(support, binding)
+        candidate = tmp_path / "candidate"
+        original.restore(early, candidate)
+        (support / custody.CUSTODY_DIR_NAME / custody.LEDGER_NAME).unlink()
+        with pytest.raises(ConflictError, match="requirements custody"):
+            daemon.activate_candidate(candidate)
+        assert daemon.service.health()["status"] == "ok"
+        assert candidate.is_dir() and (tmp_path / "realm").is_dir()

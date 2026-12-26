@@ -125,6 +125,35 @@ def _validate_finite_json(value):
             _validate_finite_json(child)
 
 
+def _expected_authority_values(query):
+    """Decode the one JSON object a bound read carries, or None when absent."""
+    values = query.get("expected_authority")
+    if values is None:
+        return None
+    if len(values) != 1:
+        raise ProtocolError("expected_authority query parameter must occur once")
+    try:
+        expected = json.loads(values[0], object_pairs_hook=_reject_duplicate_json_keys,
+                              parse_constant=_reject_non_finite_json)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise ProtocolError("expected_authority must be a JSON object") from exc
+    if not isinstance(expected, dict):
+        raise ProtocolError("expected_authority must be a JSON object")
+    return expected
+
+
+def _expected_authority_parameter(query):
+    """Decode the one JSON object an enumeration or lifecycle-event read requires.
+
+    An omitted condition is refused like a malformed one; it never becomes an
+    ordinary authenticated read.
+    """
+    expected = _expected_authority_values(query)
+    if expected is None:
+        raise ProtocolError("expected_authority query parameter is required")
+    return expected
+
+
 DOCUMENT_PIN = ("document_id", "version", "content_digest")
 _REQUEST_SLOW_LOGGER = logging.getLogger(__name__)
 _REQUEST_SLOW_THRESHOLD_NS = 1_000_000_000
@@ -1067,20 +1096,75 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             if set(body) != {"content", "expected_version"}:
                 raise ProtocolError("preferences require only content and expected_version")
             return self._send(200, self.runtime.update_preferences(path[2], body["content"], body["expected_version"], self._idempotency_key(), project_id, identity=identity))
+        # User grant authority is the authenticated actor, never a request field.
+        if path[:2] == ["v1", "grants"]:
+            identity = self._identity("projects:read" if method == "GET" else "projects:write")
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            if path == ["v1", "grants"] and method == "GET":
+                if set(query) - {"kind"} or any(len(v) != 1 for v in query.values()):
+                    raise ProtocolError("grant list accepts only one optional kind")
+                grants = self.runtime.list_grants(query.get("kind", [None])[0], identity=identity)
+                return self._send(200, {"items": [{k: v for k, v in grant.items() if k != "credential_ref"} for grant in grants]})
+            if path == ["v1", "grants", "status"] and method == "GET":
+                if set(query) != {"kind", "subject", "digest"} or any(len(v) != 1 for v in query.values()):
+                    raise ProtocolError("grant status requires kind, subject and digest")
+                return self._send(200, self.runtime.grant_status(query["kind"][0], query["subject"][0], query["digest"][0], identity=identity))
+            if method == "POST" and (path == ["v1", "grants", "approve"] or
+                    (len(path) == 4 and path[3] in ("revoke", "reapprove"))):
+                if urlsplit(self.path).query:
+                    raise ProtocolError("grant mutations accept no query parameters")
+                body = self._strict_json_body("grant mutation")
+                key = self._commit_idempotency_key()
+                if path == ["v1", "grants", "approve"]:
+                    if set(body) != {"kind", "subject", "digest"}:
+                        raise ProtocolError("grant approval requires only kind, subject and digest")
+                    result = self.runtime.approve_grant(body["kind"], body["subject"], body["digest"], key, identity=identity)
+                else:
+                    if body:
+                        raise ProtocolError("grant state transition accepts no body fields")
+                    action = self.runtime.revoke_grant if path[3] == "revoke" else self.runtime.reapprove_grant
+                    result = action(path[2], key, identity=identity)
+                return self._send(200, {k: v for k, v in result.items() if k != "credential_ref"})
+            raise NotFoundError("grant route not found")
         if len(path) == 4 and path[:3] == ["v1", "app-state", "user"] and method in ("GET", "PUT"):
             identity = self._identity("projects:read" if method == "GET" else "projects:write")
+            if method == "GET":
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                if set(query) - {"expected_authority"}:
+                    raise ProtocolError("app-state reads accept only expected_authority")
+                expected_authority = _expected_authority_values(query)
+                return self._send(200, self.runtime.get_app_state(
+                    path[3], identity=identity, expected_authority=expected_authority, _listener=self.server,
+                ))
             if urlsplit(self.path).query:
                 raise ProtocolError("app-state accepts no query parameters")
-            if method == "GET":
-                return self._send(200, self.runtime.get_app_state(path[3], identity=identity))
-            body = self._project_mutation_body()
-            if set(body) != {"content", "expected_version"}:
-                raise ProtocolError("app-state requires only content and expected_version")
-            return self._send(200, self.runtime.update_app_state(path[3], body["content"], body["expected_version"], self._idempotency_key(), identity=identity))
-        if path == ["v1", "projects", "selection"] and method in ("GET", "PUT"):
+            if path[3].startswith("ext."):
+                body = self._strict_json_body("extension app-state mutation")
+                if set(body) != {"content", "expected_version", "expected_authority"}:
+                    raise ProtocolError("extension app-state requires content, expected_version and expected_authority")
+                return self._send(200, self.runtime.update_app_state(
+                    path[3], body["content"], body["expected_version"], self._idempotency_key(),
+                    identity=identity, expected_authority=body["expected_authority"], _listener=self.server,
+                ))
+            body = self._strict_json_body("app-state mutation")
+            if not {"content", "expected_version"} <= set(body) or set(body) - {"content", "expected_version", "expected_authority"}:
+                raise ProtocolError("app-state requires content and expected_version with optional expected_authority")
+            if "expected_authority" in body and not isinstance(body["expected_authority"], dict):
+                raise ProtocolError("expected_authority must be a JSON object")
+            return self._send(200, self.runtime.update_app_state(
+                path[3], body["content"], body["expected_version"], self._idempotency_key(),
+                identity=identity, expected_authority=body.get("expected_authority"), _listener=self.server,
+            ))
+        if path == ["v1", "projects", "selection"] and method in ("GET", "PUT", "DELETE"):
             identity = self._identity("projects:read" if method == "GET" else "projects:write")
             if method == "GET":
                 return self._send(200, self.runtime.current_project(identity["actor"]))
+            if method == "DELETE":
+                body_declared = self._header_values("Content-Length") or self._header_values("Transfer-Encoding")
+                if urlsplit(self.path).query or (body_declared and self._raw_body()):
+                    raise ProtocolError("selection clear accepts no query parameters or request body")
+                self.runtime.clear_project_selection(identity["actor"], idempotency_key=self._idempotency_key())
+                return self._send(204, body=b"")
             body = self._project_mutation_body()
             if not isinstance(body, dict) or not body.get("project"):
                 raise ProtocolError("project is required")
@@ -1093,8 +1177,24 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             return self._send(200, {"data": value, "receipt": self.runtime.committed_receipt("project.select", aggregate_id, key, project_id=project_id)})
         if len(path) == 6 and path[:2] == ["v1", "projects"] and path[3] == "timelines" and path[5] == "commit" and method == "POST":
             return self._timeline_commit(path[2], path[4], path)
+        def read_history(identity, reader):
+            # Enumeration and lifecycle-event reads bind the frozen authority
+            # before any lookup; an omitted condition is refused, never an
+            # ordinary authenticated read.
+            expected = _expected_authority_parameter(parse_qs(urlsplit(self.path).query, keep_blank_values=True))
+            return self.runtime._read_with_history_authority(identity, expected, self.server, reader)
+
+        def read_history_optional(identity, reader):
+            # The generation-history reads (S35-2dR) keep the contract their own
+            # proof pins: a supplied condition is verified before disclosure and
+            # an absent one reads as before.
+            expected = _expected_authority_values(parse_qs(urlsplit(self.path).query, keep_blank_values=True))
+            if expected is None:
+                return reader()
+            return self.runtime._read_with_history_authority(identity, expected, self.server, reader)
+
         if len(path) == 4 and path[:2] == ["v1", "projects"] and path[3] == "timelines":
-            self._identity("projects:read" if method == "GET" else "projects:write")
+            identity = self._identity("projects:read" if method == "GET" else "projects:write")
             if method == "POST":
                 body = self._project_mutation_body()
                 if set(body) - {"timeline_id", "name"}:
@@ -1107,7 +1207,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 return self._send(201, self.runtime.create_timeline(path[2], body.get("timeline_id", ""), name=body.get("name"), idempotency_key=key))
             if method == "GET":
                 query = parse_qs(urlsplit(self.path).query)
-                return self._send(200, self.runtime.list_timelines(path[2], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0]))
+                return self._send(200, read_history(identity, lambda: self.runtime.list_timelines(path[2], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0])))
         if len(path) == 5 and path[:2] == ["v1", "projects"] and path[3] == "timelines":
             if path[4] == "import" and method == "POST":
                 self._identity("projects:write")
@@ -1131,10 +1231,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                     path[2], path[4], authorize=authorize,
                 ))
             query = parse_qs(raw_query, keep_blank_values=True)
-            read_history = getattr(self.runtime, "list_timeline_commits_isolated", None)
-            if not callable(read_history):
-                read_history = self.runtime.list_timeline_commits
-            return self._send(200, read_history(
+            read_commits = getattr(self.runtime, "list_timeline_commits_isolated", None)
+            if not callable(read_commits):
+                read_commits = self.runtime.list_timeline_commits
+            return self._send(200, read_commits(
                 path[2], path[4], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0],
                 authorize=authorize,
             ))
@@ -1270,10 +1370,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 raise ProtocolError("Idempotency-Key header is required")
             return self._send(200, self.runtime.archive_reference(path[2], self._body(), idempotency_key=key) if path[3] == "archive" else self.runtime.recover_reference(path[2], self._body(), idempotency_key=key))
         if path == ["v1", "projects"]:
-            self._identity("projects:read" if method == "GET" else "projects:write")
+            identity = self._identity("projects:read" if method == "GET" else "projects:write")
             if method == "GET":
                 query = parse_qs(urlsplit(self.path).query)
-                return self._send(200, self.runtime.list_projects(cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0]))
+                return self._send(200, read_history(identity, lambda: self.runtime.list_projects(cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0])))
             if method == "POST":
                 body = self._project_mutation_body()
                 key = self.headers.get("Idempotency-Key")
@@ -1285,20 +1385,36 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         if len(path) >= 3 and path[:2] == ["v1", "projects"]:
             selector = path[2]
             if len(path) == 3:
-                self._identity("projects:read" if method == "GET" else "projects:write")
+                identity = self._identity("projects:read" if method == "GET" else "projects:write")
                 if method == "GET":
-                    return self._send(200, self.runtime._project_resource(self.runtime.get_project(selector)))
+                    return self._send(200, read_history_optional(identity, lambda: self.runtime._project_resource(self.runtime.get_project(selector))))
                 if method == "PATCH":
                     key = self.headers.get("Idempotency-Key")
                     if not key:
                         raise ProtocolError("Idempotency-Key header is required")
                     value = self.runtime.update_project(selector, self._body(), idempotency_key=key)
                     return self._send(200, self.runtime._project_resource(value))
+            if (len(path) == 4 and path[3] == "documents"
+                    or len(path) == 5 and path[3] == "documents" and method in ("GET", "PATCH")):
+                identity = self._identity("projects:read" if method == "GET" else "projects:write")
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                self.runtime._reject_document_authority_fields(query)
+                expected_authority = None
+                if "expected_authority" in query:
+                    values = query["expected_authority"]
+                    if method != "GET" or len(values) != 1:
+                        raise ProtocolError("expected_authority query parameter is only for reads and must occur once")
+                    try:
+                        expected_authority = json.loads(values[0], object_pairs_hook=_reject_duplicate_json_keys,
+                                                        parse_constant=_reject_non_finite_json)
+                    except (ValueError, json.JSONDecodeError) as exc:
+                        raise ProtocolError("expected_authority must be a JSON object") from exc
+                    if not isinstance(expected_authority, dict):
+                        raise ProtocolError("expected_authority must be a JSON object")
             if len(path) == 4 and path[3] == "documents":
-                self._identity("projects:read" if method == "GET" else "projects:write")
                 if method == "GET":
                     query = parse_qs(urlsplit(self.path).query)
-                    return self._send(200, self.runtime.list_documents(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], kind=query.get("kind", [None])[0]))
+                    return self._send(200, self.runtime.list_documents(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], kind=query.get("kind", [None])[0], identity=identity, expected_authority=expected_authority, _listener=self.server))
                 if method == "POST":
                     body = self._body()
                     if isinstance(body, dict) and (
@@ -1307,19 +1423,18 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                         or body.get("kind") == "timeline.composition"
                     ):
                         self.runtime._require_timeline_command()
-                    return self._send(201, self.runtime.create_document(selector, body, idempotency_key=self._idempotency_key()))
+                    return self._send(201, self.runtime.create_document(selector, body, idempotency_key=self._idempotency_key(), identity=identity, _listener=self.server))
             if len(path) == 5 and path[3] == "documents" and method in ("GET", "PATCH"):
-                self._identity("projects:read" if method == "GET" else "projects:write")
                 if path[4].startswith("timeline:"):
                     raise RetiredRouteError(
                         "timeline-document reads and CAS writes are retired; use inspectTimeline and canonical publication",
                         details={"replacement": "POST /v1/projects/{project_id}/timelines/{timeline_id}/inspect"},
                     )
-                if method == "GET": return self._send(200, self.runtime.get_document(selector, path[4]))
+                if method == "GET": return self._send(200, self.runtime.get_document(selector, path[4], identity=identity, expected_authority=expected_authority, _listener=self.server))
                 body = self._body()
                 if isinstance(body, dict) and "timeline_id" in body:
                     self.runtime._require_timeline_command()
-                return self._send(200, self.runtime.update_document(selector, path[4], body, idempotency_key=self._idempotency_key()))
+                return self._send(200, self.runtime.update_document(selector, path[4], body, idempotency_key=self._idempotency_key(), identity=identity, _listener=self.server))
             if len(path) == 4 and path[3] == "media-imports" and method == "POST":
                 identity = self._identity("projects:write")
                 key = self._idempotency_key()
@@ -1341,11 +1456,11 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 self._identity("projects:read")
                 return self._send(200, self.runtime.get_media_import(selector, path[4]))
             if len(path) == 4 and path[3] == "generations":
-                self._identity("projects:read" if method == "GET" else "projects:write")
+                identity = self._identity("projects:read" if method == "GET" else "projects:write")
                 if method == "GET":
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                     filters = {name: query[name][0] for name in ("kind", "model", "target", "tag") if name in query}
-                    return self._send(200, self.runtime.list_generations(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], **filters))
+                    return self._send(200, read_history_optional(identity, lambda: self.runtime.list_generations(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], **filters)))
                 if method == "POST": return self._send(201, self.runtime.create_generation(selector, self._body(), idempotency_key=self._idempotency_key()))
             if len(path) == 4 and path[3] == "objects":
                 # Project association is control-plane mutation.  A worker may
@@ -1367,12 +1482,13 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 self._identity("objects:read")
                 return self._send(200, self.runtime.object_location(selector, path[4]))
             if len(path) == 4 and path[3] in ("tasks", "runs") and method == "GET":
-                self._identity("tasks:read")
+                identity = self._identity("tasks:read")
                 query = parse_qs(urlsplit(self.path).query)
                 filters = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                 task_query = {key: filters[key][0] for key in ("kind", "order") if key in filters}
-                value = self.runtime.list_project_tasks(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], **task_query) if path[3] == "tasks" else self.runtime.list_project_runs(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0])
-                return self._send(200, value)
+                if path[3] == "tasks":
+                    return self._send(200, read_history(identity, lambda: self.runtime.list_project_tasks(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], **task_query)))
+                return self._send(200, self.runtime.list_project_runs(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0]))
             if len(path) == 4 and path[3] in ("shots", "references") and method == "GET":
                 self._identity("projects:read")
                 query = parse_qs(urlsplit(self.path).query)
@@ -1535,9 +1651,8 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         if len(path) == 3 and path[:2] == ["v1", "tasks"]:
             task_id = path[2]
             if method == "GET":
-                self._identity("tasks:read")
-                value = self.runtime.task(task_id)
-                return self._send(200, self.runtime._task_resource(value))
+                identity = self._identity("tasks:read")
+                return self._send(200, read_history_optional(identity, lambda: self.runtime._task_resource(self.runtime.task(task_id))))
         if len(path) == 4 and path[:2] == ["v1", "tasks"] and path[3] == "managed-outputs" and method == "GET":
             self._identity("tasks:read")
             return self._send(200, self.runtime.managed_output_page(path[2]))
@@ -1588,16 +1703,18 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 value = self.runtime.cancel_task_canonical(task_id, body, idempotency_key=key, identity=identity)
                 task = self.runtime.store.get_task(task_id)
                 return self._send(200, value)
-            self._identity("tasks:write")
+            identity = self._identity("tasks:write")
             if method == "POST" and action == "retry":
                 key = self._idempotency_key()
                 value = self.runtime.retry_task(task_id, self._body(), idempotency_key=key)
                 task = self.runtime.store.get_task(task_id)
                 return self._send(200, value)
             if method == "GET" and action == "events":
-                task = self.runtime.store.get_task(task_id)
                 query = parse_qs(urlsplit(self.path).query)
-                return self._send(200, self.runtime.events_page(task["run"]["id"], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0]))
+                def task_events():
+                    task = self.runtime.store.get_task(task_id)
+                    return self.runtime.events_page(task["run"]["id"], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0])
+                return self._send(200, read_history(identity, task_events))
         if len(path) == 5 and path[:2] == ["v1", "tasks"] and path[3:] == ["remote-activation", "revoke"] and method == "POST":
             identity = self._identity("admin")
             body = self._project_mutation_body()
@@ -1647,10 +1764,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             self._identity("projects:write")
             return self._send(200, self.runtime.mark_generation_variants_viewed(path[2], idempotency_key=self._idempotency_key()))
         if len(path) == 4 and path[:2] == ["v1", "generations"] and path[3] == "variants":
-            self._identity("projects:read" if method == "GET" else "projects:write")
+            identity = self._identity("projects:read" if method == "GET" else "projects:write")
             if method == "GET":
                 query = parse_qs(urlsplit(self.path).query)
-                return self._send(200, self.runtime.list_variants(path[2], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0]))
+                return self._send(200, read_history_optional(identity, lambda: self.runtime.list_variants(path[2], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0])))
             if method == "POST": return self._send(201, self.runtime.create_variant(path[2], self._body(), idempotency_key=self._idempotency_key()))
         if len(path) == 3 and path[:2] == ["v1", "variants"] and method == "GET":
             self._identity("projects:read"); return self._send(200, self.runtime.get_variant(path[2]))
@@ -1661,9 +1778,9 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             self._identity("projects:write")
             return self._send(200, self.runtime.mark_variant_viewed(path[2], idempotency_key=self._idempotency_key()))
         if len(path) == 4 and path[:2] == ["v1", "runs"] and path[3] == "events" and method == "GET":
-            self._identity("tasks:read")
+            identity = self._identity("tasks:read")
             query = parse_qs(urlsplit(self.path).query)
-            return self._send(200, self.runtime.events_page(path[2], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0]))
+            return self._send(200, read_history(identity, lambda: self.runtime.events_page(path[2], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0])))
         if len(path) == 4 and path[:2] == ["v1", "runs"] and path[3] in ("cancel", "retry") and method == "POST":
             self._identity("tasks:write")
             key = self.headers.get("Idempotency-Key")
@@ -1674,9 +1791,9 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 return self._send(200, self.runtime.cancel_run(path[2], body, idempotency_key=key))
             return self._send(200, self.runtime.retry_run(path[2], body, idempotency_key=key))
         if path == ["v1", "events"] and method == "GET":
-            self._identity("tasks:read")
+            identity = self._identity("tasks:read")
             query = parse_qs(urlsplit(self.path).query)
-            return self._send(200, self.runtime.events_page(query.get("aggregate_id", [None])[0], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], from_=query.get("from", [None])[0]))
+            return self._send(200, read_history(identity, lambda: self.runtime.events_page(query.get("aggregate_id", [None])[0], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], from_=query.get("from", [None])[0])))
         if path == ["v1", "capabilities"] and method == "GET":
             # Capability discovery is part of task admission, not worker
             # control. Astrid's scoped product actor must be able to resolve
