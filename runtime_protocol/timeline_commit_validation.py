@@ -27,11 +27,11 @@ _document_memo_lock = Lock()
 
 # Only the audited installed contract has the local, annotation-independent
 # references below. A regenerated bundle starts on the uncached path until
-# its schema closure is reviewed again. #2679 added bounded retention_seconds
-# to the worker contract; the timeline-commit bundle closure is unchanged
-# (_REVIEWED_BUNDLE still matches), so the review is re-pinned to the new
-# SCHEMA_DIGEST rather than dropping the memo.
-_REVIEWED_CONTRACT = "sha256:d21fd2df12ae5dfee1c53095c22f882e51594ed2dc8720aac6b2df55d8c5f520"
+# its schema closure is reviewed again. Plan 35 re-pinned the v33 contract
+# digest (SCHEMA_DIGEST d21fd2df... -> 3b296494...); the timeline-commit
+# bundle closure is unchanged (_REVIEWED_BUNDLE still matches), so the
+# review is re-pinned to the new SCHEMA_DIGEST rather than dropping the memo.
+_REVIEWED_CONTRACT = "sha256:3b29649468d8f7efb220b45bf43798e0cfe39caa1f6eacd458a20fda3981a5f2"
 _REVIEWED_BUNDLE = "ce5490aedf1b2932f01219c0e317468ecf397cd9c1f715152faa62d3fa0694f2"
 _SCHEMA_URI = "https://astrid.haus/workspace/v1/schemas/"
 _REVIEWED_TARGETS = (

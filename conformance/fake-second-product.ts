@@ -1,5 +1,5 @@
 /** Runnable neutral second-product actor; imports only the generated client. */
-import { WorkspaceClient, type Capability, type Executor } from "../packages/typescript/src/generated.js";
+import { WorkspaceClient, type AppStateAuthority, type Capability, type Executor } from "../packages/typescript/src/generated.js";
 
 const text = new TextEncoder();
 const bytes = (value: Uint8Array) => new TextDecoder().decode(value);
@@ -17,9 +17,19 @@ export async function runSecondProduct(control: WorkspaceClient, execution: Work
   if (!session.actor_id || !session.realm_id || !session.schema_digest || !CONTROL_SCOPES.every((scope) => session.scopes.includes(scope)) || !workerSession.actor_id || !WORKER_SCOPES.every((scope) => workerSession.scopes.includes(scope))) throw new Error("scoped handshake contract failed");
   steps.push("scoped-handshake");
 
+  // Frozen receiving authority: the verified control actor/realm plus the Runtime
+  // instance and boot session reported by health. Bound enumeration reads carry it
+  // so the Runtime refuses a mismatched live listener, realm or boot before lookup.
+  const authority: AppStateAuthority = {
+    actor_id: session.actor_id,
+    realm_id: session.realm_id,
+    runtime_instance_id: health.runtime_instance_id,
+    runtime_session_id: health.runtime_session_id,
+  };
+
   const project = await control.createProject("Neutral second product", "second-product-project-1");
   const readProject = await control.getProject(project.project_id);
-  const projectList = await control.listProjects();
+  const projectList = await control.listProjects(undefined, 50, authority);
   if (readProject.project_id !== project.project_id || !projectList.items.some((item) => item.project_id === project.project_id)) throw new Error("project CRUD contract failed");
   steps.push("project-create-read-list");
 
@@ -33,7 +43,7 @@ export async function runSecondProduct(control: WorkspaceClient, execution: Work
 
   const timelineId = "second-product-timeline-1";
   const timelineCreated = await control.createTimeline(project.project_id, timelineId, "second-product-timeline-1");
-  const listedTimelines = await control.listTimelines(project.project_id);
+  const listedTimelines = await control.listTimelines(project.project_id, undefined, 50, authority);
   const shotId = "second-product-shot-1";
   const referenceId = "second-product-reference-1";
   const shot = await control.createProjectShot(project.project_id, { shot_id: shotId, name: "Neutral source shot", metadata: { start_ms: 0, duration_ms: 1000, reference_ids: [] } }, "second-product-shot-create-1");
@@ -77,7 +87,7 @@ export async function runSecondProduct(control: WorkspaceClient, execution: Work
   const task = await control.admitTask({ capability_id: capability.capability_id, capability_digest: capability.definition_digest, input_object_ids: [object.object_id], project: project.project_id }, "second-product-render-1");
   const run = await control.getRun(task.run_id);
   const observed = await control.getTask(task.task_id);
-  const events = await control.listEvents(undefined, 100, task.task_id);
+  const events = await control.listEvents(undefined, 100, task.task_id, undefined, authority);
   if (run.id !== task.run_id || observed.task_id !== task.task_id || events.items.length < 1 || events.items.some((event, index) => index > 0 && event.sequence < events.items[index - 1].sequence)) throw new Error("task run event observation failed");
   steps.push("task-run-events");
 

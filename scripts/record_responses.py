@@ -21,9 +21,9 @@ import re
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -157,10 +157,21 @@ def drive(recorder: Recorder) -> None:
     recorder.keep()
 
     # (e) an events page that crosses a page boundary: three events, two per page.
-    _, first = call("GET", "/v1/events?limit=2", case="events_page_1_200")
+    # Enumeration reads bind the frozen receiving authority (handshake actor and
+    # realm, health Runtime instance and boot session). Its volatile ids are
+    # learned so the recorded request paths stay byte-identical.
+    _, handshake = call("GET", "/v1/handshake")
+    authority = {
+        "actor_id": handshake["actor_id"],
+        "realm_id": norm.learn(handshake["realm_id"], "realm_id"),
+        "runtime_instance_id": norm.learn(health["runtime_instance_id"], "runtime_instance_id"),
+        "runtime_session_id": norm.learn(health["runtime_session_id"], "runtime_session_id"),
+    }
+    bound = urllib.parse.urlencode({"expected_authority": json.dumps(authority, separators=(",", ":"), sort_keys=True)})
+    _, first = call("GET", f"/v1/events?limit=2&{bound}", case="events_page_1_200")
     cursor = norm.learn(first["next_cursor"], "cursor")
     recorder.keep()
-    _, second = call("GET", f"/v1/events?limit=2&cursor={cursor}", case="events_page_2_200")
+    _, second = call("GET", f"/v1/events?limit=2&cursor={cursor}&{bound}", case="events_page_2_200")
     assert second["next_cursor"] is None
     recorder.keep()
 
@@ -169,7 +180,7 @@ def drive(recorder: Recorder) -> None:
     recorder.keep()
     call("POST", "/v1/tasks", {"capability_id": "", "capability_digest": CAPABILITY_DIGEST, "input_object_ids": []}, key="invalid-task", case="validation_error_422")
     recorder.keep()
-    call("GET", "/v1/events?cursor=not-a-cursor", case="invalid_cursor_400")
+    call("GET", f"/v1/events?cursor=not-a-cursor&{bound}", case="invalid_cursor_400")
     recorder.keep()
 
     # A real canonical edit advances the head; restoring from the earlier pair conflicts.
