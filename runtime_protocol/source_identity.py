@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
 import subprocess
@@ -51,41 +52,55 @@ def _head(root: Path) -> str:
     return head
 
 
-def validate_checkout_root(root: Path) -> Path:
-    """Admit an explicit absolute worktree root without capturing its contents."""
+def _resolve_checkout_root(root: Path) -> Path:
+    """Resolve an explicit absolute worktree root without observing its contents."""
     root = Path(root)
     if not root.is_absolute():
         raise SourceIdentityError(f"source checkout path must be absolute: {root}")
     if not root.is_dir():
         raise SourceIdentityError(f"source checkout is not a directory: {root}")
     try:
-        root = root.resolve(strict=True)
+        return root.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise SourceIdentityError(f"cannot resolve source checkout: {root}") from exc
+
+
+def _marker_git_dir(root: Path) -> Path:
+    """Resolve the Git directory named by ``root``'s ``.git`` marker, without Git.
+
+    The marker is the same authority :func:`validate_checkout_root` cross-checks
+    against ``git rev-parse --absolute-git-dir``.  Reading it directly lets the
+    unchanged-checkout cache locate its file without starting a Git process, and
+    a marker that disagrees with Git is refused by the full capture as before.
+    """
     marker = root / ".git"
+    info = marker.lstat()
+    if stat.S_ISDIR(info.st_mode):
+        return marker.resolve(strict=True)
+    if stat.S_ISREG(info.st_mode):
+        data = marker.read_bytes()
+        prefix = b"gitdir: "
+        if not data.startswith(prefix):
+            raise SourceIdentityError(f"invalid Git worktree marker: {marker}")
+        target = Path(os.fsdecode(data[len(prefix):].rstrip(b"\r\n")))
+        if not target.is_absolute():
+            target = marker.parent / target
+        return target.resolve(strict=True)
+    raise SourceIdentityError(f"source checkout has no usable .git marker: {root}")
+
+
+def validate_checkout_root(root: Path) -> Path:
+    """Admit an explicit absolute worktree root without capturing its contents."""
+    root = _resolve_checkout_root(root)
     try:
         # rev-parse emits a newline terminator; a top-level worktree's prefix
         # is exactly that terminator, while a nested directory has more bytes.
         prefix = _git(root, "rev-parse", "--show-prefix")
         if prefix != b"\n":
             raise SourceIdentityError(f"source path is not the root of its Git checkout: {root}")
-        marker_info = marker.lstat()
         actual_git_dir = Path(os.fsdecode(_git(root, "rev-parse", "--absolute-git-dir").removesuffix(b"\n")))
         actual_git_dir = actual_git_dir.resolve(strict=True)
-        if stat.S_ISDIR(marker_info.st_mode):
-            expected_git_dir = marker.resolve(strict=True)
-        elif stat.S_ISREG(marker_info.st_mode):
-            marker_data = marker.read_bytes()
-            prefix_marker = b"gitdir: "
-            if not marker_data.startswith(prefix_marker):
-                raise SourceIdentityError(f"invalid Git worktree marker: {marker}")
-            git_dir_text = marker_data[len(prefix_marker):].rstrip(b"\r\n")
-            expected_git_dir = Path(os.fsdecode(git_dir_text))
-            if not expected_git_dir.is_absolute():
-                expected_git_dir = marker.parent / expected_git_dir
-            expected_git_dir = expected_git_dir.resolve(strict=True)
-        else:
-            raise SourceIdentityError(f"source checkout has no usable .git marker: {root}")
+        expected_git_dir = _marker_git_dir(root)
     except SourceIdentityError:
         raise
     except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError) as exc:
@@ -224,6 +239,198 @@ def _capture_repo(root_arg: Path) -> tuple[str, bytes, bool, tuple]:
     return head, digest.digest(), dirty, signature
 
 
+# ---------------------------------------------------------------------------
+# Unchanged-checkout cache
+#
+# ``capture_source_identity`` runs on every connect and every owner probe, and a
+# real pair of checkouts costs tens of Git processes: both trees are walked for
+# tracked and untracked paths, every tracked file's raw bytes are hashed through
+# ``git hash-object``, and the whole pair is observed twice for the race check.
+# Almost every call sees a checkout that has not changed since the last one, so
+# the identity is remembered in the Runtime checkout's Git directory and reused
+# while a Git-free observation of the *whole* pair is byte-for-byte the one the
+# cached identity was captured against.
+#
+# The observation covers every worktree entry (path, file type, permission bits,
+# size, inode and nanosecond mtime/ctime) plus the Git metadata that any other
+# identity input derives from: ``HEAD`` and the ref it names, the index, packed
+# refs, the local config and the local excludes.  A ``ctime`` cannot be set from
+# userspace, so a same-size edit in place still changes the observation; a change
+# that the observation cannot see (an unreadable directory, a missing marker, a
+# malformed cache) simply falls back to a real capture, which stays the only
+# authority on the returned identity.
+
+_CACHE_NAME = "astrid-source-identity.json"
+_CACHE_SCHEMA = 1
+_MAX_TREE_ENTRIES = 250_000
+
+
+def _state_bytes(info: os.stat_result) -> bytes:
+    """Frame the filesystem facts a changed file cannot keep unchanged."""
+    return b"%d\0%d\0%d\0%d\0%d\0%d" % (
+        info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_dev,
+    )
+
+
+def _worktree_state(root: Path) -> bytes | None:
+    """Digest every worktree entry below ``root`` without reading file contents.
+
+    ``None`` means the observation was incomplete (an unreadable directory, more
+    entries than the cache will reason about) and the caller must capture afresh.
+    """
+    hasher = hashlib.sha256()
+    pending = [(root, b"")]
+    seen = 0
+    while pending:
+        directory, prefix = pending.pop()
+        try:
+            with os.scandir(directory) as scan:
+                entries = []
+                for entry in scan:
+                    if entry.name == ".git":
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        info = None
+                    entries.append((entry.name, entry.path, info))
+        except OSError:
+            return None
+        entries.sort(key=lambda item: item[0])
+        for name, path, info in entries:
+            seen += 1
+            if seen > _MAX_TREE_ENTRIES:
+                return None
+            relative = prefix + os.fsencode(name)
+            if info is None:
+                _frame(hasher, b"worktree-missing", relative)
+                continue
+            _frame(hasher, b"worktree-entry", relative + b"\0" + _state_bytes(info))
+            if stat.S_ISDIR(info.st_mode):
+                pending.append((Path(path), relative + b"/"))
+    return hasher.digest()
+
+
+def _common_git_dir(git_dir: Path) -> Path | None:
+    """The shared Git directory of a linked worktree, or ``None``."""
+    try:
+        target = (git_dir / "commondir").read_text(encoding="utf-8", errors="surrogateescape").strip()
+    except OSError:
+        return None
+    if not target:
+        return None
+    path = Path(target)
+    if not path.is_absolute():
+        path = git_dir / path
+    try:
+        return path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+
+
+def _git_state(git_dir: Path) -> bytes | None:
+    """Digest the Git metadata a source identity derives from, without Git."""
+    try:
+        head = (git_dir / "HEAD").read_bytes()
+    except OSError:
+        return None
+    hasher = hashlib.sha256()
+    _frame(hasher, b"HEAD", head)
+    # The Git directory itself and its object store are deliberately not framed:
+    # the cache file lives in the Git directory, and ``ls-tree HEAD`` is a pure
+    # function of the framed HEAD, index and refs, so frame only those.
+    watched = [git_dir / name for name in ("index", "packed-refs", "config", "info/exclude")]
+    if head.startswith(b"ref: "):
+        ref = os.fsdecode(head[len(b"ref: "):].strip())
+        if ref:
+            watched.append(git_dir / ref)
+            common = _common_git_dir(git_dir)
+            if common is not None and common != git_dir:
+                watched.append(common / ref)
+                watched.append(common / "packed-refs")
+    for path in watched:
+        try:
+            info = path.lstat()
+        except OSError:
+            _frame(hasher, b"git-missing", os.fsencode(os.fspath(path)))
+            continue
+        _frame(hasher, b"git-file", os.fsencode(os.fspath(path)) + b"\0" + _state_bytes(info))
+    return hasher.digest()
+
+
+def _pair_state(runtime_checkout: Path, agent_checkout: Path) -> tuple[str, bytes, Path] | None:
+    """Observe both checkouts without Git: ``(cache key, digest, cache path)``."""
+    try:
+        runtime_root = _resolve_checkout_root(runtime_checkout)
+        runtime_git_dir = _marker_git_dir(runtime_root)
+        agent_root = _resolve_checkout_root(agent_checkout)
+        agent_git_dir = _marker_git_dir(agent_root)
+    except (OSError, RuntimeError, UnicodeError, SourceIdentityError):
+        return None
+    hasher = hashlib.sha256()
+    for label, root, git_dir in ((b"runtime", runtime_root, runtime_git_dir), (b"agent", agent_root, agent_git_dir)):
+        worktree = _worktree_state(root)
+        metadata = _git_state(git_dir)
+        if worktree is None or metadata is None:
+            return None
+        _frame(hasher, label + b"-worktree", worktree)
+        _frame(hasher, label + b"-git", metadata)
+    key = f"{os.fspath(runtime_root)}\0{os.fspath(agent_root)}"
+    return key, hasher.digest(), runtime_git_dir / _CACHE_NAME
+
+
+def _is_source_identity(value) -> bool:
+    """Whether ``value`` is exactly the identity this module returns."""
+    if not isinstance(value, dict) or set(value) != {
+        "release", "managed_by", "runtime_head", "agent_head", "dirty", "dirty_hash",
+    }:
+        return False
+    if value["release"] != 0 or value["managed_by"] != "source" or type(value["dirty"]) is not bool:
+        return False
+    for field in ("runtime_head", "agent_head"):
+        head = value[field]
+        if not isinstance(head, str) or len(head) not in (40, 64):
+            return False
+        if any(character not in "0123456789abcdef" for character in head):
+            return False
+    dirty_hash = value["dirty_hash"]
+    return (isinstance(dirty_hash, str) and len(dirty_hash) == 64
+            and all(character in "0123456789abcdef" for character in dirty_hash))
+
+
+def _read_cached_identity(path: Path, key: str, digest: bytes) -> dict | None:
+    try:
+        document = json.loads(path.read_bytes())
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if (not isinstance(document, dict) or document.get("schema") != _CACHE_SCHEMA
+            or document.get("key") != key or document.get("digest") != digest.hex()):
+        return None
+    identity = document.get("identity")
+    return dict(identity) if _is_source_identity(identity) else None
+
+
+def _write_cached_identity(path: Path, key: str, digest: bytes, identity: dict) -> None:
+    """Publish ``identity`` for ``key``/``digest``; a failed write is not fatal."""
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    payload = json.dumps(
+        {"schema": _CACHE_SCHEMA, "key": key, "digest": digest.hex(), "identity": identity},
+        sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    try:
+        handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.write(handle, payload)
+        finally:
+            os.close(handle)
+        os.replace(temporary, path)
+    except OSError:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+
+
 def capture_source_identity(runtime_checkout: Path, agent_checkout: Path) -> dict:
     """Return a content-sensitive, deterministic identity for both source trees.
 
@@ -232,7 +439,18 @@ def capture_source_identity(runtime_checkout: Path, agent_checkout: Path) -> dic
     so checkout transformations such as autocrlf or smudge filters count as dirty
     when they differ from the committed raw blob. Git inspection failures and
     unsupported submodules raise :class:`SourceIdentityError`.
+
+    The identity is remembered in the Runtime checkout's Git directory and
+    returned without a Git process while the pair's Git-free observation is
+    unchanged; every other call, and every state the observation cannot describe,
+    runs the full Git capture below.
     """
+    state = _pair_state(Path(runtime_checkout), Path(agent_checkout))
+    if state is not None:
+        cache_key, state_digest, cache_path = state
+        cached = _read_cached_identity(cache_path, cache_key, state_digest)
+        if cached is not None:
+            return cached
     try:
         runtime_head, runtime_state, runtime_dirty, runtime_signature = _capture_repo(Path(runtime_checkout))
         agent_head, agent_state, agent_dirty, agent_signature = _capture_repo(Path(agent_checkout))
@@ -251,7 +469,7 @@ def capture_source_identity(runtime_checkout: Path, agent_checkout: Path) -> dic
     _frame(digest, b"runtime-state", runtime_state)
     _frame(digest, b"agent-head", agent_head.encode("ascii"))
     _frame(digest, b"agent-state", agent_state)
-    return {
+    identity = {
         "release": 0,
         "managed_by": "source",
         "runtime_head": runtime_head,
@@ -259,6 +477,9 @@ def capture_source_identity(runtime_checkout: Path, agent_checkout: Path) -> dic
         "dirty": runtime_dirty or agent_dirty,
         "dirty_hash": digest.hexdigest(),
     }
+    if state is not None:
+        _write_cached_identity(cache_path, cache_key, state_digest, identity)
+    return identity
 
 
 # ---------------------------------------------------------------------------
