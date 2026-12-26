@@ -105,6 +105,51 @@ def test_materialized_occurrence_timing_is_visual_only_and_matches_shared_vector
     assert parent["clips"] == [parent_clip]
 
 
+def test_occurrence_source_offset_enters_linked_audio_window_and_speed_stays_picture_only():
+    # Plan 136 audio rule 1 (Lead RULING V5): the occurrence source_offset moves
+    # the linked audio's source window exactly as it moves picture; occurrence
+    # speed stays metadata-only for audio.
+    child = {
+        "tracks": [{"id": "dialogue", "kind": "audio"}, {"id": "picture", "kind": "visual"}],
+        "clips": [
+            {"id": "audio-speed-1", "clip_type": "media", "track": "dialogue", "at": 0, "from": 1, "to": 3, "asset_id": "snd"},
+            {"id": "audio-speed-2", "clip_type": "media", "track": "dialogue", "at": 0, "from": 1, "to": 5, "speed": 2, "asset_id": "snd"},
+            {"id": "picture", "clip_type": "media", "track": "picture", "at": 0, "from": 1, "to": 5, "asset_id": "img"},
+        ],
+        "registry": {"assets": {"snd": {"object_id": "o-snd", "type": "audio/wav"},
+                                "img": {"object_id": "o-img", "type": "image/png"}}},
+    }
+    parent = {
+        "config": {"output": {"resolution": "1280x720", "fps": 30}, "tracks": [{"id": "main", "kind": "visual"}], "clips": []},
+        "registry": {"assets": {}},
+        "clips": [],
+        "occurrences": [{
+            "occurrence_id": "occ", "shot_id": "s", "shot_revision_id": "r", "placement": {"start_ms": 0},
+            "source_offset": 500, "duration_ms": 2000, "speed": 2, "track": "main", "gain": 1, "muted": False,
+        }],
+    }
+    _, projection = admit_closure(parent, {("s", "r"): {"internal_timeline_revision_id": "i"}}, {"i": {"payload": child}},
+                                  timeline_id="main", materialize=True)
+    clips = {clip["id"].removeprefix("occ:"): clip for clip in projection["render_config"]["clips"]}
+
+    # Speed 1 audio: window [1, 3) shifts by 0.5 s to [1.5, 3.5); no speed is inherited.
+    assert clips["audio-speed-1"]["from"] == pytest.approx(1.5)
+    assert clips["audio-speed-1"]["to"] == pytest.approx(3.5)
+    assert "speed" not in clips["audio-speed-1"]
+    # Child speed 2 audio: window [1, 5) shifts to [1.5, 5.5); the child's own speed is kept.
+    assert clips["audio-speed-2"]["from"] == pytest.approx(1.5)
+    assert clips["audio-speed-2"]["to"] == pytest.approx(5.5)
+    assert clips["audio-speed-2"]["speed"] == 2
+    # Picture is unchanged by the ruling: offset applied once, occurrence speed inherited.
+    assert clips["picture"]["from"] == pytest.approx(1.5)
+    assert clips["picture"]["to"] == pytest.approx(5.5)
+    assert clips["picture"]["speed"] == 2
+    for clip_id in ("audio-speed-1", "audio-speed-2", "picture"):
+        assert clips[clip_id]["at"] == pytest.approx(0), clip_id
+        assert clips[clip_id]["app"]["canonicalTiming"]["sourceOffsetMs"] == pytest.approx(500), clip_id
+        assert clips[clip_id]["app"]["canonicalTiming"]["occurrenceSpeed"] == 2, clip_id
+
+
 @pytest.mark.integration  # compares against a sibling Astrid checkout's copy of the vectors
 def test_shared_astrid_boundary_vectors_match_runtime_byte_for_byte():
     fixture = Path(os.environ.get("ASTRID_VISUAL_BOUNDARY_FIXTURE") or astrid_checkout() / "tests/fixtures/visual-boundary-v1.json")

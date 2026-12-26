@@ -418,6 +418,14 @@ requires_linux_retained_listener = _declare(
     "Linux retained listener primitive", ("unit",),
 ).mark()
 
+# Guards a test that drives real child processes. The capability exists on every
+# POSIX host in HOSTS and on no other, so the platform stands in for the probe
+# the test used to run itself.
+requires_posix_stop_signals = _declare(
+    "posix-stop-signals", "sys_platform == 'win32'",
+    "stop handlers are installed through POSIX signals", ("unit",),
+).mark()
+
 _WINDOWS_OPEN_SQLITE_REPLACEMENT = _declare(
     "windows-open-sqlite-replacement", "os_name == 'nt'",
     "Windows refused replacement of the open SQLite file", ("unit",),

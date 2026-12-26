@@ -84,7 +84,16 @@ def _same_store_version(before, after, *, allow_checkpoint=False):
     for index, (old, new) in enumerate(zip(before[3], after[3])):
         if old is None or new is None:
             if old is not new:
-                return False
+                # A DB-only fresh copy lazily gains WAL/SHM sidecars on
+                # first access, and the baseline sample stats the files
+                # before its own data_version pragma creates them. An
+                # empty WAL (or any SHM, whose size never counts) appearing
+                # with unchanged counters cannot hide a committed write.
+                if not (allow_checkpoint and old is None and index in (1, 2)
+                        and new[-2] in (0, after[4])
+                        and (sys.platform == "win32" or not new[-1] & 0o022)
+                        and (index == 2 or new[2] == 0)):
+                    return False
             continue
         # Device/inode and owner/mode remain trust boundaries. SQLite may
         # rewrite DB bytes while checkpointing, and WAL can be reset in place.
@@ -752,8 +761,13 @@ class TimelineCommitStore:
         self._verification.current = current
         try:
             yield
-        except BaseException:
-            self.clear_replay_memo()
+        except BaseException as exc:
+            # A refusal (CommitRejected) accepted nothing, so proofs verified
+            # before it remain fenced by the store version on the next read.
+            # Every other failure still discards all retained proofs.
+            from .timeline_commit import CommitRejected
+            if not isinstance(exc, CommitRejected):
+                self.clear_replay_memo()
             raise
         finally:
             current["verified"].clear()
@@ -2088,7 +2102,8 @@ class TimelineCommitStore:
             row = self.conn.execute("SELECT project_id FROM project_shots WHERE id=?", (image["shot_id"],)).fetchone()
             if row is not None:
                 if row["project_id"] != project:
-                    reject("destination_occupied")
+                    reject("destination_occupied",
+                           f"destination_occupied: conflicting shot id: {image['shot_id']}")
                 occupied.add(image["shot_id"])
         allocations = self._materializations(context, prepared, inputs)
         if not writes and not claims:
@@ -2099,7 +2114,8 @@ class TimelineCommitStore:
         for shot in fresh:
             for row in self.conn.execute("SELECT project_id FROM shot_revisions WHERE shot_id=?", (shot,)):
                 if row["project_id"] != project:
-                    reject("destination_occupied")
+                    reject("destination_occupied",
+                           f"destination_occupied: conflicting shot id: {shot}")
                 occupied.add(shot)
         heads = {shot: self.conn.execute("SELECT revision_id FROM shot_revision_heads WHERE shot_id=? AND project_id=?",
                                         (shot, project)).fetchone() for shot in occupied}
@@ -2122,7 +2138,8 @@ class TimelineCommitStore:
             requested = [p for c in command_leaves(context["request"]["commands"])
                          if c["op"] == "timeline.inverse" for p in c["args"]["publications"]]
             if requested != prepared["records"]["undo_of"]:
-                reject("destination_occupied")
+                reject("destination_occupied",
+                       "destination_occupied: conflicting shot id(s): " + ", ".join(sorted(occupied)))
 
             def edges(value):
                 return {o["occurrence_id"]: (o["shot_id"], o["shot_revision_id"])
@@ -2175,7 +2192,9 @@ class TimelineCommitStore:
                             authorized.add(shot)
                 cursor = previous
             if occupied or remaining:
-                reject("destination_occupied")
+                reject("destination_occupied",
+                       ("destination_occupied: conflicting shot id(s): " + ", ".join(sorted(occupied))
+                        if occupied else "destination_occupied"))
         destinations, fresh_items = {}, set()
         old_items = {s["shot_id"]: {i.get("item_id", i.get("id")) for i in s["payload"].get("items", [])}
                      for s in current["shot_revisions"]}
@@ -2244,7 +2263,8 @@ class TimelineCommitStore:
                 shot = root_identity(ref)[1]
                 if (self.conn.execute("SELECT 1 FROM project_shots WHERE id=?", (shot,)).fetchone()
                         or self.conn.execute("SELECT 1 FROM shot_revisions WHERE shot_id=?", (shot,)).fetchone()):
-                    reject("destination_occupied")
+                    reject("destination_occupied",
+                           f"destination_occupied: conflicting shot id: {shot}")
             elif kind == "item":
                 if (self.conn.execute("SELECT 1 FROM shot_items WHERE id=?", (ref,)).fetchone()
                         or self.conn.execute("SELECT 1 FROM shot_revisions s, json_each(s.payload_json, '$.items') i "
@@ -2306,10 +2326,12 @@ class TimelineCommitStore:
                     return replay
                 if context["request"].get("dry_run", False):
                     reject("dry_run_accept", status=422)
-                self._check_context(context)
-                self._check_head(context, prepared["expected_head"])
-                self._check_shot_destinations(context, prepared, inputs)
-                candidate, execution = self._validate(context, prepared, inputs)
+                from .timeline_commit_execution import commit_stage
+                with commit_stage("runtime_checks"):
+                    self._check_context(context)
+                    self._check_head(context, prepared["expected_head"])
+                    self._check_shot_destinations(context, prepared, inputs)
+                    candidate, execution = self._validate(context, prepared, inputs)
                 # Validation has accepted these exact records. Physical bindings
                 # identify the v2 recorder; native coverage completeness is not
                 # a separate submit-time obligation.
@@ -2322,24 +2344,25 @@ class TimelineCommitStore:
                     prepare_reference_projection,
                 )
                 reference_projection = None
-                try:
-                    previous_document = self.revision_closure(
-                        request["project_id"], request["timeline_id"], previous["revision_id"]
-                    )
-                    timeline = self.conn.execute(
-                        "SELECT version FROM timelines WHERE id=? AND project_id=?",
-                        (request["timeline_id"], request["project_id"]),
-                    ).fetchone()
-                    reference_projection = prepare_reference_projection(
-                        self.conn, candidate["canonical_document"], previous_document,
-                        next_version=int(timeline["version"]) + 1,
-                    )
-                except ReferenceProjectionError as exc:
-                    reject(exc.reason, exc.message, status=exc.status,
-                           diagnostic_reason=(
-                               "store_reference_projection_prepare_history"
-                               if exc.reason == "history_unavailable" else None
-                           ))
+                with commit_stage("base_load"):
+                    try:
+                        previous_document = self.revision_closure(
+                            request["project_id"], request["timeline_id"], previous["revision_id"]
+                        )
+                        timeline = self.conn.execute(
+                            "SELECT version FROM timelines WHERE id=? AND project_id=?",
+                            (request["timeline_id"], request["project_id"]),
+                        ).fetchone()
+                        reference_projection = prepare_reference_projection(
+                            self.conn, candidate["canonical_document"], previous_document,
+                            next_version=int(timeline["version"]) + 1,
+                        )
+                    except ReferenceProjectionError as exc:
+                        reject(exc.reason, exc.message, status=exc.status,
+                               diagnostic_reason=(
+                                   "store_reference_projection_prepare_history"
+                                   if exc.reason == "history_unavailable" else None
+                               ))
                 base = {"revision_id": request["base_revision_id"], "publication_id": request["base_publication_id"]}
                 modern = _is_v2_request(request, prepared["records"])
                 data = {"status": ("accepted" if previous == base else ("merged" if modern else "rebased")),
@@ -2356,9 +2379,10 @@ class TimelineCommitStore:
                 if modern and "steps" in prepared["records"]:
                     data["steps"] = prepared["records"]["steps"]
                 self._verification.current["accepting"] = True
-                self._persist_closure(candidate["canonical_document"])
-                result = self._publish(context, data, previous, prepared["records"], prepared["semantic_events"],
-                                       recorder_abi=recorder_abi, execution=execution)
+                with commit_stage("store_write"):
+                    self._persist_closure(candidate["canonical_document"])
+                    result = self._publish(context, data, previous, prepared["records"], prepared["semantic_events"],
+                                           recorder_abi=recorder_abi, execution=execution)
                 from .timeline_commit_reference_projection import (
                     apply_reference_projection,
                 )
