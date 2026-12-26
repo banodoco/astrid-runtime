@@ -2326,10 +2326,12 @@ class TimelineCommitStore:
                     return replay
                 if context["request"].get("dry_run", False):
                     reject("dry_run_accept", status=422)
-                self._check_context(context)
-                self._check_head(context, prepared["expected_head"])
-                self._check_shot_destinations(context, prepared, inputs)
-                candidate, execution = self._validate(context, prepared, inputs)
+                from .timeline_commit_execution import commit_stage
+                with commit_stage("runtime_checks"):
+                    self._check_context(context)
+                    self._check_head(context, prepared["expected_head"])
+                    self._check_shot_destinations(context, prepared, inputs)
+                    candidate, execution = self._validate(context, prepared, inputs)
                 # Validation has accepted these exact records. Physical bindings
                 # identify the v2 recorder; native coverage completeness is not
                 # a separate submit-time obligation.
@@ -2342,24 +2344,25 @@ class TimelineCommitStore:
                     prepare_reference_projection,
                 )
                 reference_projection = None
-                try:
-                    previous_document = self.revision_closure(
-                        request["project_id"], request["timeline_id"], previous["revision_id"]
-                    )
-                    timeline = self.conn.execute(
-                        "SELECT version FROM timelines WHERE id=? AND project_id=?",
-                        (request["timeline_id"], request["project_id"]),
-                    ).fetchone()
-                    reference_projection = prepare_reference_projection(
-                        self.conn, candidate["canonical_document"], previous_document,
-                        next_version=int(timeline["version"]) + 1,
-                    )
-                except ReferenceProjectionError as exc:
-                    reject(exc.reason, exc.message, status=exc.status,
-                           diagnostic_reason=(
-                               "store_reference_projection_prepare_history"
-                               if exc.reason == "history_unavailable" else None
-                           ))
+                with commit_stage("base_load"):
+                    try:
+                        previous_document = self.revision_closure(
+                            request["project_id"], request["timeline_id"], previous["revision_id"]
+                        )
+                        timeline = self.conn.execute(
+                            "SELECT version FROM timelines WHERE id=? AND project_id=?",
+                            (request["timeline_id"], request["project_id"]),
+                        ).fetchone()
+                        reference_projection = prepare_reference_projection(
+                            self.conn, candidate["canonical_document"], previous_document,
+                            next_version=int(timeline["version"]) + 1,
+                        )
+                    except ReferenceProjectionError as exc:
+                        reject(exc.reason, exc.message, status=exc.status,
+                               diagnostic_reason=(
+                                   "store_reference_projection_prepare_history"
+                                   if exc.reason == "history_unavailable" else None
+                               ))
                 base = {"revision_id": request["base_revision_id"], "publication_id": request["base_publication_id"]}
                 modern = _is_v2_request(request, prepared["records"])
                 data = {"status": ("accepted" if previous == base else ("merged" if modern else "rebased")),
@@ -2376,9 +2379,10 @@ class TimelineCommitStore:
                 if modern and "steps" in prepared["records"]:
                     data["steps"] = prepared["records"]["steps"]
                 self._verification.current["accepting"] = True
-                self._persist_closure(candidate["canonical_document"])
-                result = self._publish(context, data, previous, prepared["records"], prepared["semantic_events"],
-                                       recorder_abi=recorder_abi, execution=execution)
+                with commit_stage("store_write"):
+                    self._persist_closure(candidate["canonical_document"])
+                    result = self._publish(context, data, previous, prepared["records"], prepared["semantic_events"],
+                                           recorder_abi=recorder_abi, execution=execution)
                 from .timeline_commit_reference_projection import (
                     apply_reference_projection,
                 )
