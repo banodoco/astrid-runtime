@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-import subprocess
 import hashlib
+import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -56,6 +58,106 @@ def test_process_budget_preserves_independent_observations_and_edits(tmp_path, m
     link.unlink()
     link.symlink_to("different target")
     assert source_identity.capture_source_identity(runtime, agent)["dirty_hash"] != first["dirty_hash"]
+
+
+def _counted_git(monkeypatch, calls: list) -> None:
+    """Record every ``subprocess.run`` so a Git process can be counted."""
+    original = subprocess.run
+
+    def counted_run(argv, **kwargs):
+        calls.append(argv)
+        return original(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", counted_run)
+
+
+def test_unchanged_checkout_is_served_without_a_git_process(tmp_path: Path, monkeypatch) -> None:
+    runtime, agent = _repo(tmp_path / "runtime"), _repo(tmp_path / "agent")
+    for root in (runtime, agent):
+        for index in range(120):
+            (root / f"file-{index:03}").write_text(f"{root.name} {index}")
+        _git(root, "add", "file-*")
+        _git(root, "commit", "-qm", "many files")
+
+    calls: list = []
+    _counted_git(monkeypatch, calls)
+    first = source_identity.capture_source_identity(runtime, agent)
+    assert calls and all(call[0] == "git" for call in calls)
+    # The identity is remembered on the checkout it describes, not in the caller.
+    assert (runtime / ".git" / "astrid-source-identity.json").is_file()
+
+    calls.clear()
+    second = source_identity.capture_source_identity(runtime, agent)
+    assert calls == []
+    assert second == first
+
+    (runtime / "file-000").write_text("edited\n")
+    calls.clear()
+    changed = source_identity.capture_source_identity(runtime, agent)
+    assert any(call[0] == "git" for call in calls)
+    assert changed["dirty"] is True
+    assert changed["dirty_hash"] != first["dirty_hash"]
+
+
+def test_untracked_files_and_new_commits_invalidate_the_cache(tmp_path: Path, monkeypatch) -> None:
+    runtime, agent = _repo(tmp_path / "runtime"), _repo(tmp_path / "agent")
+    calls: list = []
+    _counted_git(monkeypatch, calls)
+    first = source_identity.capture_source_identity(runtime, agent)
+
+    calls.clear()
+    assert source_identity.capture_source_identity(runtime, agent) == first
+    assert calls == []
+
+    (agent / "stray.txt").write_text("untracked\n")
+    calls.clear()
+    added = source_identity.capture_source_identity(runtime, agent)
+    assert any(call[0] == "git" for call in calls)
+    assert added["dirty"] is True and added["dirty_hash"] != first["dirty_hash"]
+
+    (agent / "stray.txt").unlink()
+    assert source_identity.capture_source_identity(runtime, agent) == first
+
+    (agent / "next.txt").write_text("committed\n")
+    _git(agent, "add", "next.txt")
+    _git(agent, "commit", "-qm", "second")
+    committed = source_identity.capture_source_identity(runtime, agent)
+    assert committed["agent_head"] != first["agent_head"]
+    assert committed["dirty_hash"] != first["dirty_hash"]
+
+
+def test_a_fresh_process_serves_the_cache_without_a_git_process(tmp_path: Path) -> None:
+    runtime, agent = _repo(tmp_path / "runtime"), _repo(tmp_path / "agent")
+    (runtime / "tracked.txt").write_text("edited\n")
+    first = source_identity.capture_source_identity(runtime, agent)
+
+    # A connect is its own process: reuse must survive it, or the first caller of
+    # every command keeps paying for the same observation.
+    driver = tmp_path / "driver.py"
+    report = tmp_path / "calls.json"
+    driver.write_text(
+        "import json, subprocess, sys\n"
+        "calls = []\n"
+        "real = subprocess.run\n"
+        "def counted(argv, **kwargs):\n"
+        "    calls.append(argv[0] if isinstance(argv, (list, tuple)) and argv else str(argv))\n"
+        "    return real(argv, **kwargs)\n"
+        "subprocess.run = counted\n"
+        "from runtime_protocol.source_identity import capture_source_identity\n"
+        "identity = capture_source_identity(sys.argv[1], sys.argv[2])\n"
+        "with open(sys.argv[3], 'w', encoding='utf-8') as handle:\n"
+        "    json.dump({'calls': calls, 'identity': identity}, handle)\n",
+        encoding="utf-8",
+    )
+    checkout = Path(source_identity.__file__).resolve().parents[1]
+    completed = subprocess.run(
+        [sys.executable, str(driver), str(runtime), str(agent), str(report)],
+        cwd=checkout, capture_output=True, text=True, timeout=300,
+    )
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["calls"] == []
+    assert payload["identity"] == first
 
 
 def test_edit_after_raw_batch_is_detected(tmp_path: Path, monkeypatch):
