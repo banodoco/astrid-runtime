@@ -56,23 +56,27 @@ _MACH_ROW = {"pid": _MACH_PID, "uid": 501, "parent_pid": 1,
              "start_sec": _MACH_START, "start_usec": 11, "status": 2}
 _MACH_IDENTITY = {"pid": _MACH_PID, "uid": 501,
                   "birth_id": darwin._ps_lstart_birth(_MACH_START)}
-_ARGUMENTS = ["/usr/bin/python3", "-m", "astrid_runtime"]
-_LABEL = native_owner_peer.DARWIN_SERVICE_LABEL
-_LAUNCHCTL_SHOW = """gui/501/haus.astrid.runtime = {
+_LABEL = "haus.astrid.runtime.r1"
+_RUNTIME_SCRIPT = "import sys;from astrid_runtime.cli import main;sys.exit(main(['run','--profile','astrid']))"
+_ARGUMENTS = ["/usr/bin/python3", "-X", "utf8", "-I", "-c", _RUNTIME_SCRIPT]
+_LAUNCHCTL_SHOW = f"""gui/501/{_LABEL} = {{
 \tactive count = 1
-\tpath = /Users/x/Library/LaunchAgents/haus.astrid.runtime.plist
+\tpath = /Users/x/Library/LaunchAgents/{_LABEL}.plist
 \ttype = LaunchAgent
 \tstate = running
 
 \tprogram = /usr/bin/python3
-\targuments = {
-\t\t/usr/bin/python3
-\t\t-m
-\t\tastrid_runtime
-\t}
+\targuments = {{
+\t\t{_ARGUMENTS[0]}
+\t\t-X
+\t\tutf8
+\t\t-I
+\t\t-c
+\t\t{_RUNTIME_SCRIPT}
+\t}}
 
 \tpid = 4242
-}
+}}
 """
 
 
@@ -335,11 +339,13 @@ def _home(tmp_path, monkeypatch):
     return home
 
 
-def _install_launch_agent(home, manifest):
+def _install_launch_agent(home, manifest, *, name=None):
     agents = home / "Library" / "LaunchAgents"
     agents.mkdir(parents=True, exist_ok=True)
-    with open(agents / f"{_LABEL}.plist", "wb") as handle:
+    path = agents / f"{name or _LABEL}.plist"
+    with open(path, "wb") as handle:
         plistlib.dump(manifest, handle)
+    return path
 
 
 def _launchctl_print(monkeypatch, shown):
@@ -365,8 +371,8 @@ def test_the_launchd_probe_requires_the_manifest_and_the_running_pid(tmp_path, m
 @pytest.mark.parametrize("shown", [
     pytest.param(_LAUNCHCTL_SHOW.replace("pid = 4242", "pid = 7"), id="another-pid"),
     pytest.param(_LAUNCHCTL_SHOW.replace("state = running", "state = exited"), id="not-running"),
-    pytest.param(_LAUNCHCTL_SHOW.replace("\t\t-m\n", "\t\t--other\n"), id="rendered-arguments-differ"),
-    pytest.param("gui/501/haus.astrid.runtime = {\n}\n", id="no-pid"),
+    pytest.param(_LAUNCHCTL_SHOW.replace("\t\t-X\n", "\t\t--other\n"), id="rendered-arguments-differ"),
+    pytest.param(f"gui/501/{_LABEL} = {{\n}}\n", id="no-pid"),
 ])
 def test_the_launchd_probe_refuses_anything_but_this_owner(tmp_path, monkeypatch, shown):
     _install_launch_agent(_home(tmp_path, monkeypatch),
@@ -378,8 +384,9 @@ def test_the_launchd_probe_refuses_anything_but_this_owner(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("manifest", [
     pytest.param({"Label": _LABEL, "ProgramArguments": []}, id="no-arguments"),
-    pytest.param({"Label": "other.label", "ProgramArguments": _ARGUMENTS}, id="other-label"),
+    pytest.param({"Label": "", "ProgramArguments": _ARGUMENTS}, id="no-label"),
     pytest.param({"Label": _LABEL, "ProgramArguments": ["/usr/bin/python3", 7]}, id="not-strings"),
+    pytest.param({"Label": _LABEL, "ProgramArguments": ["/bin/date"]}, id="not-a-runtime-command"),
 ])
 def test_a_launch_agent_that_is_not_a_runtime_declaration_is_refused(tmp_path, monkeypatch, manifest):
     _install_launch_agent(_home(tmp_path, monkeypatch), manifest)
@@ -390,9 +397,144 @@ def test_a_launch_agent_that_is_not_a_runtime_declaration_is_refused(tmp_path, m
 
 
 def test_a_missing_launch_agent_is_refused(tmp_path, monkeypatch):
+    """No installed Runtime launch agent: launchd is never consulted."""
     _home(tmp_path, monkeypatch)
+    calls = _launchctl_print(monkeypatch, _LAUNCHCTL_SHOW)
+    with pytest.raises(process_binding.ProcessBindingError, match="launch agents are unreadable"):
+        native_owner_peer.launchd_service_main(_MACH_PID)
+    assert calls == []
+
+
+# --- The label comes from what the install registered ---------------------------
+
+def _record_label(home, label):
+    """The install records a label, as an R0-to-R1 handoff does."""
+    (home / ".local" / "share").mkdir(parents=True, exist_ok=True)
+    (home / ".local" / "share" / "astrid-install.json").write_text(json.dumps({"service_label": label}))
+
+
+def _boundary_unit(home, *, label=None, handoff=False):
+    # BoundaryRegistration._definition in the real R0 -> R1 installer.
+    program, data = home / "program", home / "data-r1"
+    args = [str(program / "bin" / "runtime"), "run", "--profile", "astrid", "--data-root", str(data)]
+    record = {"program_root": str(program), "data_root": str(data)}
+    if handoff:
+        record.update(data_root=str(home / "data-r0"), r1_data_root=str(data))
+    if label is not None:
+        record["service_label"] = label
+    selection = home / ".local" / "share" / "astrid-install.json"
+    selection.parent.mkdir(parents=True, exist_ok=True)
+    selection.write_text(json.dumps(record))
+    _install_launch_agent(home, {"Label": _LABEL, "ProgramArguments": args})
+    shown = _LAUNCHCTL_SHOW.replace("\n".join("\t\t" + a for a in _ARGUMENTS),
+                                    "\n".join("\t\t" + a for a in args))
+    return args, selection, shown
+
+
+@pytest.mark.parametrize("handoff", [False, True])
+@pytest.mark.parametrize("label", [None, _LABEL])
+def test_boundary_launcher_matches_the_recorded_program_and_data_roots(tmp_path, monkeypatch, handoff, label):
+    args, _, shown = _boundary_unit(_home(tmp_path, monkeypatch), label=label, handoff=handoff)
+    calls = _launchctl_print(monkeypatch, shown)
+    assert native_owner_peer.launchd_service_main(_MACH_PID) == {
+        "label": _LABEL, "pid": _MACH_PID, "program_arguments": args}
+    assert calls == [["launchctl", "print", f"gui/{os.getuid()}/{_LABEL}"]]
+
+
+@pytest.mark.parametrize("label", [None, _LABEL])
+@pytest.mark.parametrize("bad", ["program_root", "data_root", "uninstalled", "missing", "unreadable"])
+def test_boundary_launcher_refuses_without_matching_selection(tmp_path, monkeypatch, label, bad):
+    _, selection, shown = _boundary_unit(_home(tmp_path, monkeypatch), label=label)
+    if bad == "missing":
+        selection.unlink()
+    elif bad == "unreadable":
+        selection.write_text("{")
+    else:
+        selection.write_text(json.dumps({**json.loads(selection.read_text()),
+                                         bad: True if bad == "uninstalled" else str(tmp_path / "other")}))
+    calls = _launchctl_print(monkeypatch, shown)
+    with pytest.raises(process_binding.ProcessBindingError):
+        native_owner_peer.launchd_service_main(_MACH_PID)
+    assert calls == []
+
+
+def test_the_label_is_taken_from_the_recorded_handoff_label(tmp_path, monkeypatch):
+    home = _home(tmp_path, monkeypatch)
+    _record_label(home, _LABEL)
+    _install_launch_agent(home, {"Label": _LABEL, "ProgramArguments": list(_ARGUMENTS)})
+    calls = _launchctl_print(monkeypatch, _LAUNCHCTL_SHOW)
+    assert native_owner_peer.launchd_service_main(_MACH_PID)["label"] == _LABEL
+    assert calls == [["launchctl", "print", f"gui/{os.getuid()}/{_LABEL}"]]
+
+
+def test_a_recorded_label_is_authoritative_over_the_installed_plist(tmp_path, monkeypatch):
+    home = _home(tmp_path, monkeypatch)
+    _record_label(home, "haus.astrid.runtime")
+    _install_launch_agent(home, {"Label": _LABEL, "ProgramArguments": list(_ARGUMENTS)})
+    calls = _launchctl_print(monkeypatch, _LAUNCHCTL_SHOW)
     with pytest.raises(process_binding.ProcessBindingError, match="launch agent is unreadable"):
         native_owner_peer.launchd_service_main(_MACH_PID)
+    assert calls == []
+
+
+@pytest.mark.parametrize("label", [7, "", ["x"], "invalid/label", "two words", None])
+def test_a_malformed_recorded_label_is_refused(tmp_path, monkeypatch, label):
+    home = _home(tmp_path, monkeypatch)
+    _record_label(home, label)
+    _install_launch_agent(home, {"Label": _LABEL, "ProgramArguments": list(_ARGUMENTS)})
+    calls = _launchctl_print(monkeypatch, _LAUNCHCTL_SHOW)
+    with pytest.raises(process_binding.ProcessBindingError, match="malformed launch agent label"):
+        native_owner_peer.launchd_service_main(_MACH_PID)
+    assert calls == []
+
+
+def test_a_recorded_label_whose_plist_declares_another_label_is_refused(tmp_path, monkeypatch):
+    home = _home(tmp_path, monkeypatch)
+    _record_label(home, _LABEL)
+    _install_launch_agent(home, {"Label": "other.label", "ProgramArguments": list(_ARGUMENTS)})
+    calls = _launchctl_print(monkeypatch, _LAUNCHCTL_SHOW)
+    with pytest.raises(process_binding.ProcessBindingError, match="does not match its manifest"):
+        native_owner_peer.launchd_service_main(_MACH_PID)
+    assert calls == []
+
+
+def test_two_runtime_launch_agents_are_refused(tmp_path, monkeypatch):
+    home = _home(tmp_path, monkeypatch)
+    for label in (_LABEL, "haus.astrid.runtime"):
+        _install_launch_agent(home, {"Label": label, "ProgramArguments": list(_ARGUMENTS)}, name=label)
+    calls = _launchctl_print(monkeypatch, _LAUNCHCTL_SHOW)
+    with pytest.raises(process_binding.ProcessBindingError, match="no single installed Runtime launch agent"):
+        native_owner_peer.launchd_service_main(_MACH_PID)
+    assert calls == []
+
+
+def test_an_unreadable_neighbouring_plist_does_not_hide_the_runtime_agent(tmp_path, monkeypatch):
+    home = _home(tmp_path, monkeypatch)
+    _install_launch_agent(home, {"Label": _LABEL, "ProgramArguments": list(_ARGUMENTS)})
+    (home / "Library" / "LaunchAgents" / "com.third.party.plist").write_bytes(b"not a plist")
+    calls = _launchctl_print(monkeypatch, _LAUNCHCTL_SHOW)
+    assert native_owner_peer.launchd_service_main(_MACH_PID)["label"] == _LABEL
+    assert calls == [["launchctl", "print", f"gui/{os.getuid()}/{_LABEL}"]]
+
+
+def test_an_install_record_that_disagrees_with_its_marker_is_refused(tmp_path, monkeypatch):
+    home = _home(tmp_path, monkeypatch)
+    (home / ".local" / "share").mkdir(parents=True)
+    program = tmp_path / "program"
+    program.mkdir()
+    (program / "install.json").write_text(json.dumps({"service_label": _LABEL}))
+    (home / ".local" / "share" / "astrid-install.json").write_text(
+        json.dumps({"service_label": "haus.astrid.runtime", "program_root": str(program)}))
+    with pytest.raises(process_binding.ProcessBindingError, match="disagree"):
+        native_owner_peer.launchd_service_main(_MACH_PID)
+
+
+def test_no_launch_agents_directory_refuses_before_launchd(tmp_path, monkeypatch):
+    _home(tmp_path, monkeypatch)
+    calls = _launchctl_print(monkeypatch, _LAUNCHCTL_SHOW)
+    with pytest.raises(process_binding.ProcessBindingError, match="launch agents are unreadable"):
+        native_owner_peer.launchd_service_main(_MACH_PID)
+    assert calls == []
 
 
 # --- The Runtime boundary selects the fallback (patch C) ---------------------
