@@ -12,6 +12,7 @@ real macOS path is the ``darwin_native`` lane's.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,8 @@ import tempfile
 import threading
 
 import pytest
+
+from tests.lanes import requires_linux_tree_custody
 
 from astrid_runtime import runtime_boundary
 from astrid_runtime.bootstrap import BootstrapError, SourceProfile
@@ -577,6 +580,34 @@ def _assert_reaped(child):
         os.waitpid(child.pid, os.WNOHANG)
 
 
+@requires_linux_tree_custody
+def test_unbound_host_cannot_acquire_authority_when_pidfd_is_denied(monkeypatch):
+    """The sandbox profile must refuse custody before the host can signal."""
+    child = _unbound_child()
+    owner = services._DarwinHost(child)
+    attempted = []
+
+    def denied(pid):
+        attempted.append(pid)
+        raise OSError(errno.ENOSYS, "pidfd_open unavailable")
+
+    try:
+        # Reproduce seccomp's ENOSYS even on a developer host with pidfd support.
+        monkeypatch.setattr(platform, "pidfd_open", denied)
+        with pytest.raises(process_binding.ProcessBindingError, match="retained child pidfd is unavailable"):
+            owner.retain()
+        assert attempted == [child.pid]
+        assert owner.handle is None and owner.identity is None
+        assert owner.phase == "starting" and child.poll() is None
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+        _assert_reaped(child)
+
+
+# These cases use real child custody (Mach on macOS, pidfd on Linux).
+# Only the seccomp profile deselects them. The denied case above stays selected.
+@pytest.mark.needs_real_pidfd
 def test_an_unbound_darwin_host_is_withdrawn_and_reaped_not_refused():
     child = _unbound_child()
     owner, peer = _unbound_owner(child)
@@ -592,6 +623,7 @@ def test_an_unbound_darwin_host_is_withdrawn_and_reaped_not_refused():
         peer.close()
 
 
+@pytest.mark.needs_real_pidfd
 def test_withdrawal_escalates_to_kill_for_a_host_that_ignores_term():
     child = _unbound_child(ignore_term=True)
     owner, peer = _unbound_owner(child)
@@ -603,6 +635,7 @@ def test_withdrawal_escalates_to_kill_for_a_host_that_ignores_term():
         peer.close()
 
 
+@pytest.mark.needs_real_pidfd
 def test_a_settled_darwin_attempt_still_refuses_a_second_drain():
     child = _unbound_child()
     owner, peer = _unbound_owner(child)
@@ -618,6 +651,7 @@ def test_a_settled_darwin_attempt_still_refuses_a_second_drain():
         _assert_reaped(child)
 
 
+@pytest.mark.needs_real_pidfd
 def test_a_child_whose_incarnation_is_unprovable_is_never_signalled(monkeypatch):
     """A group is only signalled while the retained right still names the child."""
     child = _unbound_child()
@@ -641,6 +675,7 @@ def test_a_child_whose_incarnation_is_unprovable_is_never_signalled(monkeypatch)
         peer.close()
 
 
+@pytest.mark.needs_real_pidfd
 def test_withdraw_refuses_a_host_that_already_bound():
     child = _unbound_child()
     owner, peer = _unbound_owner(child)
@@ -656,6 +691,7 @@ def test_withdraw_refuses_a_host_that_already_bound():
         _assert_reaped(child)
 
 
+@pytest.mark.needs_real_pidfd
 def test_the_supervisor_withdraws_an_unbound_darwin_host(tmp_path):
     spec = services.ServiceSpec("pack-host", (sys.executable, "-I", "-c", "pass"),
                                 "always", ready_file="ready", ready_timeout=5)
