@@ -2,9 +2,11 @@
 
 from contextlib import closing
 import json
+import os
 
 import pytest
 
+from runtime_protocol import requirements_custody as custody
 from runtime_protocol.backup import create_backup, provision_backup_key, restore_backup, verify_restore_candidate
 from runtime_protocol.errors import ConflictError
 from runtime_protocol.revocation_journal import JOURNAL_NAME, KEY_NAME, LOCK_NAME
@@ -331,3 +333,136 @@ def test_backup_revocation_reapproval_retry_without_sqlite_receipt_cannot_reauth
         explicit = restored.reapprove_grant(first["grant_id"], "explicit-new", identity=ALICE)
         assert explicit["generation"] == renewed["generation"] + 1
         assert status(restored)["authorized"]
+
+
+def test_restore_binds_retained_witness_into_authenticated_handoff(tmp_path):
+    original, support = managed(tmp_path)
+    support.mkdir(parents=True, exist_ok=True)
+    binding = {"home_id": "home-1", "home_epoch": 1,
+               "realm_id": original.realm["id"], "issuer_policy": "policy-1"}
+    custody.provision_witness(support, binding)
+    early = tmp_path / "early"
+    with closing(original):
+        original.backup(early)
+    receipt = custody.reserve_operation(
+        support, binding, operation_id="11" * 16, header_sha256="aa" * 32,
+        lookup_sha256="bb" * 32, request_id="r1", resource_key="res-1")
+    assert receipt["sequence"] == 1
+    candidate = tmp_path / "candidate"
+    restore_backup(early, candidate, revocation_support_root=support, custody_binding=binding)
+    verified = verify_restore_candidate(candidate, revocation_support_root=support, custody_binding=binding)
+    witness = custody.read_witness(support, binding)
+    assert verified["handoff"]["requirements_custody"] == {
+        "key_id": receipt["key_id"], "sequence": 1,
+        "index_sha256": witness["index_sha256"], "realm_id": binding["realm_id"]}
+    # The receipt is under the handoff HMAC: tampering without recomputing it refuses.
+    handoff_path = candidate / "activation-handoff.json"
+    handoff = json.loads(handoff_path.read_text())
+    handoff["requirements_custody"]["sequence"] = 99
+    handoff_path.write_text(json.dumps(handoff))
+    with pytest.raises(ConflictError):
+        verify_restore_candidate(candidate, revocation_support_root=support, custody_binding=binding)
+
+
+def test_restore_with_explicit_binding_but_no_witness_fails_closed(tmp_path):
+    # A caller that names a custody binding asserts the witness exists. Its
+    # absence is refused, in contrast to the unmanaged discovery path below.
+    original, support = managed(tmp_path)
+    support.mkdir(parents=True, exist_ok=True)
+    binding = {"home_id": "home-1", "home_epoch": 1,
+               "realm_id": original.realm["id"], "issuer_policy": "policy-1"}
+    early = tmp_path / "early"
+    with closing(original):
+        original.backup(early)
+    destination = tmp_path / "destination"
+    with pytest.raises(ConflictError):
+        restore_backup(early, destination, revocation_support_root=support, custody_binding=binding)
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".destination.*"))
+
+
+def test_restore_without_any_witness_leaves_candidate_unmanaged(tmp_path):
+    # No provisioned witness and no named binding is an unmanaged home: the
+    # restore is exactly the pre-custody candidate, with no custody receipt.
+    original, support = managed(tmp_path)
+    support.mkdir(parents=True, exist_ok=True)
+    early = tmp_path / "early"
+    with closing(original):
+        original.backup(early)
+    candidate = tmp_path / "candidate"
+    restore_backup(early, candidate, revocation_support_root=support)
+    verified = verify_restore_candidate(candidate, revocation_support_root=support)
+    assert "requirements_custody" not in verified["handoff"]
+    # Provisioning custody afterwards makes that older candidate unusable.
+    custody.provision_witness(support, {"home_id": "home-1", "home_epoch": 1,
+                                        "realm_id": original.realm["id"], "issuer_policy": "policy-1"})
+    with pytest.raises(ConflictError, match="lacks requirements custody binding"):
+        verify_restore_candidate(candidate, revocation_support_root=support)
+
+
+@pytest.mark.parametrize("damage", ["tampered-key", "missing-ledger", "behind"])
+def test_verify_restore_candidate_refuses_tampered_missing_and_behind_witness(tmp_path, damage, monkeypatch):
+    original, support = managed(tmp_path)
+    support.mkdir(parents=True, exist_ok=True)
+    binding = {"home_id": "home-1", "home_epoch": 1,
+               "realm_id": original.realm["id"], "issuer_policy": "policy-1"}
+    custody.provision_witness(support, binding)
+    early = tmp_path / "early"
+    with closing(original):
+        original.backup(early)
+    custody.reserve_operation(
+        support, binding, operation_id="11" * 16, header_sha256="aa" * 32,
+        lookup_sha256="bb" * 32, request_id="r1", resource_key="res-1")
+    candidate = tmp_path / "candidate"
+    restore_backup(early, candidate, revocation_support_root=support, custody_binding=binding)
+    verify_restore_candidate(candidate, revocation_support_root=support, custody_binding=binding)
+    database = (candidate / "realm.sqlite3").read_bytes()
+    custody_root = support / custody.CUSTODY_DIR_NAME
+    if damage == "tampered-key":
+        (custody_root / custody.KEY_NAME).write_bytes(os.urandom(32))
+    elif damage == "missing-ledger":
+        (custody_root / custody.LEDGER_NAME).unlink()
+    else:
+        retained = custody.read_witness(support, binding)
+        monkeypatch.setattr(custody, "read_witness",
+                            lambda *args, **kwargs: {**retained, "sequence": 0})
+    with pytest.raises(ConflictError):
+        verify_restore_candidate(candidate, revocation_support_root=support, custody_binding=binding)
+    assert (candidate / "realm.sqlite3").read_bytes() == database
+
+
+def test_verify_restore_candidate_accepts_witness_ahead(tmp_path):
+    original, support = managed(tmp_path)
+    support.mkdir(parents=True, exist_ok=True)
+    binding = {"home_id": "home-1", "home_epoch": 1,
+               "realm_id": original.realm["id"], "issuer_policy": "policy-1"}
+    custody.provision_witness(support, binding)
+    early = tmp_path / "early"
+    with closing(original):
+        original.backup(early)
+    custody.reserve_operation(
+        support, binding, operation_id="11" * 16, header_sha256="aa" * 32,
+        lookup_sha256="bb" * 32, request_id="r1", resource_key="res-1")
+    candidate = tmp_path / "candidate"
+    restore_backup(early, candidate, revocation_support_root=support, custody_binding=binding)
+    # The witness legitimately advances after the restore recorded its floor.
+    custody.reserve_operation(
+        support, binding, operation_id="22" * 16, header_sha256="cc" * 32,
+        lookup_sha256="dd" * 32, request_id="r2", resource_key="res-2")
+    verified = verify_restore_candidate(candidate, revocation_support_root=support, custody_binding=binding)
+    assert verified["handoff"]["requirements_custody"]["sequence"] == 1
+
+
+def test_restore_witness_realm_mismatch_refuses(tmp_path):
+    original, support = managed(tmp_path)
+    support.mkdir(parents=True, exist_ok=True)
+    binding = {"home_id": "home-1", "home_epoch": 1,
+               "realm_id": "other-realm", "issuer_policy": "policy-1"}
+    custody.provision_witness(support, binding)
+    early = tmp_path / "early"
+    with closing(original):
+        original.backup(early)
+    destination = tmp_path / "destination"
+    with pytest.raises(ConflictError):
+        restore_backup(early, destination, revocation_support_root=support, custody_binding=binding)
+    assert not destination.exists()

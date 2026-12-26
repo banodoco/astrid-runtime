@@ -377,3 +377,15 @@ def test_crash_before_prepare_refuses_finalize_and_torn_ledger_refuses(tmp_path)
     ledger.write_bytes(b'{"payload":')
     with pytest.raises(ConflictError):
         custody.read_witness(support, BINDING)
+
+
+def test_witness_read_refuses_lower_sequence_and_foreign_realm(tmp_path):
+    support, receipt = provision(tmp_path)
+    reserve(support)  # advances the witness sequence to 1
+    assert custody.read_witness(support, BINDING, required_sequence=0)["sequence"] == 1
+    with pytest.raises(ConflictError):
+        custody.read_witness(support, BINDING, required_sequence=2)
+    with pytest.raises(ConflictError):
+        custody.read_witness(support, {**BINDING, "realm_id": "other"})
+    with pytest.raises(ConflictError):
+        custody.read_witness(support, BINDING, required_key_id="sha256:" + "0" * 64)

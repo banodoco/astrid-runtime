@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from contextlib import closing
 
 import pytest
@@ -229,3 +230,61 @@ def test_user_state_documents_are_in_the_sqlite_backup_not_the_json_export(tmp_p
         restored_root = backup_restore(original, tmp_path)
     with closing(RuntimeService(restored_root)) as restored:
         assert snapshot(restored) == before
+
+
+def test_activation_binds_candidate_to_retained_witness_and_excludes_old_session(tmp_path):
+    from runtime_protocol import requirements_custody as custody
+
+    with disposable_listener(tmp_path) as daemon:
+        original = daemon.service
+        support = tmp_path / "support"
+        early = tmp_path / "early"
+        seed_state(original, daemon)
+        original.backup(early)
+        stale = tmp_path / "stale-candidate"
+        original.restore(early, stale)
+        # Custody provisioned after the candidate: it predates the witness and
+        # must not activate, even though its bytes and handoff are authentic.
+        binding = {"home_id": "home-1", "home_epoch": 1,
+                   "realm_id": original.realm["id"], "issuer_policy": "policy-1"}
+        custody.provision_witness(support, binding)
+        with pytest.raises(ConflictError, match="lacks requirements custody binding"):
+            daemon.activate_candidate(stale)
+        assert daemon.service.health()["status"] == "ok"
+        assert stale.is_dir() and daemon.service.realm["id"] == binding["realm_id"]
+        # A fresh restore binds the retained witness under the handoff HMAC.
+        bound = tmp_path / "bound-candidate"
+        daemon.service.restore(early, bound)
+        receipt = json.loads((bound / "activation-handoff.json").read_text())["requirements_custody"]
+        assert receipt["key_id"] == custody.read_witness(support, binding)["key_id"]
+        assert receipt["sequence"] == 0 and receipt["realm_id"] == binding["realm_id"]
+        verifying_session = daemon.service.runtime_session_id
+        result = daemon.activate_candidate(bound)
+        assert result["state"] == "complete"
+        # Old sessions are excluded: activation boots a distinct session and
+        # rotates credentials, so no authority bound to the verifying session survives.
+        assert daemon.service.runtime_session_id != verifying_session
+        assert daemon.service.health()["status"] == "ok"
+        assert daemon.service.realm["id"] == binding["realm_id"]
+        assert daemon.service.runtime_session_id == daemon.service.health()["runtime_session_id"]
+
+
+def test_activation_refuses_candidate_whose_witness_was_lost(tmp_path):
+    from runtime_protocol import requirements_custody as custody
+
+    with disposable_listener(tmp_path) as daemon:
+        original = daemon.service
+        support = tmp_path / "support"
+        early = tmp_path / "early"
+        seed_state(original, daemon)
+        original.backup(early)
+        binding = {"home_id": "home-1", "home_epoch": 1,
+                   "realm_id": original.realm["id"], "issuer_policy": "policy-1"}
+        custody.provision_witness(support, binding)
+        candidate = tmp_path / "candidate"
+        original.restore(early, candidate)
+        (support / custody.CUSTODY_DIR_NAME / custody.LEDGER_NAME).unlink()
+        with pytest.raises(ConflictError, match="requirements custody"):
+            daemon.activate_candidate(candidate)
+        assert daemon.service.health()["status"] == "ok"
+        assert candidate.is_dir() and (tmp_path / "realm").is_dir()

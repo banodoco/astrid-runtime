@@ -1440,13 +1440,20 @@ class RuntimeDaemon:
             first = verify_restore_candidate(candidate, directory_identity=candidate_identity, revocation_support_root=self.support_root)
             if self.service.realm["id"] != first["manifest"].get("realm", {}).get("id"):
                 raise ConflictError("replacement realm identity does not match the live realm")
+            # The session that verified the candidate is the only one that may
+            # activate it. A restart between verification and publication
+            # must re-verify rather than publish under a session that never
+            # checked the candidate.
+            verifying_session = self.service.runtime_session_id
             self._write_replacement_state(state="verified", candidate=candidate, superseded=superseded, retain_superseded=retain_superseded)
             self.stop()
             self._write_replacement_state(state="owner_stopped", candidate=candidate, superseded=superseded, retain_superseded=retain_superseded)
             validate_parent(self.root, active_identity)
             validate_parent(candidate, candidate_identity)
             second = verify_restore_candidate(candidate, directory_identity=candidate_identity, revocation_support_root=self.support_root)
-            if second["database_sha256"] != first["database_sha256"]:
+            if (second["database_sha256"] != first["database_sha256"]
+                    or second["handoff"].get("requirements_custody") != first["handoff"].get("requirements_custody")
+                    or second["handoff"].get("revocation_journals") != first["handoff"].get("revocation_journals")):
                 raise ConflictError("replacement candidate changed during preparation")
             parent_fd = int(active_identity["_parent_fd"])
             os.rename(self.root.name, superseded.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
@@ -1462,6 +1469,11 @@ class RuntimeDaemon:
             self.instance_id = uuid.uuid4().hex
             self._replacement_admission_fd = candidate_admission
             self._start(rotate_credentials=True)
+            # Old sessions are excluded: the activated realm must boot a
+            # session distinct from the one that verified it, so no lease,
+            # receipt or authority bound to the verifying session survives.
+            if self.service.runtime_session_id == verifying_session:
+                raise ConflictError("replacement activated without a fresh runtime session")
             # The candidate is now serving requests. From this point onward
             # failures may affect bookkeeping or cleanup, never rollback.
             replacement_committed = True

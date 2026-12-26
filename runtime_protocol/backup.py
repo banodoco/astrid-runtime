@@ -610,6 +610,69 @@ def _revocation_snapshots(manifest, *, support_root=None, retained_roots=()):
     return snapshots
 
 
+def _custody_discovery_binding(support_root):
+    """The binding a provisioned retained witness declares for this home.
+
+    Only the declared binding is read here, never trusted: every field is
+    inside the ledger's HMAC, so the authenticated re-read in
+    :func:`_custody_witness` rejects a substituted declaration. No key,
+    lock or ledger is created; a home with no witness returns ``None``.
+    """
+    from .requirements_custody import CUSTODY_DIR_NAME, LEDGER_NAME
+
+    try:
+        root_fd = open_directory_chain(absolute_path(support_root))
+    except FileNotFoundError:
+        # No support root at all is an unmanaged home, not a lost witness.
+        return None
+    except (OSError, ValueError) as exc:
+        raise ConflictError("requirements custody support root cannot be opened safely") from exc
+    try:
+        try:
+            custody_fd = os.open(CUSTODY_DIR_NAME, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=root_fd)
+        except FileNotFoundError:
+            return None
+        try:
+            envelope = _json_at(custody_fd, LEDGER_NAME)
+        except (OSError, ValueError, UnicodeDecodeError, ConflictError) as exc:
+            # A custody root without its ledger is total witness loss.
+            raise ConflictError("requirements custody ledger is missing or invalid") from exc
+        finally:
+            os.close(custody_fd)
+    finally:
+        os.close(root_fd)
+    payload = envelope.get("payload") if isinstance(envelope, dict) else None
+    if not isinstance(payload, dict):
+        raise ConflictError("requirements custody ledger format is invalid")
+    return {field: payload.get(field) for field in ("home_id", "home_epoch", "realm_id", "issuer_policy")}
+
+
+def _custody_witness(support_root, custody_binding, realm_id):
+    """Authenticate the retained witness that governs one restored realm.
+
+    Fail closed on a missing, substituted or foreign witness. The witness is
+    a currentness anchor only; an older handoff floor is still compared by
+    the caller, because the witness legitimately advances after a restore.
+    """
+    from .requirements_custody import read_witness
+
+    if support_root is None:
+        raise ConflictError("requirements custody support root is missing")
+    binding = dict(custody_binding) if custody_binding is not None else _custody_discovery_binding(support_root)
+    if binding is None:
+        return None
+    if binding.get("realm_id") != realm_id:
+        raise ConflictError("requirements custody witness belongs to a different realm")
+    try:
+        return read_witness(support_root, binding)
+    except ConflictError as exc:
+        raise ConflictError(f"requirements custody witness cannot be verified: {exc}") from exc
+
+
+def _custody_receipt(state):
+    return {field: state[field] for field in ("key_id", "sequence", "index_sha256", "realm_id")}
+
+
 def _revocation_witnesses(snapshots):
     return {root: (None if snapshot is None else {
         "sequence": snapshot["sequence"],
@@ -677,7 +740,8 @@ def _replay_candidate_revocations(root_fd, snapshots):
 
 
 def verify_restore_candidate(candidate_dir: str | Path, *, directory_identity: Mapping[str, Any] | None = None,
-                             revocation_support_root: str | Path | None = None) -> dict:
+                             revocation_support_root: str | Path | None = None,
+                             custody_binding: Mapping[str, Any] | None = None) -> dict:
     """Verify a restored realm against its immutable backup handoff.
 
     This must run immediately before every activation and reuse.  In
@@ -728,6 +792,20 @@ def verify_restore_candidate(candidate_dir: str | Path, *, directory_identity: M
         if (handoff.get("source_database_sha256") != source_manifest.get("database_sha256")
                 or handoff.get("candidate_database_sha256") != candidate_db_hash):
             raise ConflictError("restore candidate SQLite bytes differ from its authenticated handoff")
+        custody = handoff.get("requirements_custody")
+        if custody is not None and (not isinstance(custody, dict)
+                                    or set(custody) != {"key_id", "sequence", "index_sha256", "realm_id"}):
+            raise ConflictError("invalid restore requirements custody receipt")
+        retained = _custody_witness(revocation_support_root, custody_binding, handoff.get("realm_id")) if revocation_support_root is not None else None
+        if custody is not None:
+            # The receipt is under the handoff HMAC. Re-read the retained
+            # witness: same key and realm, and never behind the recorded floor.
+            if retained is None or retained["key_id"] != custody["key_id"] or retained["realm_id"] != custody["realm_id"]:
+                raise ConflictError("restore candidate requirements custody witness is missing or changed")
+            if retained["sequence"] < custody["sequence"]:
+                raise ConflictError("restore candidate requirements custody witness is older than its recorded floor")
+        elif retained is not None:
+            raise ConflictError("restore candidate lacks requirements custody binding; prepare a fresh restore")
         witnesses = handoff.get("revocation_journals", {})
         if not isinstance(witnesses, dict):
             raise ConflictError("invalid restore revocation journal witnesses")
@@ -953,6 +1031,7 @@ def restore_backup(
     source_identity: Mapping[str, Any] | None = None,
     older_schema: bool = False,
     revocation_support_root: str | Path | None = None,
+    custody_binding: Mapping[str, Any] | None = None,
 ) -> dict:
     """Restore an authenticated backup into a new inactive realm.
 
@@ -1011,6 +1090,11 @@ def restore_backup(
                                          support_root=revocation_support_root)
         replayed = _replay_candidate_revocations(temporary_fd, snapshots)
         witnesses = _revocation_witnesses(snapshots)
+        # Bind the restored realm to its retained requirements witness when the
+        # support root holds one. The witness is only read, never initialized;
+        # a missing home witness leaves an unmanaged candidate exactly as before.
+        custody_state = (_custody_witness(revocation_support_root, custody_binding, verified["manifest"].get("realm", {}).get("id"))
+                         if revocation_support_root is not None else None)
         report, realm = _inspect_consolidated_realm(temporary_fd, older_schema=older_schema)
         if not realm or realm["id"] != verified["manifest"].get("realm", {}).get("id"):
             raise ConflictError("restored realm identity mismatch", details=report)
@@ -1019,6 +1103,8 @@ def restore_backup(
         if witnesses:
             handoff["revocation_journals"] = witnesses
             handoff["revocation_replayed"] = replayed
+        if custody_state is not None:
+            handoff["requirements_custody"] = _custody_receipt(custody_state)
         handoff["handoff_sha256"] = _authenticated_digest(handoff)
         handoff["handoff_hmac"] = hmac.new(auth_key, canonical_json(_auth_payload(handoff)).encode("utf-8"), hashlib.sha256).hexdigest()
         write_bytes_at(temporary_fd, "activation-handoff.json", (canonical_json(handoff) + "\n").encode())
@@ -1026,6 +1112,9 @@ def restore_backup(
                 verified["manifest"], support_root=revocation_support_root,
                 retained_roots=witnesses)) != witnesses:
             raise ConflictError("revocation journal changed during restore; retry")
+        if custody_state is not None and _custody_receipt(_custody_witness(
+                revocation_support_root, custody_binding, realm["id"])) != handoff["requirements_custody"]:
+            raise ConflictError("requirements custody witness changed during restore; retry")
         os.fsync(temporary_fd)
         os.close(temporary_fd)
         temporary_fd = -1
