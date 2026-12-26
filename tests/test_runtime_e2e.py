@@ -19,7 +19,7 @@ from runtime_protocol.daemon import RuntimeDaemon
 from runtime_protocol.store import RealmStore
 from runtime_protocol.errors import ConflictError, OwnerBusyError, ValidationError
 from astrid_runtime_client import ApiError, WorkspaceClient
-from http_helpers import Api
+from http_helpers import Api, client_receiving_authority
 from tests.runtime_credentials import provision_executor_token
 
 
@@ -169,7 +169,7 @@ def test_project_patch_and_run_cancel_retry_are_durable_and_idempotent(daemon, t
     retried = client.retry_run(failed.run_id, idempotency_key="run-retry")
     assert retried["status"] == "queued"
     assert client.retry_run(failed.run_id, idempotency_key="run-retry")["status"] == "queued"
-    events, _cursor = client.list_run_events(failed.run_id)
+    events, _cursor = client.list_run_events(failed.run_id, expected_authority=client_receiving_authority(client))
     assert [event.event_type for event in events][-2:] == ["task.retried", "run.retried"]
     second = worker.claim_task(executor_id="mutation-worker", capability_ids=["render.basic"], idempotency_key="mutation-claim-2", runtime_epoch=worker.health().runtime_epoch)
     assert second["fence"] > first["fence"] and second["attempt_id"] != first["attempt_id"]
