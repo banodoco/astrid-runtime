@@ -325,8 +325,15 @@ def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungrante
             runtime.wait(30)
     owned_process_groups.add_cleanup(stop_runtime)
 
+    _printed_full_log = []
     def log_tail():
-        return log_path.read_text(errors="replace")[-4000:]
+        # Disposable diagnosis (RULING R19-RUNTIME-190-RECONCILIATION-HOLD, b): emit the *entire* host
+        # runtime.log to stdout so CI carries the raw traceback the in-test [-4000:] window truncates.
+        text = log_path.read_text(errors="replace")
+        if not _printed_full_log:
+            _printed_full_log.append(True)
+            print("=== RUNTIME.LOG (full) ===\n" + text + "\n=== END RUNTIME.LOG ===", flush=True)
+        return text
 
     discovery_path = support / "discovery.json"
     deadline = time.monotonic() + 60
