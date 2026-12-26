@@ -8,6 +8,7 @@ RPC, request payload, or process signal.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from collections.abc import Mapping
 from pathlib import Path
@@ -445,23 +446,105 @@ def retain_legacy_service_owner(absent: OwnerPeerAbsent, *, expected, recorded_i
 
 # The only owner the legacy Darwin handoff below may ever stop: the unmanaged
 # macOS service a Release 9 installer launches. Release 9 predates Pinokio
-# management, so its identity carries no manager, and its launch agent is the
-# one label the installer declares.
+# management, so its identity carries no manager. Which launch agent that
+# install registered is never assumed: it is read from the install's own
+# records, or refused.
 RELEASE_9_OWNER_IDENTITY = {"release": 9, "managed_by": None}
-DARWIN_SERVICE_LABEL = "haus.astrid.runtime"
 
 
-def _launch_agent_arguments(label):
-    """The installed launch agent's declared ProgramArguments, else refuse."""
+def _read_install_json(path):
+    """One JSON object the installer wrote, or None when it is absent or unreadable."""
+    try:
+        with open(path, "rb") as handle:
+            value = json.load(handle)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _load_launch_agent(path):
+    """The launch agent manifest at ``path``, else refuse."""
     import plistlib
-    path = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
     try:
         with open(path, "rb") as handle:
             manifest = plistlib.load(handle)
     except (OSError, ValueError, plistlib.InvalidFileException) as exc:
         raise process_binding.ProcessBindingError(f"its launch agent is unreadable: {exc}") from exc
-    arguments = manifest.get("ProgramArguments") if isinstance(manifest, dict) else None
-    if (not isinstance(manifest, dict) or manifest.get("Label") != label
+    if not isinstance(manifest, dict):
+        raise process_binding.ProcessBindingError("its launch agent is not a Runtime service declaration")
+    return manifest
+
+
+
+
+def _installed_runtime_launch_agent():
+    """The label and manifest of the launch agent this install registered, else refuse.
+
+    An R0-to-R1 handoff records ``service_label`` in both the selection record
+    and the program's install marker; that recorded label is authoritative and
+    its plist must declare exactly it. A plain install records no label, so
+    the one plist under ``~/Library/LaunchAgents`` that declares itself a
+    Runtime service names it. Nothing here guesses: a record whose plist is
+    missing or disagrees, or no single Runtime declaration, refuses. An
+    unreadable plist that is not the selected declaration is no evidence
+    either way, so it never decides the label.
+    """
+    home = Path.home()
+    agents = home / "Library" / "LaunchAgents"
+    selection = _read_install_json(home / ".local" / "share" / "astrid-install.json")
+    program_root = selection.get("program_root") if selection else None
+    records = [selection] + ([_read_install_json(Path(program_root) / "install.json")]
+                                  if isinstance(program_root, str) and program_root else [])
+    recorded = None
+    for document in records:
+        if document is None:
+            continue
+        label = document.get("service_label")
+        if label is not None and (not isinstance(label, str) or not label):
+            raise process_binding.ProcessBindingError("the install records a malformed launch agent label")
+        if recorded is not None and label is not None and label != recorded:
+            raise process_binding.ProcessBindingError("the install records disagree about the launch agent label")
+        recorded = recorded or label
+    if recorded is not None:
+        manifest = _load_launch_agent(agents / f"{recorded}.plist")
+        if manifest.get("Label") != recorded:
+            raise process_binding.ProcessBindingError(
+                f"its recorded launch agent label {recorded!r} does not match its manifest")
+        return recorded, manifest
+    try:
+        names = sorted(path.name for path in agents.iterdir() if path.name.endswith(".plist"))
+    except OSError as exc:
+        raise process_binding.ProcessBindingError(f"its launch agents are unreadable: {exc}") from exc
+    runtime_services = []
+    for name in names:
+        path = agents / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            manifest = _load_launch_agent(path)
+        except process_binding.ProcessBindingError:
+            continue
+        label = manifest.get("Label")
+        if isinstance(label, str) and label and _declares_runtime_service(manifest):
+            runtime_services.append((label, manifest))
+    if len(runtime_services) != 1:
+        raise process_binding.ProcessBindingError(
+            f"no single installed Runtime launch agent was found ({len(runtime_services)} candidates)")
+    return runtime_services[0]
+
+
+def _declares_runtime_service(manifest):
+    """Whether a launch agent manifest declares the Runtime's service command."""
+    arguments = manifest.get("ProgramArguments")
+    return (isinstance(arguments, list) and arguments
+            and all(isinstance(argument, str) and argument for argument in arguments)
+            and any("astrid_runtime.cli" in argument for argument in arguments))
+
+
+def _launch_agent_arguments(label, manifest):
+    """The installed launch agent's declared ProgramArguments, else refuse."""
+    arguments = manifest.get("ProgramArguments")
+    if (manifest.get("Label") != label
             or not isinstance(arguments, list) or not arguments
             or any(not isinstance(argument, str) or not argument for argument in arguments)):
         raise process_binding.ProcessBindingError("its launch agent is not a Runtime service declaration")
@@ -492,19 +575,21 @@ def _launchctl_service_record(shown):
 
 
 def launchd_service_main(pid):
-    """This user's own launchd's record that ``pid`` runs the Runtime launch agent.
+    """This user's own launchd's record that ``pid`` runs the installed Runtime launch agent.
 
-    The kernel names nothing here; the installed launch agent manifest must
-    declare the label, and the user's launchd must report that same label
-    running as exactly this PID with the manifest's ProgramArguments. Both are
-    read afresh on every call, so the caller can repeat them around the
-    retained Mach right. A rendered argument list that differs from the
-    manifest refuses; that is the safe direction.
+    The kernel names nothing here. The launch agent the install actually
+    registered is derived from the install's own records (never assumed), the
+    installed manifest must declare it, and the user's launchd must report
+    that same label running as exactly this PID with the manifest's
+    ProgramArguments. All are read afresh on every call, so the caller can
+    repeat them around the retained Mach right. A rendered argument list that
+    differs from the manifest refuses; that is the safe direction.
     """
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         raise process_binding.ProcessBindingError("its PID is invalid")
-    arguments = _launch_agent_arguments(DARWIN_SERVICE_LABEL)
-    target = f"gui/{os.getuid()}/{DARWIN_SERVICE_LABEL}"
+    label, manifest = _installed_runtime_launch_agent()
+    arguments = _launch_agent_arguments(label, manifest)
+    target = f"gui/{os.getuid()}/{label}"
     try:
         shown = subprocess.run(
             ["launchctl", "print", target], check=True, capture_output=True, text=True,
@@ -516,7 +601,7 @@ def launchd_service_main(pid):
     if record["pid"] != pid or record["program_arguments"] != arguments:
         raise process_binding.ProcessBindingError(
             f"launchd reports {target} as pid {record['pid']}, not this owner")
-    return {"label": DARWIN_SERVICE_LABEL, "pid": pid, "program_arguments": arguments}
+    return {"label": label, "pid": pid, "program_arguments": arguments}
 
 
 def _retain_darwin_service_main(expected, *, attest):
