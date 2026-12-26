@@ -1393,8 +1393,19 @@ class LocalRuntimeBoundary:
                                 native = retained.enter_context(retain_legacy_service_owner(
                                     absent, expected=identity, recorded_identity=recorded_owner_identity()))
                         elif sys.platform == "darwin":
-                            from runtime_protocol.native_owner_peer import retain_owner_peer
-                            native = retained.enter_context(retain_owner_peer(expected_instance, expected=identity))
+                            from runtime_protocol.native_owner_peer import (
+                                OwnerPeerAbsent, retain_legacy_darwin_service_owner, retain_owner_peer,
+                            )
+                            try:
+                                native = retained.enter_context(retain_owner_peer(expected_instance, expected=identity))
+                            except OwnerPeerAbsent as absent:
+                                # A Release 9 owner never binds the rendezvous,
+                                # but a missing one alone identifies nothing: this
+                                # re-raises the refusal unless the owner's own
+                                # records say Release 9 and launchd and the kernel
+                                # then prove it. Every fence above still applies.
+                                native = retained.enter_context(retain_legacy_darwin_service_owner(
+                                    absent, expected=identity, recorded_identity=recorded_owner_identity()))
                         custody = NativeProcessCustody(support, identity, authority=native)
                         custody.signal(platform.TERM, validate=lambda: validate_before_signal(require_health=require_health))
                         deadline = time.monotonic() + shutdown_grace
@@ -1419,9 +1430,18 @@ class LocalRuntimeBoundary:
             with ExitStack() as retained:
                 native = None
                 if sys.platform == "darwin":
-                    from runtime_protocol.native_owner_peer import retain_owner_peer
+                    from runtime_protocol.native_owner_peer import (
+                        OwnerPeerAbsent, retain_legacy_darwin_service_owner, retain_owner_peer,
+                    )
                     try:
-                        native = retained.enter_context(retain_owner_peer(expected_instance, expected=identity))
+                        try:
+                            native = retained.enter_context(retain_owner_peer(expected_instance, expected=identity))
+                        except OwnerPeerAbsent as absent:
+                            # Release 9 never binds the rendezvous, but a missing
+                            # one alone identifies nothing: launchd and the kernel
+                            # must still prove the exact owner before any signal.
+                            native = retained.enter_context(retain_legacy_darwin_service_owner(
+                                absent, expected=identity, recorded_identity=recorded_owner_identity()))
                     except process_binding.ProcessBindingError as exc:
                         raise BootstrapError(f"Runtime detached owner authority refused: {exc}") from exc
                 loaded = load_sealed_capability(support / ACTIVE_CAPABILITY_NAME, expected_identity=identity)

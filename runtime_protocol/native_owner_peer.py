@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Mapping
 from pathlib import Path
 import socket
 import stat
@@ -258,12 +259,20 @@ def _retain_darwin_owner_peer(instance_id, *, expected):
     handle = None
     try:
         address = Path(_address(instance_id))
-        root_identity = _path_identity(address.parent, directory=True)
-        socket_identity = _path_identity(address, directory=False)
-        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
+            # Only the probe may report an unbound rendezvous: an absent owner
+            # directory, an absent socket, or a stale one nothing listens on.
+            # Every answering peer is still held to the incarnation checks
+            # below, with no fallback.
+            root_identity = _path_identity(address.parent, directory=True)
+            socket_identity = _path_identity(address, directory=False)
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             connection.settimeout(2.0)
             connection.connect(str(address))
+        except (FileNotFoundError, ConnectionRefusedError) as exc:
+            raise OwnerPeerAbsent(
+                f"native Darwin Runtime owner authority unavailable: {exc}") from exc
+        try:
             if connection.recv(1) != b"\0":
                 raise process_binding.ProcessBindingError("native Darwin owner rendezvous did not acknowledge")
             # The live kernel peer, not the file name or cached identity, is
@@ -282,6 +291,8 @@ def _retain_darwin_owner_peer(instance_id, *, expected):
         # A failed close also prevents transfer of the retained authority.
         connection.close()
         return handle
+    except OwnerPeerAbsent:
+        raise
     except BaseException as primary:
         if handle is not None:
             try:
@@ -428,5 +439,151 @@ def retain_legacy_service_owner(absent: OwnerPeerAbsent, *, expected, recorded_i
     except process_binding.ProcessBindingError as exc:
         raise process_binding.ProcessBindingError(
             f"{absent} (the owner records Release 15, which serves no owner-peer rendezvous; "
+            f"legacy ownership was not proven: {exc})"
+        ) from exc
+
+
+# The only owner the legacy Darwin handoff below may ever stop: the unmanaged
+# macOS service a Release 9 installer launches. Release 9 predates Pinokio
+# management, so its identity carries no manager, and its launch agent is the
+# one label the installer declares.
+RELEASE_9_OWNER_IDENTITY = {"release": 9, "managed_by": None}
+DARWIN_SERVICE_LABEL = "haus.astrid.runtime"
+
+
+def _launch_agent_arguments(label):
+    """The installed launch agent's declared ProgramArguments, else refuse."""
+    import plistlib
+    path = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+    try:
+        with open(path, "rb") as handle:
+            manifest = plistlib.load(handle)
+    except (OSError, ValueError, plistlib.InvalidFileException) as exc:
+        raise process_binding.ProcessBindingError(f"its launch agent is unreadable: {exc}") from exc
+    arguments = manifest.get("ProgramArguments") if isinstance(manifest, dict) else None
+    if (not isinstance(manifest, dict) or manifest.get("Label") != label
+            or not isinstance(arguments, list) or not arguments
+            or any(not isinstance(argument, str) or not argument for argument in arguments)):
+        raise process_binding.ProcessBindingError("its launch agent is not a Runtime service declaration")
+    return list(arguments)
+
+
+def _launchctl_service_record(shown):
+    """The one service's ``state``, ``pid`` and rendered ``arguments``."""
+    fields = {"state": None, "pid": None, "arguments": None}
+    lines, index = shown.splitlines(), 0
+    while index < len(lines):
+        key, separator, value = lines[index].strip().partition(" = ")
+        index += 1
+        if not separator or key not in fields:
+            continue
+        if key == "arguments" and fields[key] is None and value.strip() == "{":
+            collected = []
+            while index < len(lines) and lines[index].strip() != "}":
+                collected.append(lines[index].strip())
+                index += 1
+            fields[key] = collected
+        elif fields[key] is None:
+            fields[key] = value.strip()
+    if fields["state"] != "running" or not (fields["pid"] or "").isdigit() or fields["arguments"] is None:
+        raise process_binding.ProcessBindingError(
+            f"launchd does not report it running (state={fields['state']}, pid={fields['pid']})")
+    return {"state": fields["state"], "pid": int(fields["pid"]), "program_arguments": fields["arguments"]}
+
+
+def launchd_service_main(pid):
+    """This user's own launchd's record that ``pid`` runs the Runtime launch agent.
+
+    The kernel names nothing here; the installed launch agent manifest must
+    declare the label, and the user's launchd must report that same label
+    running as exactly this PID with the manifest's ProgramArguments. Both are
+    read afresh on every call, so the caller can repeat them around the
+    retained Mach right. A rendered argument list that differs from the
+    manifest refuses; that is the safe direction.
+    """
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        raise process_binding.ProcessBindingError("its PID is invalid")
+    arguments = _launch_agent_arguments(DARWIN_SERVICE_LABEL)
+    target = f"gui/{os.getuid()}/{DARWIN_SERVICE_LABEL}"
+    try:
+        shown = subprocess.run(
+            ["launchctl", "print", target], check=True, capture_output=True, text=True,
+            timeout=10, stdin=subprocess.DEVNULL,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise process_binding.ProcessBindingError(f"launchd could not describe {target}: {exc}") from exc
+    record = _launchctl_service_record(shown)
+    if record["pid"] != pid or record["program_arguments"] != arguments:
+        raise process_binding.ProcessBindingError(
+            f"launchd reports {target} as pid {record['pid']}, not this owner")
+    return {"label": DARWIN_SERVICE_LABEL, "pid": pid, "program_arguments": arguments}
+
+
+def _retain_darwin_service_main(expected, *, attest):
+    """Pin a pre-rendezvous Darwin owner its own launchd attests, by Mach right.
+
+    Only for a Release 9 (or earlier) macOS Runtime owner, which never binds
+    the owner-peer rendezvous. ``attest(pid)`` must return the caller's own
+    launchd's record that this exact PID runs the installed Runtime launch
+    agent as the manifest declares, or raise. The record is read before and
+    again after the Mach right is held, and the held right must still name the
+    expected kernel incarnation and audit token, so a reused PID, a replaced
+    job or an exec replacement refuses. Deliberately not a general retain_pid.
+    """
+    from . import darwin_process_binding as darwin
+    if not callable(attest):
+        raise process_binding.ProcessBindingError("Darwin service-manager attestation is unavailable")
+    pid = expected.get("pid") if isinstance(expected, Mapping) else None
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        raise process_binding.ProcessBindingError("native Darwin owner PID is invalid")
+    handle = None
+    try:
+        before = attest(pid)
+        if not before:
+            raise process_binding.ProcessBindingError("launchd does not attest the expected owner")
+        native, row, value = darwin._capture(pid, expected=expected)
+        try:
+            handle = darwin.PeerHandle(native, row, value, _factory=darwin._FACTORY)
+        except BaseException as error:
+            native._release_after_failure(error)
+            raise
+        if attest(pid) != before:
+            raise process_binding.ProcessBindingError(
+                "launchd attestation changed while retaining the owner")
+        handle.verify(expected)
+        return handle
+    except BaseException as primary:
+        if handle is not None:
+            try:
+                handle.close()
+            except BaseException as cleanup:
+                _append_release_error(primary, cleanup)
+        raise
+
+
+def retain_legacy_darwin_service_owner(absent: OwnerPeerAbsent, *, expected, recorded_identity, attest=None):
+    """Retain a positively identified Release 9 owner, which serves no rendezvous.
+
+    ``recorded_identity`` is the startup identity the selected owner itself
+    recorded in its discovery file and serves from health, agreeing. Unless it
+    is exactly a Release 9 install's, ``absent`` is re-raised unchanged: a
+    missing rendezvous alone never selects this path. For a Release 9 owner,
+    the user's own launchd must report the installed Runtime launch agent
+    running as the exact PID, with the manifest's ProgramArguments, and the
+    retained Mach right must name that same kernel incarnation and audit
+    token. Both are read before and again after the right is held. Release 9's
+    operator stopped its own owner after the caller's identity fences; those
+    fences still run.
+    """
+    if not isinstance(absent, OwnerPeerAbsent):
+        raise process_binding.ProcessBindingError("native Darwin Runtime owner authority unavailable")
+    if recorded_identity != RELEASE_9_OWNER_IDENTITY:
+        raise absent
+    service = attest if attest is not None else launchd_service_main
+    try:
+        return _retain_darwin_service_main(expected, attest=service)
+    except process_binding.ProcessBindingError as exc:
+        raise process_binding.ProcessBindingError(
+            f"{absent} (the owner records Release 9, which serves no owner-peer rendezvous; "
             f"legacy ownership was not proven: {exc})"
         ) from exc

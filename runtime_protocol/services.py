@@ -354,12 +354,58 @@ class _DarwinHost:
         self.check_owner()
         self.send(["ack", self.attempt, kind])
 
+    def withdraw(self, grace):
+        """Stop and reap a child that never bound the rendezvous.
+
+        A child that never sent ``bind`` wrote nothing, was admitted no helper
+        and was granted no custody, so there is no exchange to resume and no
+        result that could be lost. Terminate its private process group and
+        consume the one original wait through the same guarded reaper as every
+        other attempt, exactly as the Linux drain does for a peer that never
+        came up. Every admitted member is required to stay in this group, so
+        the group is the whole scope and no settlement is ever recorded here.
+        """
+        with self.guard:
+            if self.phase != "starting":
+                raise RuntimeError("Darwin foreground host is not an unbound child")
+            self.phase = "withdrawing"
+            self.channel.close()
+            self.process.stdin.close()
+            for signum, timeout in ((platform.TERM, grace), (platform.KILL, max(2.0, grace))):
+                try:
+                    # The private group is only signalled while the retained
+                    # right still names this exact live child in this session.
+                    # A gone or unprovable incarnation is reaped, never signalled.
+                    self.verify_live()
+                except (OSError, RuntimeError):
+                    pass
+                else:
+                    try:
+                        platform.signal_tree(self.process, signum)
+                    except ProcessLookupError:
+                        pass
+                try:
+                    self.wait(max(0.1, timeout))
+                except TimeoutError:
+                    continue
+                break
+            else:
+                raise RuntimeError("Darwin foreground host survived withdrawal")
+            self.handle.close()
+            self.phase = "withdrawn"
+            return self.exit_code
+
     def drain(self, grace):
         """Single private exchange with the original measured foreground parent.
 
         No file authorizes cleanup. A timed-out consume can resume in place,
         without resending the request or accepting a second result.
         """
+        if self.phase == "starting":
+            # Never bound: no exchange began and no registration exists, so
+            # nothing can be settled. Stop the private group and reap the
+            # original child instead of refusing the whole teardown.
+            return self.withdraw(grace)
         with self.guard:
             deadline = time.monotonic() + max(grace, 0.1)
             if self.phase == "running":
