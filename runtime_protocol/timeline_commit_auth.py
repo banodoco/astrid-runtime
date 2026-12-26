@@ -2077,11 +2077,25 @@ def _inverse_stage_boundaries(boundary, output, step, records, accepted, origina
             sibling = [item for item in source_bindings
                        if item.get("physical_ref") == binding.get("edge_before")
                        and item.get("successor") == binding.get("edge_after")]
-            require(len(sibling) == 1 and sibling[0].get("owner") == owner
-                    and sibling[0].get("owners") == [owner]
-                    and sibling[0].get("edge_before") == source_new
-                    and sibling[0].get("edge_after") == source_old,
-                    "inverse stage source materialization has no authenticated sibling edge")
+            if old == before_shot and new == after_shot and before_internal == after_internal:
+                # A shot-only edit (for example a metadata change) replaces
+                # the shot but keeps its internal timeline. The forward
+                # materialization emits no edge for an unchanged revision.
+                # Authenticate the retained image itself on both boundaries.
+                retained = stage_before.get(before_internal)
+                require(not sibling and retained is not None
+                        and value_equal(retained, stage_after.get(after_internal))
+                        and retained.get("revision_id") == before_internal.partition(":")[2]
+                        and retained.get("content_digest") == digest(retained["payload"])
+                        and _physical_owner(stage_before, before_internal) == (occurrence, before_row["shot_id"])
+                        and _physical_owner(stage_after, after_internal) == (occurrence, after_row["shot_id"]),
+                        "inverse stage source materialization has no authenticated retained internal image")
+            else:
+                require(len(sibling) == 1 and sibling[0].get("owner") == owner
+                        and sibling[0].get("owners") == [owner]
+                        and sibling[0].get("edge_before") == source_new
+                        and sibling[0].get("edge_after") == source_old,
+                        "inverse stage source materialization has no authenticated sibling edge")
             require((old, new) not in [(item[0], item[1]) for item in transitions],
                     "inverse stage materialization has an ambiguous successor")
             transitions.append((old, new, before_internal, after_internal,
