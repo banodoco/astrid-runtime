@@ -57,6 +57,7 @@ LEGACY_TABLES = frozenset(
 )
 NEW_TABLES = frozenset({
     "runtime_schema", "managed_output_associations", "managed_output_lifecycle", "user_preferences", "user_app_state", "task_specs",
+    "project_document_owners",
     "internal_timeline_revisions", "shot_revisions", "parent_composition_revisions",
     "shot_revision_heads", "parent_composition_heads", "composition_revision_occurrences",
     "composition_revision_dependencies",
@@ -354,6 +355,11 @@ def _canonical_shape_for(version: int, *, family: str | None = None) -> tuple[se
         raise ValidationError(f"canonical schema version {version} is not supported")
     tables = set(REQUIRED_SCHEMA_TABLES)
     columns = {table: set(values) for table, values in REQUIRED_SCHEMA_COLUMNS.items()}
+    if version < SCHEMA_VERSION:
+        # The project_document_owners relation is the v33 ownership addition;
+        # every historical target (C24-C32, H31, M32, TL32) predates it.
+        tables.discard("project_document_owners")
+        columns.pop("project_document_owners", None)
     if version == 32 and family not in {"M32", "TL32"}:
         raise ValidationError("v32 shape requires the classified M32 or TL32 family")
     if version < APP_STATE_TARGET_SCHEMA_VERSION or family == "H31":
@@ -854,6 +860,19 @@ def _apply_v32_to_v33(connection: sqlite3.Connection, family: str) -> dict[str, 
         connection.execute(GENERATION_TAG_INDEX_SQL)
     else:
         raise ValidationError("unsupported v32 migration family")
+    if "project_document_owners" not in _tables(connection):
+        # The v33 owner relation, verbatim from canonical_schema.py.
+        connection.execute(
+            """
+            CREATE TABLE project_document_owners (
+                document_id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL,
+                realm_id TEXT NOT NULL REFERENCES realm(id),
+                actor_id TEXT NOT NULL CHECK (length(actor_id) > 0),
+                FOREIGN KEY(project_id, document_id) REFERENCES project_documents(project_id, id) ON DELETE CASCADE
+            )
+            """
+        )
     connection.execute("UPDATE runtime_schema SET version=33 WHERE id=1")
     return {"source_schema_version": 32, "target_schema_version": 33, "source_family": family}
 

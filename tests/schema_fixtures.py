@@ -15,5 +15,7 @@ def walk_back_to_v30(connection: sqlite3.Connection) -> None:
         "timeline_document_input_contents",
     ):
         connection.execute(f"DROP TABLE {table}")
+    # v33 adds the document-owner relation; every pre-v33 layout predates it.
+    connection.execute("DROP TABLE project_document_owners")
     connection.execute("UPDATE runtime_schema SET version=30 WHERE id=1")
 
