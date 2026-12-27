@@ -60,8 +60,8 @@
     "contract/schemas/task.json": "sha256:696d1a9c3feda8ffcec3ed360fe4ecc49b4ef44a590a802b9cf1958ce555a230",
     "contract/schemas/timeline-clip-replacement.json": "sha256:844cf65e5647f89eef6e5787371def679bd5379211b322da5489e44e0372ab31",
     "contract/schemas/timeline-commit.json": "sha256:3654ca3c68f5b3d2022ee91f532aa388b198033d6ae54cda8d8b25cecf739815",
-    "contract/schemas/timeline-config.schema.json": "sha256:599f6fc2ff76a3385f99427f5861a81f3eb1b5c4232a5017fc143f0a154741cf",
-    "contract/schemas/timeline-config.schema.provenance.json": "sha256:783a17643256c0640219d91fd62310978b64421c38954c8d32a286da107bef0d",
+    "contract/schemas/timeline-config.schema.json": "sha256:c943442bffee6a6926fe3996b7a025632637345e1e319910e26009af6e11f4c3",
+    "contract/schemas/timeline-config.schema.provenance.json": "sha256:cf69dcd5d3a8e9542e66bf6d5b1e6f70a74b7dbc5aa927bd2c1199d33e3bb048",
     "contract/schemas/timeline-diff.json": "sha256:ad112dd68ca71fa349dd654109f5f67284b761263f85107c083846aa039c1d88",
     "contract/schemas/timeline-import.json": "sha256:dc275a3612867b446101ac0bca9287a7f59b43199f7fed32bfaddb28520c3bf9",
     "contract/schemas/timeline-inspection-result.json": "sha256:67eae8bffc92ecc47817dc48ea3c68e2a22a8e903f7e371942bfb5d3721af1bf",
@@ -86,8 +86,8 @@
     "packages/typescript/src/timeline-commit-types.ts": "sha256:20793264436c663a3b4409125c066c60850072b8305fa9ab98a0f2785ffe5322",
     "packages/typescript/tsconfig.json": "sha256:48bc718286b70c7ff5af00d1adfea37ad7c7f8820d3050117dc9d6aea239181b",
     "runtime_protocol/schemas/host-source-closure-v1.json": "sha256:5bf56adc79b3b5c3bf1c04698776b7ead17d85e3c32b2e5538d16ecc4290377c",
-    "runtime_protocol/schemas/timeline-commit-bundle.json": "sha256:ce5490aedf1b2932f01219c0e317468ecf397cd9c1f715152faa62d3fa0694f2"
+    "runtime_protocol/schemas/timeline-commit-bundle.json": "sha256:76a3cdc2c715952b4760eb4d46ff1a85784ce0216ab92f367d4a0a85d118de58"
   },
   "producer": "astrid-runtime",
-  "version": "sha256:317a58d02c6e3b8dc346a0aeef0886068aec74e978e07d1f2bf1565585e58474"
+  "version": "sha256:184974d964bec3e889e6245b6abb11411799b9e7654b55c9ecc938ea58ec8c18"
 }

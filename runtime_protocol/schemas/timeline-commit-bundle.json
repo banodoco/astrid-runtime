@@ -5933,7 +5933,32 @@
               "type": "string"
             },
             "fps": {
-              "type": "number"
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": true,
+                  "properties": {
+                    "denominator": {
+                      "type": "number"
+                    },
+                    "numerator": {
+                      "type": "number"
+                    }
+                  },
+                  "type": "object"
+                },
+                {
+                  "items": {
+                    "type": "number"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             "generationId": {
               "type": "string"
@@ -6378,7 +6403,32 @@
               "type": "string"
             },
             "fps": {
-              "type": "number"
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": true,
+                  "properties": {
+                    "denominator": {
+                      "type": "number"
+                    },
+                    "numerator": {
+                      "type": "number"
+                    }
+                  },
+                  "type": "object"
+                },
+                {
+                  "items": {
+                    "type": "number"
+                  },
+                  "type": "array"
+                }
+              ]
             },
             "resolution": {
               "type": "string"
