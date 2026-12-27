@@ -175,34 +175,39 @@ def test_start_still_refuses_damaged_receipts(service, damage, reason):  # noqa:
 def test_an_open_runtime_still_refuses_damaged_receipts(service, action, writer):  # noqa: F811
     """The damage comes after everything was checked and noted, with no restart in between."""
     accepted = with_project_receipt(service)
-    connection = service.store.conn if writer == "own connection" else sqlite3.connect(service.store.db_path, isolation_level=None)
-    columns = "rowid, " + ", ".join(row[1] for row in connection.execute("PRAGMA table_info(command_idempotency)"))
-    count = "SELECT (SELECT COUNT(*) FROM command_idempotency), (SELECT COUNT(*) FROM timeline_commit_history)"
-    for name, (damage, reason) in DAMAGES.items():
-        request, number = edit_request(service, len(accepted)), len(accepted)
-        attempt = {"verified head": lambda: verified_head(service),
-                   "next save": lambda: accepted.append(commit(service, request, key=f"note-{number}")["receipt"]["receipt_id"]),
-                   }.get(action, lambda: history(service))
-        assert len(history(service)) == number + 1 and verified_head(service)["publication_id"] == accepted[-1]
-        damaged, other = (accepted[1], accepted[0]) if action == "older history" else (accepted[-1], accepted[0])
-        receipts = [tuple(row) for row in connection.execute(f"SELECT {columns} FROM command_idempotency")]
+    columns = "rowid, " + ", ".join(row[1] for row in service.store.conn.execute("PRAGMA table_info(command_idempotency)"))
+    values = ", ".join("?" * len(columns.split(", ")))
 
-        apply_damage(connection, damage, damaged, other)
-        damaged_count = tuple(service.store.conn.execute(count).fetchone())
-        with pytest.raises(RuntimeErrorBase):
+    def counts():
+        return tuple(service.store.conn.execute(
+            "SELECT (SELECT COUNT(*) FROM command_idempotency), (SELECT COUNT(*) FROM timeline_commit_history)").fetchone())
+
+    with closing(sqlite3.connect(service.store.db_path, isolation_level=None)) as other_connection:
+        connection = service.store.conn if writer == "own connection" else other_connection
+        for name, (damage, reason) in DAMAGES.items():
+            number = len(accepted)
+            request = edit_request(service, number)
+            attempt = {"verified head": lambda: verified_head(service),
+                       "next save": lambda: accepted.append(commit(service, request, key=f"note-{number}")["receipt"]["receipt_id"]),
+                       }.get(action, lambda: history(service))
+            assert len(history(service)) == number + 1 and verified_head(service)["publication_id"] == accepted[-1]
+            damaged, other = accepted[1 if action == "older history" else -1], accepted[0]
+            receipts = [tuple(row) for row in connection.execute(f"SELECT {columns} FROM command_idempotency")]
+
+            apply_damage(connection, damage, damaged, other)
+            before = counts()
+            with pytest.raises(RuntimeErrorBase):
+                attempt()
+                pytest.fail(f"{action} accepted a receipt that is {name}")
+            assert counts() == before
+            assert reported(service.store.doctor(), damaged, other) == reason
+
+            # And with the receipts back as they were, everything is accepted again.
+            connection.execute("BEGIN")
+            connection.execute("DELETE FROM command_idempotency")
+            connection.executemany(f"INSERT INTO command_idempotency({columns}) VALUES ({values})", receipts)
+            connection.execute("COMMIT")
             attempt()
-            pytest.fail(f"{action} accepted a receipt that is {name}")
-        assert tuple(service.store.conn.execute(count).fetchone()) == damaged_count
-        assert reported(service.store.doctor(), damaged, other) == reason
-
-        # And with the receipts back as they were, everything is accepted again.
-        connection.execute("BEGIN")
-        connection.execute("DELETE FROM command_idempotency")
-        connection.executemany(f"INSERT INTO command_idempotency({columns}) VALUES ({', '.join('?' * len(receipts[0]))})", receipts)
-        connection.execute("COMMIT")
-        attempt()
-    if writer == "another connection":
-        connection.close()
 
 
 def test_an_unreadable_id_on_another_commands_receipt_stops_nobody(service):  # noqa: F811

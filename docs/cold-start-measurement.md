@@ -181,8 +181,8 @@ machine with two vCPUs, median of three runs each:
 
 | | Before | After |
 | --- | ---: | ---: |
-| Spawn to ready | 184.6 s | 12.1 s |
-| Daemon CPU (user / system) | 50.9 s / 126.4 s | 10.9 s / 0.7 s |
+| Spawn to ready | 166.6 s | 11.5 s |
+| Daemon CPU (user / system) | 49.8 s / 111.1 s | 10.5 s / 0.6 s |
 | Read by the daemon | 965 GB | 1.7 GB |
 
 The machine of the 440 s run was not measured again. What is left is the replay
