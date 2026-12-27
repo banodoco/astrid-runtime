@@ -215,7 +215,7 @@ def test_verified_head_materializes_each_snapshot_prefix_once(service, monkeypat
             "SELECT * FROM command_idempotency WHERE txn_id IN (SELECT publication_id FROM timeline_commit_history")]
         assert len(history_ranges) == len(receipt_ranges) == 1
         history_where = history_ranges[0].split(" WHERE ")[1].split(" ORDER BY ")[0]
-        assert receipt_ranges[0].endswith(f" WHERE {history_where})")
+        assert f" WHERE {history_where}) AND rowid IN (" in receipt_ranges[0]
         bounds.append(history_where)
         assert sum(query.startswith("SELECT * FROM command_idempotency WHERE txn_id=") for query in queries) > 1
         assert sum(query.startswith("SELECT * FROM timeline_commit_history WHERE publication_id=") for query in queries) > 1
