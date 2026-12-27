@@ -39,8 +39,10 @@ def create(service, key="job", capability="test.a"):
     return service.create_task({"capability_id": capability, "idempotency_key": key})["task"]["id"]
 
 
-def settle(service, claim, outputs):
+def settle(service, claim, outputs, progress=None):
     body = {key: claim[key] for key in ("lease_id", "runtime_epoch", "fence")}
+    if progress is not None:
+        body["progress"] = progress
     return service.settle_attempt(claim["attempt_id"], dict(body, outputs=outputs),
                                   idempotency_key="settle-" + claim["attempt_id"])
 
@@ -107,16 +109,45 @@ def test_admission_and_result_wake_without_polling(service, monkeypatch):
             return real_fsync(fd)
 
         monkeypatch.setattr(os, "fsync", sync)
-        settle(service, claim, [output])
+        settle(service, claim, [output], progress={"phase": "complete", "percent": 100})
         observed = waiting.result(2)
     assert observed["reason"] == "changed" and observed["cursor"] != initial["cursor"]
     assert observed["task"]["state"] == "succeeded"
     assert observed["task"]["result"]["outputs"][0]["digest"] == digest
+    assert observed["task"]["progress"] == {"phase": "complete", "percent": 100}
     assert observed["managed_outputs"]["items"][0]["object_id"] == digest
     assert service.cas.read(digest[7:]) == payload
+    # The terminal progress checkpoint rides the settlement transaction: the
+    # warm lifecycle is still exactly three commits and nine application fsyncs.
     assert statements.count("COMMIT") == 3 and service.store.conn.execute("PRAGMA synchronous").fetchone()[0] == 2
     assert len(syncs) == 9
     assert len(calls) == 2
+
+
+def test_final_progress_is_validated_and_duplicate_settlement_is_exact(service):
+    task_id = create(service)
+    claim = service.claim_next(work(service), idempotency_key="claim")
+    body = {key: claim[key] for key in ("lease_id", "runtime_epoch", "fence")}
+    def progress_events():
+        return service.store.conn.execute(
+            "SELECT COUNT(*) FROM events WHERE task_id=? AND kind='task.progress'", (task_id,)
+        ).fetchone()[0]
+    # A malformed progress checkpoint is a typed refusal and commits nothing:
+    # neither the settlement nor a progress event is written.
+    for malformed in ({"percent": 101}, {"percent": True}, {"percent": float("nan")},
+                      {"phase": ""}, {"unexpected": 1}, {}):
+        with pytest.raises(ValidationError):
+            service.settle_attempt(claim["attempt_id"], {**body, "outputs": [], "progress": malformed},
+                                   idempotency_key="settle")
+    assert service.store.get_task(task_id)["task"]["status"] == "running"
+    assert progress_events() == 0
+    final = {**body, "outputs": [], "progress": {"phase": "complete", "percent": 100}}
+    first = service.settle_attempt(claim["attempt_id"], final, idempotency_key="settle")
+    assert service.settle_attempt(claim["attempt_id"], final, idempotency_key="settle") == first
+    assert progress_events() == 1
+    with pytest.raises(ConflictError):
+        service.settle_attempt(claim["attempt_id"], {**body, "outputs": [], "progress": {"percent": 50}},
+                               idempotency_key="settle")
 
 
 def test_capacity_wake_requires_settlement(service, monkeypatch):

@@ -518,6 +518,15 @@
         ]
       }
     },
+    "Progress": {
+      "type": "object", "additionalProperties": false, "minProperties": 1,
+      "properties": {
+        "phase": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "percent": { "type": "number", "minimum": 0, "maximum": 100 },
+        "current": { "type": "number", "minimum": 0 },
+        "total": { "type": "number", "minimum": 1 }
+      }
+    },
     "Settlement": {
       "type": "object", "additionalProperties": false,
       "required": ["attempt_id", "lease_id", "fence", "runtime_epoch", "outputs", "effect"],
@@ -532,7 +541,8 @@
           "not": { "required": ["outputs"] }
         },
         "outputs": { "type": "array", "items": { "$ref": "#/definitions/Output" } },
-        "effect": { "anyOf": [{ "$ref": "#/definitions/Effect" }, { "type": "null" }] }
+        "effect": { "anyOf": [{ "$ref": "#/definitions/Effect" }, { "type": "null" }] },
+        "progress": { "$ref": "#/definitions/Progress" }
       }
     },
     "Output": {
