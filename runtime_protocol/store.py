@@ -4100,11 +4100,14 @@ class RealmStore:
         return result
 
     def get_task(self, task_id):
-        row = self.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-        if not row:
-            raise NotFoundError("task not found")
-        run = self.conn.execute("SELECT * FROM runs WHERE id=?", (row["run_id"],)).fetchone()
-        return self._task_result(run, row)
+        # The reaper shares this connection. Hold its reentrant mutex through
+        # the full read so other threads cannot see a partial settlement.
+        with self._mutex:
+            row = self.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not row:
+                raise NotFoundError("task not found")
+            run = self.conn.execute("SELECT * FROM runs WHERE id=?", (row["run_id"],)).fetchone()
+            return self._task_result(run, row)
 
     def _task_page(self, task_ids):
         """Load one task page with shared specs and latest task events in bulk."""

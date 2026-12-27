@@ -5,6 +5,8 @@ import hashlib
 import base64
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -279,6 +281,54 @@ def test_restart_preserves_original_task_bounds(service, bound):
         _assert_failed(restarted, task_id, code, attempt=attempt)
     finally:
         restarted.close()
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_get_task_during_deadline_settlement_sees_only_committed_state(service, monkeypatch, rollback):
+    task_id = _admit(service)
+    _deadline(service, task_id)
+    store = service.store
+    mutex, conn = store._mutex, store.conn
+    writer = threading.current_thread()
+    attempted = threading.Event()
+    reader = None
+
+    class ObservedMutex:
+        def __enter__(self):
+            if threading.current_thread() is not writer:
+                attempted.set()
+            return mutex.__enter__()
+
+        def __exit__(self, *args):
+            return mutex.__exit__(*args)
+
+    class ObservedConnection:
+        def __getattr__(self, name):
+            return getattr(conn, name)
+
+        def execute(self, sql, *args):
+            nonlocal reader
+            cursor = conn.execute(sql, *args)
+            if sql.startswith("UPDATE tasks SET status='failed'"):
+                # The task changed but its run has not. Wait for the concurrent
+                # reader to reach the mutex or finish an unguarded read.
+                assert conn.in_transaction
+                reader = pool.submit(store.get_task, task_id)
+                reader.add_done_callback(lambda _: attempted.set())
+                assert attempted.wait(2)
+                if rollback:
+                    raise RuntimeError("abort settlement")
+            return cursor
+
+    monkeypatch.setattr(store, "_mutex", ObservedMutex())
+    monkeypatch.setattr(store, "conn", ObservedConnection())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with pytest.raises(RuntimeError, match="abort settlement") if rollback else nullcontext():
+            service.reap_task_lifetimes()
+        assert reader is not None
+        value = reader.result(timeout=2)
+    expected = "queued" if rollback else "failed"
+    assert value["task"]["status"] == value["run"]["status"] == expected
 
 
 def test_existing_server_poll_terminalizes_without_client_reads(service):
