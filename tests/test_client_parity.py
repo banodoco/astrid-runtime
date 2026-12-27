@@ -64,13 +64,16 @@ def test_product_clients_match_canonical_contract_projection() -> None:
     assert manifest["generated"]["typescript"] == "packages/typescript/src/generated.ts"
     assert list(PYTHON_OPERATIONS) == operation_ids
     assert _typescript_operations() == operation_ids
-    # Product-facing clients retain two typed helpers over existing wire routes:
+    # Product-facing clients retain three typed helpers over existing wire routes:
     # the timeline save helper delegates to canonical document/timeline operations,
-    # and the streaming object helper delegates to canonical project-object ingest.
-    # Neither helper adds a wire operation.
+    # the streaming object helper delegates to canonical project-object ingest, and
+    # `cancel_waits` closes the client's own wait subscriptions in-process (it
+    # changes no task or lease). None of them adds a wire operation; the canonical
+    # projection is still asserted by `list(PYTHON_OPERATIONS) == operation_ids`.
     assert _python_methods() - {_snake_case(operation) for operation in operation_ids} == {
         "update_timeline_document",
         "ingest_project_object_stream",
+        "cancel_waits",
     }
     assert typescript_methods - set(operation_ids) == {"updateTimelineDocument"}
     assert typescript_methods == set(operation_ids) | {"updateTimelineDocument"}
