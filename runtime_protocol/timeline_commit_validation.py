@@ -25,6 +25,17 @@ _DOCUMENT_MEMO_LIMIT = 256
 _document_memo = OrderedDict()
 _document_memo_lock = Lock()
 
+# Records have a memo of their own. An edit brings a document for every
+# command, so an edit with a few hundred commands would push its own record
+# out of the document memo before anything asks for it again.
+_RECORDER = "Recorder"
+_RECORD_MEMO_LIMIT = 64
+# The full check takes about six stack frames per level of nesting. A record
+# this deep needs some 200 of the 512 that a lookup makes sure are free.
+_RECORD_DEPTH_LIMIT = 32
+_record_memo = OrderedDict()
+_record_memo_lock = Lock()
+
 # Only the audited installed contract has the local, annotation-independent
 # references below. A regenerated bundle starts on the uncached path until
 # its schema closure is reviewed again. Plan 35 re-pinned the v33 contract
@@ -424,13 +435,75 @@ def _validate_canonical_document(value, compiled):
             count_reopen_work("document_schema_cache_evictions")
 
 
+def _nests_within(value, limit):
+    level = [value]
+    for _ in range(limit + 1):
+        level = [child for item in level
+                 for child in (item.values() if type(item) is dict else item)
+                 if type(child) is dict or type(child) is list]
+        if not level:
+            return True
+    return False
+
+
+def _record_key(value):
+    """The memo key of exactly these bytes, or None if only the full check may answer.
+
+    Running out of stack is a refusal too, and a hit would skip it. So the memo
+    is used only where the full check of this record is sure to fit.
+    """
+    if (type(value) is not dict or not _has_subtree_recursion_headroom()
+            or not _nests_within(value, _RECORD_DEPTH_LIMIT)):
+        return None
+    try:
+        encoded = canonical_json(value).encode()
+    except (RecursionError, TypeError, ValueError):
+        # Encoding failure is not a schema failure (e.g. a lone surrogate).
+        return None
+    return SCHEMA_DIGEST, hashlib.sha256(encoded).digest()
+
+
+def _recalls_record(key, compiled):
+    with _record_memo_lock:
+        if key is None or _record_memo.get(key) is not compiled:
+            return False
+        _record_memo.move_to_end(key)
+        return True
+
+
+def _remember_record(key, compiled):
+    """Remember a record that has just passed. A refused one never gets here."""
+    if key is None:
+        return
+    with _record_memo_lock:
+        _record_memo[key] = compiled
+        _record_memo.move_to_end(key)
+        if len(_record_memo) > _RECORD_MEMO_LIMIT:
+            _record_memo.popitem(last=False)
+
+
+def _prepared_records_are_a_recorder():
+    """Whether the installed schema types PreparedCommit.records as exactly Recorder.
+
+    Only then has a PreparedCommit that passed also passed its records. If the
+    contract ever changes this, records go back to a full check of their own.
+    """
+    bundle, registry = _schema_resources()
+    root = registry.resolver(bundle["root"])
+    prepared = root.lookup("#/$defs/PreparedCommit")
+    reference = prepared.contents.get("properties", {}).get("records")
+    return (reference == {"$ref": "#/$defs/Recorder"}
+            and prepared.resolver.lookup(reference["$ref"]).contents
+            is root.lookup("#/$defs/Recorder").contents)
+
+
 def validate_commit_value(value, definition: str) -> None:
     """Raise Runtime ValidationError without changing the submitted JSON value.
 
     Schema dependencies are loaded only when validation is requested; importing
     this module or the provider ABI requires only the standard library.
     """
-    if definition in (_CANONICAL_DOCUMENT, "PreparedCommit"):
+    if definition in (_CANONICAL_DOCUMENT, "PreparedCommit", _RECORDER):
         # Run the ordinary finite/raw guard on the same owned snapshot used
         # for the memo key and for schema validation.
         value = _capture_json_containers(value)
@@ -442,12 +515,22 @@ def validate_commit_value(value, definition: str) -> None:
         compiled = _validator(definition)
         if definition == _CANONICAL_DOCUMENT:
             _validate_canonical_document(value, compiled)
+        elif definition == _RECORDER:
+            key = _record_key(value)
+            if not _recalls_record(key, compiled):
+                compiled.validate(value)
+                _remember_record(key, compiled)
         elif definition == "PreparedCommit":
             token = _prepared_memo_active.set(_has_subtree_recursion_headroom())
             try:
                 compiled.validate(value)
             finally:
                 _prepared_memo_active.reset(token)
+            # These records have passed as part of it. Near the recursion limit there
+            # is no key, so remembering them can never fail a valid commit.
+            key = _record_key(value.get("records"))
+            if key is not None and _prepared_records_are_a_recorder():
+                _remember_record(key, _validator(_RECORDER))
         else:
             compiled.validate(value)
     except SchemaValidationError as exc:
