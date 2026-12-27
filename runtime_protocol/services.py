@@ -350,7 +350,7 @@ class _DarwinHost:
             self.admissions[value[0]] = value
             if kind == "admit_scope":
                 self.task_scopes.add(value[0])
-        elif kind == "wait" and self.phase in ("running", "draining"):
+        elif kind == "wait" and self.phase in ("running", "freezing", "draining"):
             if (not isinstance(value, list) or len(value) != 5 or any(type(v) is not int for v in value)
                     or value[0] in self.waits or self.admissions.get(value[0]) != value[:4]):
                 raise RuntimeError("Darwin foreground wait missing or repeated")
@@ -420,8 +420,14 @@ class _DarwinHost:
                 self.nonce = uuid.uuid4().hex
                 self.phase = "freezing"
                 self.send(["freeze", self.attempt, self.nonce, self.registration[2]])
-            if self.phase == "freezing":
+            while self.phase == "freezing":
                 reply = self.receive(deadline)
+                # The host can finish a child between our last event poll
+                # and freeze. Verify its wait under the original deadline
+                # before requiring the seal. Admission stays closed.
+                if isinstance(reply, list) and reply[:1] == ["wait"]:
+                    self.event(reply)
+                    continue
                 sealed = ["sealed", self.attempt, self.nonce]
                 # Legacy peers wait for stdin EOF. A foreground peer sharing
                 # stdin with the host loop needs an explicit handoff before
