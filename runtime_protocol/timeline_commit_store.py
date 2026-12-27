@@ -120,8 +120,24 @@ class _PostReadMovement(HeadBusyError):
     """The counters moved between the released snapshot and its final sample."""
 
 
+def _receipt_rowids(connection, noted):
+    """Note in one pass where each receipt sits, with None for a txn_id that several receipts carry.
+
+    txn_id has no index and SQLite stores it behind a whole document, so one
+    lookup by txn_id alone reads every receipt in the realm. Any write drops
+    what is noted here, our own commits included. So a rowid is only used on
+    the exact table it was read from, and never vouches for one of several.
+    """
+    if not noted:
+        found = {}
+        for txn_id, rowid in connection.execute("SELECT txn_id, rowid FROM command_idempotency"):
+            found[txn_id] = None if txn_id in found else rowid
+        noted.update(found)
+    return noted
+
+
 def _receipts(connection, publication_id, rowid):
-    """The receipts of one publication, first where it was noted. Only the full lookup may find none."""
+    """The receipts of one publication, first where it was noted. Only the full lookup may find none or several."""
     query = "SELECT * FROM command_idempotency WHERE txn_id=?"
     noted = [] if rowid is None else connection.execute(query + " AND rowid=?", (publication_id, rowid)).fetchall()
     return noted or connection.execute(query, (publication_id,)).fetchall()
@@ -402,7 +418,7 @@ class TimelineCommitStore:
             self._replay_memo.clear()
             self._history_state = {key: {} for key in
                                    ("records", "entries", "closures", "heads", "chains", "chain_tails", "events", "objects",
-                                    "receipts", "receipt_tails")}
+                                    "receipts")}
             self._replay_generation += 1
 
     def _physical_version(self):
@@ -713,6 +729,7 @@ class TimelineCommitStore:
                 # The mutex and SQLite write transaction fence this phase;
                 # rollback or any exception discards every provisional value.
                 self._history_state["heads"].clear()
+                self._history_state["receipts"].clear()
             else:
                 self.clear_replay_memo()
             self._replay_store_version = version
@@ -755,6 +772,7 @@ class TimelineCommitStore:
                 self.clear_replay_memo()
             self._replay_store_version = committed
             self._history_state["heads"].clear()
+            self._history_state["receipts"].clear()
         finally:
             self._acceptance_transaction = False
             self._verification.current["accepting"] = False
@@ -900,29 +918,8 @@ class TimelineCommitStore:
         self._verify_accepted(row, edge, allow_archived=True)
         return self._envelope(row, edge["project_id"])
 
-    def _receipt_rowid(self, project_id, timeline_id, publication_id):
-        """Where one publication's receipt sits, or None if only a full lookup can tell.
-
-        Receipts are keyed by command, and each stores a whole document ahead of
-        its txn_id, so finding one by txn_id reads every receipt in the realm.
-        A timeline's receipts share the first two key columns. Note their rowids
-        once, then only those added since. A rowid is a hint, not a proof: SQLite
-        may renumber the table, so every reader still matches the txn_id.
-        """
-        rowids, tails = self._history_state["receipts"], self._history_state["receipt_tails"]
-        if publication_id not in rowids:
-            scope = (project_id, timeline_id)
-            # The unary plus keeps SQLite on the key instead of walking the table.
-            for txn_id, rowid in self.store.conn.execute(
-                    "SELECT txn_id, rowid FROM command_idempotency WHERE command_kind IN "
-                    "('timeline.commit', 'parent_composition.publish') AND aggregate_id IN (?, ?) "
-                    "AND +rowid>? ORDER BY +rowid", (canonical_json(scope), timeline_id, tails.get(scope, 0))):
-                rowids.setdefault(txn_id, rowid)
-                tails[scope] = rowid
-        return rowids.get(publication_id)
-
-    def _receipt(self, project_id, timeline_id, publication_id):
-        rowid = self._receipt_rowid(project_id, timeline_id, publication_id)
+    def _receipt(self, publication_id):
+        rowid = _receipt_rowids(self.store.conn, self._history_state["receipts"]).get(publication_id)
         return next(iter(_receipts(self.conn, publication_id, rowid)), None)
 
     @_evaluation
@@ -969,7 +966,7 @@ class TimelineCommitStore:
                 node = traversal["pending"].popleft()
                 traversal["current"] = node
                 ledger, history, archived = traversal["nodes"][node]
-                live_ledger = self._receipt(*node)
+                live_ledger = self._receipt(node[2])
                 live_history = self.conn.execute("SELECT * FROM timeline_commit_history WHERE publication_id=?", (node[2],)).fetchone()
                 if (live_ledger is None or live_history is None
                         or dict(live_ledger) != dict(ledger) or dict(live_history) != dict(history)):
@@ -1197,11 +1194,12 @@ class TimelineCommitStore:
             query = ("SELECT * FROM command_idempotency WHERE txn_id IN (SELECT publication_id "
                      "FROM timeline_commit_history WHERE project_id=? AND timeline_id=? AND project_seq>? AND project_seq<=?)")
             parameters = (*scope, low, ordinal)
-            rowids = [self._receipt_rowid(*scope, row["publication_id"]) for row in rows]
+            noted = _receipt_rowids(self.store.conn, self._history_state["receipts"])
+            rowids = [noted.get(row["publication_id"]) for row in rows]
             receipts = [] if None in rowids else self._history_prefix_rows(
                 "receipt", query + " AND rowid IN (SELECT value FROM json_each(?))", (*parameters, json.dumps(rowids)))
             if len(receipts) != len(rows):
-                # One is missing or no longer where it was noted. Look at them all.
+                # One is missing, doubled or no longer where it was noted. Look at them all.
                 receipts = self._history_prefix_rows("receipt", query, parameters)
             ledgers = {row["txn_id"]: dict(row) for row in receipts}
             for row in rows:
@@ -1463,7 +1461,7 @@ class TimelineCommitStore:
                 reject("history_unavailable", diagnostic_reason="store_head_revision_mismatch")
             from .timeline_catalog import verify_catalog_tail
             from .timeline_commit_baseline import _shot_projection, _text_bindings
-            ledger = self._receipt(project_id, timeline_id, row["publication_id"])
+            ledger = self._receipt(row["publication_id"])
             try:
                 events = self._event_prefix(project_id, timeline_id)
                 catalog = verify_catalog_tail(self.conn, project_id, timeline_id, events, ledger["resulting_stream_seq"],
@@ -1523,7 +1521,7 @@ class TimelineCommitStore:
             if row is None:
                 reject("history_unavailable", diagnostic_reason="store_history_entry_missing")
             assert row is not None
-            ledger = self._receipt(project_id, timeline_id, publication_id)
+            ledger = self._receipt(publication_id)
             if ledger is None or ledger["first_project_seq"] != row["project_seq"]:
                 reject("history_unavailable", diagnostic_reason="store_history_ledger_mismatch")
             assert ledger is not None
@@ -1723,7 +1721,7 @@ class TimelineCommitStore:
             if deadline is not None and time.monotonic() >= deadline:
                 raise IntegrityDeadlineExceeded("history verification incomplete")
 
-        previous, rowids = {}, None
+        previous = {}
         check_deadline()
         scanned = 0
         total = self.conn.execute("SELECT COUNT(*) FROM timeline_commit_history").fetchone()[0] if progress is not None else None
@@ -1738,16 +1736,8 @@ class TimelineCommitStore:
                 if actual != (expected if expected else (None, None)):
                     raise ValueError("history ancestry mismatch")
                 previous[key] = (edge["publication_id"], edge["revision_id"])
-                if rowids is None:
-                    # One pass finds every accepted receipt. A publication with
-                    # two gets no rowid, so the full lookup below sees both.
-                    found = {}
-                    for publication_id, rowid in self.conn.execute(
-                            "SELECT publication_id, command_idempotency.rowid FROM command_idempotency "
-                            "CROSS JOIN timeline_commit_history ON publication_id=txn_id"):
-                        found[publication_id] = None if publication_id in found else rowid
-                    rowids = self._history_state["receipts"] = found
-                ledger = _receipts(self.conn, edge["publication_id"], rowids.get(edge["publication_id"]))
+                rowid = _receipt_rowids(self.conn, self._history_state["receipts"]).get(edge["publication_id"])
+                ledger = _receipts(self.conn, edge["publication_id"], rowid)
                 if len(ledger) != 1 or ledger[0]["first_project_seq"] != edge["project_seq"]:
                     raise ValueError("history receipt missing or ambiguous")
                 if edge["intent"] == "recorded":

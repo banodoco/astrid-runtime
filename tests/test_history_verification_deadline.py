@@ -57,7 +57,8 @@ def test_history_scan_stops_on_sqlite_deadline_and_keeps_real_errors(bad_first):
 
         errors = []
         with pytest.raises(sqlite3.OperationalError) as exc:
-            TimelineCommitStore.integrity_errors.__wrapped__(SimpleNamespace(conn=Reader(), _history_state={}), errors=errors)
+            TimelineCommitStore.integrity_errors.__wrapped__(
+                SimpleNamespace(conn=Reader(), _history_state={"receipts": {}}), errors=errors)
         assert exc.value.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
         assert seen == ["a", "b"]
         assert [error["id"] for error in errors] == (["a"] if bad_first else [])
