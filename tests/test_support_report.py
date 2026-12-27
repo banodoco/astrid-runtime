@@ -14,7 +14,7 @@ from contextlib import contextmanager
 import pytest
 
 from door_helpers import start_door_world
-from runtime_protocol import cancellation
+from runtime_protocol import cancellation, service as service_module
 from runtime_protocol.errors import IntegrityDeadlineExceeded, RealmAdmissionError
 from runtime_protocol.store import RealmStore
 from runtime_protocol.timeline_commit_store import TimelineCommitStore
@@ -137,13 +137,12 @@ def test_two_requests_at_once_share_one_check(world, monkeypatch):
     lock = runtime._support_check_lock
 
     class Observed:
-        def __enter__(self):
+        release = lock.release
+
+        def acquire(self, **options):
             if checks:
                 second_waits.set()
-            lock.acquire()
-
-        def __exit__(self, *_):
-            lock.release()
+            return lock.acquire(**options)
 
     monkeypatch.setattr(runtime, "_support_check_lock", Observed())
     second = {}
@@ -158,6 +157,20 @@ def test_two_requests_at_once_share_one_check(world, monkeypatch):
     # Sharing ends with the check. The next request looks again.
     assert world.call(DIAGNOSTICS).status == 200
     assert len(checks) == 2
+
+
+def test_settings_left_open_during_a_long_check_does_not_use_up_the_browsers_connections(world, monkeypatch):
+    """Requests that find a check running do not wait for minutes. They answer, and never claim a result they lack."""
+    runtime, checks = world.daemon.service, _count(monkeypatch, "_integrity_report")
+    monkeypatch.setattr(service_module, "SUPPORT_CHECK_JOIN_SECONDS", 0)
+    with _settings_opened(world, monkeypatch, "media") as first:
+        for _ in range(6):
+            report = world.call(DIAGNOSTICS).json()["report"]
+            assert "This Runtime's support state: not_checked (healthy=False)" in report
+        assert first == {} and len(checks) == 1
+        assert commit(runtime, _next(runtime, "during"), key="during")["data"]["status"] == "accepted"
+    assert "healthy=True" in first["report"]
+    assert len(checks) == 1
 
 
 @pytest.mark.parametrize("damage, issue", [

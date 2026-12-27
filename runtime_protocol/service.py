@@ -70,6 +70,11 @@ MEDIA_IMPORT_EXECUTOR = "runtime-host-media-import"
 MEDIA_IMPORT_CAPABILITY_DIGEST = "sha256:" + hashlib.sha256(MEDIA_IMPORT_CAPABILITY.encode()).hexdigest()
 TARGETED_EXECUTION_BINDING_CAPABILITY = "execution_binding.targeted.v1"
 VERIFIED_TIMELINE_HEAD_CAPABILITY = "timeline.verified_head.v1"
+# How long a support report waits for a check that is already running. The App
+# asks again every 30 seconds and never takes a request back, and a browser
+# gives a page six connections to this Runtime. Requests that waited as long as
+# a check of a large library takes would use them up, and saves could not be sent.
+SUPPORT_CHECK_JOIN_SECONDS = 10
 QUALIFIED_REMOTE_CAPABILITY = "h3_av.transform"
 PLACEMENT_RECOVERY_SCHEMA_VERSION = 1
 PLACEMENT_LOSS_EVIDENCE_MAX_AGE_SECONDS = 15 * 60
@@ -967,16 +972,20 @@ class RuntimeService:
         """``doctor()``'s report for the support diagnostics, without saves and reads waiting for it.
 
         Settings asks for this twice each time it opens, and every 30 seconds
-        while it stays open. One check runs at a time, and a request that finds
-        one running shares its report.
+        while it stays open. One check runs at a time. A request that finds one
+        running shares its report, or says not checked if that takes too long.
         """
         finished = self._support_checks_finished
-        with self._support_check_lock:
+        if not self._support_check_lock.acquire(timeout=SUPPORT_CHECK_JOIN_SECONDS):
+            return self.store._integrity_not_checked(SUPPORT_CHECK_JOIN_SECONDS, "a check is still running")
+        try:
             if self._support_checks_finished == finished:
                 with cancellation.startup_scope(self._support_check_stop):
                     self._support_check_report = self._check_support()
                 self._support_checks_finished += 1
             return self._support_check_report
+        finally:
+            self._support_check_lock.release()
 
     def _check_support(self):
         catalog = (self.support_root / "catalog.json") if self.support_root else None
