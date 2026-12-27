@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from contextlib import contextmanager
 
@@ -99,6 +100,11 @@ def _count(monkeypatch, name):
     return calls
 
 
+def _dated(report):
+    match = re.search(r"^Workspace checked +as it was at (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC)$", report, re.M)
+    return match and match[1]
+
+
 def _media_file(runtime):
     digest = runtime.store.conn.execute("SELECT digest FROM objects WHERE size=?", (len(b"first clip"),)).fetchone()[0]
     return runtime.store.cas_root / digest[:2] / digest[2:]
@@ -116,9 +122,14 @@ def test_saves_imports_and_reads_go_on_while_settings_checks_the_workspace(world
         head = runtime.get_timeline_verified_head(runtime.test_project, "main", authorize=lambda: None)
         assert head["canonical_document"]["parent_revision"]["payload"]["meta"]["org.example.timeline"]["note"] == "during-2"
         assert settings == {}, "the check should still be running"
+        asking, late = _asked_late(world, monkeypatch)
+    asking.join(HANG)
     assert saved == ["accepted"] * 3
-    # Work that landed beside the check is not mistaken for damage.
-    assert "This Runtime's support state: ready (healthy=True)" in settings["report"]
+    # Work that landed beside the check is not mistaken for damage. A request
+    # that joined after it gets the same answer, dated to when the check began.
+    for report in (settings["report"], late["report"]):
+        assert "This Runtime's support state: ready (healthy=True)" in report
+    assert _dated(settings["report"]) == _dated(late["report"]) != None
     assert commit(runtime, _next(runtime, "after"), key="after")["data"]["status"] == "accepted"
 
 
@@ -126,33 +137,40 @@ def test_the_check_is_the_doctors_own(world):
     store = world.daemon.service.store
     catalog = world.support / "catalog.json"
     beside, locked = store.snapshot_doctor(catalog_path=catalog), store.doctor(catalog_path=catalog)
-    assert beside.pop("damage_seen") is False
+    assert beside.pop("damage_seen") is False and beside.pop("as_of")
     for report in (beside, locked):
         assert report["checks"]["deep_verification"].pop("verified_at")
     assert beside == locked and beside["checks"]["deep_verification"] == {"performed": True, "result": "ok"}
 
 
-def test_two_requests_at_once_share_one_check(world, monkeypatch):
-    """The App asks twice whenever Settings opens."""
-    runtime, checks, second_waits = world.daemon.service, _count(monkeypatch, "_integrity_report"), threading.Event()
-    lock = runtime._support_check_lock
+def _asked_late(world, monkeypatch):
+    """Send a second Settings request and return once it has joined the running check: its thread, and its report to come.
+
+    It goes to the owner's listener, because the browser door answers nobody once saves have ended.
+    """
+    lock, joined, report = world.daemon.service._support_check_lock, threading.Event(), {}
 
     class Observed:
         release = lock.release
 
         def acquire(self, **options):
-            if checks:
-                second_waits.set()
+            joined.set()
             return lock.acquire(**options)
 
-    monkeypatch.setattr(runtime, "_support_check_lock", Observed())
-    second = {}
-    with _settings_opened(world, monkeypatch, "media") as first:
-        asking = threading.Thread(target=lambda: second.update(world.call(DIAGNOSTICS).json()))
+    asking = threading.Thread(target=lambda: report.update(json.loads(world.owner("GET", "/v1/diagnostics")[1])))
+    with monkeypatch.context() as watched:
+        watched.setattr(world.daemon.service, "_support_check_lock", Observed())
         asking.start()
-        assert second_waits.wait(HANG)
+        assert joined.wait(HANG), "the late request never joined"
+    return asking, report
+
+
+def test_two_requests_at_once_share_one_check(world, monkeypatch):
+    """The App asks twice whenever Settings opens."""
+    checks = _count(monkeypatch, "_integrity_report")
+    with _settings_opened(world, monkeypatch, "media") as first:
+        asking, second = _asked_late(world, monkeypatch)
     asking.join(HANG)
-    monkeypatch.setattr(runtime, "_support_check_lock", lock)
     assert "healthy=True" in first["report"] and "healthy=True" in second["report"]
     assert len(checks) == 1
     # Sharing ends with the check. The next request looks again.
@@ -219,6 +237,86 @@ def test_a_check_that_runs_out_of_time_says_so_and_does_not_end_saves(world, mon
     assert commit(runtime, _next(runtime, "after"), key="after")["data"]["status"] == "accepted"
     assert runtime.health()["status"] == "ok"
     assert world.call("/api/runtime/v1/projects/film").status == 200
+
+
+def test_damage_the_live_check_finds_meanwhile_wins_for_everyone_who_asked(world, monkeypatch):
+    """The running check had already passed the file when it was damaged. Neither its own request nor a late one may say ready."""
+    runtime = world.daemon.service
+    with _settings_opened(world, monkeypatch, "history") as first:
+        path = _media_file(runtime)
+        path.unlink()
+        path.write_bytes(b"other clip")
+        assert runtime.doctor()["issues"] == ["corrupt_cas"]
+        assert runtime.health()["status"] == "degraded"
+        asking, late = _asked_late(world, monkeypatch)
+    asking.join(HANG)
+    for report in (first["report"], late["report"]):
+        assert "This Runtime's support state: unhealthy (healthy=False)" in report
+        assert "- corrupt_cas" in report
+        assert _dated(report) is None
+    with pytest.raises(RealmAdmissionError, match="not admitted for mutations"):
+        runtime.create_project({"slug": "refused", "name": "Refused"})
+
+
+def test_a_verdict_the_live_check_is_about_to_reach_is_waited_for(world, monkeypatch):
+    """The last moment: the snapshot check ends clean while a live check that has seen the damage is still running."""
+    runtime, mutex = world.daemon.service, world.daemon.service.store._mutex
+    catalog, started, go = RealmStore._catalog_check, threading.Event(), threading.Event()
+
+    class Observed:
+        release = mutex.release
+
+        def acquire(self, *args, **options):
+            if runtime._support_checks_finished:
+                go.set()  # The clean report is ready and asks for the lock. Only now may the live check end.
+            return mutex.acquire(*args, **options)
+
+        def __enter__(self):
+            return self.acquire()
+
+        def __exit__(self, *_):
+            self.release()
+
+    def slow_live_check(self, path):
+        if self is runtime.store:
+            started.set()
+            assert go.wait(HANG)
+        return catalog(self, path)
+
+    live = threading.Thread(target=runtime.doctor)
+    try:
+        with _settings_opened(world, monkeypatch, "history") as first:
+            path = _media_file(runtime)
+            path.unlink()
+            path.write_bytes(b"other clip")
+            monkeypatch.setattr(RealmStore, "_catalog_check", slow_live_check)
+            live.start()
+            assert started.wait(HANG)
+            monkeypatch.setattr(runtime.store, "_mutex", Observed())
+    finally:
+        go.set()
+        live.join(HANG)
+        monkeypatch.setattr(runtime.store, "_mutex", mutex)
+    assert "This Runtime's support state: unhealthy (healthy=False)" in first["report"]
+    assert "- corrupt_cas" in first["report"]
+
+
+def test_saves_ended_by_a_lost_workspace_are_reported_too(world, monkeypatch):
+    """health() ends saves when it can no longer read the realm. The next report may not call that ready."""
+    runtime, live = world.daemon.service, RealmStore._read_snapshot
+
+    @contextmanager
+    def unreadable(self, **_options):
+        raise OSError("realm database is unavailable")
+        yield
+
+    with monkeypatch.context() as gone:
+        gone.setattr(RealmStore, "_read_snapshot", unreadable)
+        assert runtime.health(identity_probe=True)["status"] == "degraded"
+    assert RealmStore._read_snapshot is live
+    report = json.loads(world.owner("GET", "/v1/diagnostics")[1])["report"]
+    assert "This Runtime's support state: unhealthy (healthy=False)" in report
+    assert "- runtime_liveness_failed" in report
 
 
 @pytest.mark.parametrize("damage", ["media changed", "media missing", "foreign key", "event chain"])

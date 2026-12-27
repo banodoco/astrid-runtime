@@ -7488,6 +7488,7 @@ class RealmStore:
         if verification is not None and verification.status["state"] != "complete":
             return verification.doctor()
         from .timeline_commit_store import TimelineCommitStore
+        as_of = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
         with self._read_snapshot(owner_only=False) as connection:
             inspector = object.__new__(type(self))
             inspector.root = self.root
@@ -7501,6 +7502,9 @@ class RealmStore:
             inspector._snapshot_version = TimelineCommitStore(inspector, validate_prepared=None)._store_version()
             report = inspector.integrity_report(catalog_path=catalog_path, timeout_seconds=self.admission_timeout)
             report["damage_seen"] = not report["ok"] and any(getattr(inspector, "_found_so_far", ()))
+            if report["ok"]:
+                # The realm goes on changing. Say which moment this is about.
+                report["as_of"] = as_of
             return report
 
     def integrity_report(self, *, catalog_path=None, timeout_seconds: float = REALM_ADMISSION_TIMEOUT_SECONDS, deep=True, admission_state=None):

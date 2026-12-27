@@ -976,16 +976,25 @@ class RuntimeService:
         running shares its report, or says not checked if that takes too long.
         """
         finished = self._support_checks_finished
-        if not self._support_check_lock.acquire(timeout=SUPPORT_CHECK_JOIN_SECONDS):
-            return self.store._integrity_not_checked(SUPPORT_CHECK_JOIN_SECONDS, "a check is still running")
-        try:
-            if self._support_checks_finished == finished:
-                with cancellation.startup_scope(self._support_check_stop):
-                    self._support_check_report = self._check_support()
-                self._support_checks_finished += 1
-            return self._support_check_report
-        finally:
-            self._support_check_lock.release()
+        if self._support_check_lock.acquire(timeout=SUPPORT_CHECK_JOIN_SECONDS):
+            try:
+                if self._support_checks_finished == finished:
+                    with cancellation.startup_scope(self._support_check_stop):
+                        self._support_check_report = self._check_support()
+                    self._support_checks_finished += 1
+                report = self._support_check_report
+            finally:
+                self._support_check_lock.release()
+        else:
+            report = self.store._integrity_not_checked(SUPPORT_CHECK_JOIN_SECONDS, "a check is still running")
+        # The report describes a snapshot. If the live realm has lost write
+        # admission by now, that verdict wins for everyone who asked. It stands
+        # until a fresh start verifies the repair, as in doctor().
+        with self.store._mutex:
+            if self._verified:
+                return report
+            failure = self._admission_failure or {}
+            return {"state": "unhealthy", "issues": [failure.get("reason", "write_admission")], **failure, "ok": False}
 
     def _check_support(self):
         catalog = (self.support_root / "catalog.json") if self.support_root else None
