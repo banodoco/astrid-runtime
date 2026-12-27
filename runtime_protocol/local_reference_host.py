@@ -135,8 +135,93 @@ class ApprovedLocalEditor:
         return self._retired.is_set()
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class LocalEditorChoice:
+    """One public row offered by this launch. It confers no authority by itself."""
+
+    actor_id: str
+    realm_id: str
+    project_id: str
+    timeline_id: str
+    origin: str = field(default="http://127.0.0.1:5180", init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedLocalEditorPicker:
+    """An admitted local product host may explicitly approve one live SDK row.
+
+    The host owns the local view and approval UI. Never derive either callback
+    from a request, browser, command line, environment or discovery document.
+    Return the chosen object itself or None to continue with the editor off.
+    """
+
+    approve: Callable[[tuple[LocalEditorChoice, ...]], LocalEditorChoice | None] = field(repr=False)
+    present: Callable[[dict], AbstractContextManager] = field(repr=False)
+    _retired: Event = field(default_factory=Event, init=False, repr=False, compare=False)
+
+    def retire(self):
+        self._retired.set()
+
+    @property
+    def retired(self):
+        return self._retired.is_set()
+
+
+def _issue_local_selection(client, host, actor_id, realm_id, project_id):
+    """Offer canonical IDs only. Neither display strings nor selectors are grants."""
+    session = client.session_identity()
+    if session["actor_id"] != actor_id or session["realm_id"] != realm_id or not session["session_id"]:
+        _deny()
+
+    def confirm():
+        if host.retired:
+            _deny()
+        current = client.projects.current()
+        if (host.retired or client.session_identity() != session or not current.ok or current.data["scope"] != "workspace" or current.data["actor_id"] != actor_id
+                or current.data["project"]["project_id"] != project_id
+                or current.data["project"]["realm_id"] != realm_id
+                or current.data["project"]["archived"] is not False):
+            _deny()
+
+    confirm()
+    choices = []
+    identifiers = set()
+    seen = set()
+    cursor = None
+    while True:
+        page = client.timelines.list(project_id, cursor=cursor)
+        if not page.ok or host.retired:
+            _deny()
+        rows, cursor = page.data
+        for row in rows:
+            identifier = row["timeline_id"]
+            if (row["project_id"] != project_id or row["archived"] is not False
+                    or not isinstance(identifier, str) or not identifier or identifier in identifiers):
+                _deny()
+            identifiers.add(identifier)
+            choices.append(LocalEditorChoice(actor_id, realm_id, project_id, identifier))
+        if cursor is None:
+            break
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            _deny()
+        seen.add(cursor)
+    if not choices:
+        return None
+    if host.retired or client.session_identity() != session:
+        _deny()
+    chosen = host.approve(tuple(choices))
+    if chosen is None:
+        return None
+    if not any(chosen is choice for choice in choices):
+        _deny()
+    # Approval can take time. Re-authenticate current routing after the callback,
+    # then mount_local_reference_editor rechecks live boot and timeline authority.
+    confirm()
+    return chosen
+
+
 @contextmanager
-def _launch_local_reference_editor(daemon, editor, credential, protocol):
+def _launch_local_reference_editor(daemon, editor, credential, protocol, *, actor_id, realm_id):
     """Private, post-bootstrap handoff. No new credentials, listener or discovery."""
     with ExitStack() as stack:
         try:
@@ -144,27 +229,34 @@ def _launch_local_reference_editor(daemon, editor, credential, protocol):
                 _deny()
             # Routing state can veto an explicit selection. It cannot confer one.
             with daemon.service.store._mutex:
-                stack.enter_context(daemon.service.store.watch_workspace_selection(editor.actor_id, editor._retired))
-                selected = daemon.service.current_project(editor.actor_id)
-                if (selected["scope"] != "workspace" or selected["actor_id"] != editor.actor_id
-                        or selected["project"]["project_id"] != editor.project_id
-                        or selected["project"]["realm_id"] != editor.realm_id):
+                stack.enter_context(daemon.service.store.watch_workspace_selection(actor_id, editor._retired))
+                selected = daemon.service.current_project(actor_id)
+                project_id = selected["project"]["project_id"]
+                if (selected["scope"] != "workspace" or selected["actor_id"] != actor_id
+                        or selected["project"]["realm_id"] != realm_id
+                        or (isinstance(editor, ApprovedLocalEditor) and project_id != editor.project_id)):
                     _deny()
             from astrid.sdk.client import AstridClient
 
             client = stack.enter_context(AstridClient.open(
-                endpoint=daemon.endpoint, credential=credential, actor_id=editor.actor_id, realm_id=editor.realm_id,
+                endpoint=daemon.endpoint, credential=credential, actor_id=actor_id, realm_id=realm_id,
                 client_name="selected-local-editor", client_version="v1", protocol_version=protocol,
             ))
-            metadata = stack.enter_context(mount_local_reference_editor(
-                daemon, client=client, origin=editor.origin, project_id=editor.project_id, timeline_id=editor.timeline_id,
-                revoke_signal=editor._retired,
-            ))
-            if editor.retired:
-                _deny()
-            stack.enter_context(editor.present(metadata))
-            if editor.retired:
-                _deny()
+            scope = (_issue_local_selection(client, editor, actor_id, realm_id, project_id)
+                     if isinstance(editor, ManagedLocalEditorPicker) else editor)
+            if scope is None:
+                editor.retire()
+                stack.close()
+            else:
+                metadata = stack.enter_context(mount_local_reference_editor(
+                    daemon, client=client, origin=scope.origin, project_id=scope.project_id, timeline_id=scope.timeline_id,
+                    revoke_signal=editor._retired,
+                ))
+                if editor.retired:
+                    _deny()
+                stack.enter_context(editor.present(metadata))
+                if editor.retired:
+                    _deny()
         except Exception:
             editor.retire()
             raise AuthorizationError("Selected local editor is unavailable") from None
