@@ -120,6 +120,33 @@ class _PostReadMovement(HeadBusyError):
     """The counters moved between the released snapshot and its final sample."""
 
 
+def _receipt_rowids(connection, noted):
+    """Note in one pass where the receipt of each accepted publication sits, or None if several carry its id.
+
+    txn_id has no index and SQLite stores it behind a whole document, so one
+    lookup by txn_id alone reads every receipt in the realm. Any write drops
+    what is noted here, our own commits included. So a rowid is only used on
+    the exact table it was read from, and never vouches for one of several.
+    SQLite compares the ids, as it does in that lookup. Reading them here would
+    let one damaged receipt, of any command, stop everyone else's.
+    """
+    if not noted:
+        found = {}
+        for publication_id, rowid in connection.execute(
+                "SELECT publication_id, command_idempotency.rowid FROM command_idempotency "
+                "CROSS JOIN timeline_commit_history ON publication_id=txn_id"):
+            found[publication_id] = None if publication_id in found else rowid
+        noted.update(found)
+    return noted
+
+
+def _receipts(connection, publication_id, rowid):
+    """The receipts of one publication, first where it was noted. Only the full lookup may find none or several."""
+    query = "SELECT * FROM command_idempotency WHERE txn_id=?"
+    noted = [] if rowid is None else connection.execute(query + " AND rowid=?", (publication_id, rowid)).fetchall()
+    return noted or connection.execute(query, (publication_id,)).fetchall()
+
+
 def request_identity(context):
     invocation = context["invocation"]
     return hashlib.sha256(canonical_json({"operation": invocation["operation"], "path": invocation["path"],
@@ -394,7 +421,8 @@ class TimelineCommitStore:
         with self.store._mutex:
             self._replay_memo.clear()
             self._history_state = {key: {} for key in
-                                   ("records", "entries", "closures", "heads", "chains", "chain_tails", "events", "objects")}
+                                   ("records", "entries", "closures", "heads", "chains", "chain_tails", "events", "objects",
+                                    "receipts")}
             self._replay_generation += 1
 
     def _physical_version(self):
@@ -705,6 +733,7 @@ class TimelineCommitStore:
                 # The mutex and SQLite write transaction fence this phase;
                 # rollback or any exception discards every provisional value.
                 self._history_state["heads"].clear()
+                self._history_state["receipts"].clear()
             else:
                 self.clear_replay_memo()
             self._replay_store_version = version
@@ -747,6 +776,7 @@ class TimelineCommitStore:
                 self.clear_replay_memo()
             self._replay_store_version = committed
             self._history_state["heads"].clear()
+            self._history_state["receipts"].clear()
         finally:
             self._acceptance_transaction = False
             self._verification.current["accepting"] = False
@@ -892,6 +922,10 @@ class TimelineCommitStore:
         self._verify_accepted(row, edge, allow_archived=True)
         return self._envelope(row, edge["project_id"])
 
+    def _receipt(self, publication_id):
+        rowid = _receipt_rowids(self.store.conn, self._history_state["receipts"]).get(publication_id)
+        return next(iter(_receipts(self.conn, publication_id, rowid)), None)
+
     @_evaluation
     def _verify_accepted(self, row, edge, *, allow_archived=False, selected_head=False):
         from .timeline_commit import CommitRejected
@@ -936,7 +970,7 @@ class TimelineCommitStore:
                 node = traversal["pending"].popleft()
                 traversal["current"] = node
                 ledger, history, archived = traversal["nodes"][node]
-                live_ledger = self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=?", (node[2],)).fetchone()
+                live_ledger = self._receipt(node[2])
                 live_history = self.conn.execute("SELECT * FROM timeline_commit_history WHERE publication_id=?", (node[2],)).fetchone()
                 if (live_ledger is None or live_history is None
                         or dict(live_ledger) != dict(ledger) or dict(live_history) != dict(history)):
@@ -1161,10 +1195,17 @@ class TimelineCommitStore:
             rows = self._history_prefix_rows("history",
                 "SELECT * FROM timeline_commit_history WHERE project_id=? AND timeline_id=? "
                 "AND project_seq>? AND project_seq<=? ORDER BY project_seq", (*scope, low, ordinal))
-            ledgers = {row["txn_id"]: dict(row) for row in self._history_prefix_rows("receipt",
-                "SELECT * FROM command_idempotency WHERE txn_id IN (SELECT publication_id "
-                "FROM timeline_commit_history WHERE project_id=? AND timeline_id=? AND project_seq>? AND project_seq<=?)",
-                (*scope, low, ordinal))}
+            query = ("SELECT * FROM command_idempotency WHERE txn_id IN (SELECT publication_id "
+                     "FROM timeline_commit_history WHERE project_id=? AND timeline_id=? AND project_seq>? AND project_seq<=?)")
+            parameters = (*scope, low, ordinal)
+            noted = _receipt_rowids(self.store.conn, self._history_state["receipts"])
+            rowids = [noted.get(row["publication_id"]) for row in rows]
+            receipts = [] if None in rowids else self._history_prefix_rows(
+                "receipt", query + " AND rowid IN (SELECT value FROM json_each(?))", (*parameters, json.dumps(rowids)))
+            if len(receipts) != len(rows):
+                # One is missing, doubled or no longer where it was noted. Look at them all.
+                receipts = self._history_prefix_rows("receipt", query, parameters)
+            ledgers = {row["txn_id"]: dict(row) for row in receipts}
             for row in rows:
                 chains[(*scope, row["project_seq"])] = previous
                 # Hash the actual stored JSON strings, including legacy rows;
@@ -1424,12 +1465,11 @@ class TimelineCommitStore:
                 reject("history_unavailable", diagnostic_reason="store_head_revision_mismatch")
             from .timeline_catalog import verify_catalog_tail
             from .timeline_commit_baseline import _shot_projection, _text_bindings
-            ledger = self.conn.execute("SELECT resulting_stream_seq, last_project_seq FROM command_idempotency WHERE txn_id=?",
-                                       (row["publication_id"],)).fetchone()
+            ledger = self._receipt(row["publication_id"])
             try:
                 events = self._event_prefix(project_id, timeline_id)
-                catalog = verify_catalog_tail(self.conn, project_id, timeline_id, events, ledger[0], ledger[1],
-                                              legacy=entry["intent"] == "legacy_unknown")
+                catalog = verify_catalog_tail(self.conn, project_id, timeline_id, events, ledger["resulting_stream_seq"],
+                                              ledger["last_project_seq"], legacy=entry["intent"] == "legacy_unknown")
                 if catalog:
                     document = self.revision_closure(project_id, timeline_id, row["revision_id"])
                     if entry["intent"] == "recorded" and document != entry["receipt"]["result"]["canonical_document"]:
@@ -1485,7 +1525,7 @@ class TimelineCommitStore:
             if row is None:
                 reject("history_unavailable", diagnostic_reason="store_history_entry_missing")
             assert row is not None
-            ledger = self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=?", (publication_id,)).fetchone()
+            ledger = self._receipt(publication_id)
             if ledger is None or ledger["first_project_seq"] != row["project_seq"]:
                 reject("history_unavailable", diagnostic_reason="store_history_ledger_mismatch")
             assert ledger is not None
@@ -1700,7 +1740,8 @@ class TimelineCommitStore:
                 if actual != (expected if expected else (None, None)):
                     raise ValueError("history ancestry mismatch")
                 previous[key] = (edge["publication_id"], edge["revision_id"])
-                ledger = self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=?", (edge["publication_id"],)).fetchall()
+                rowid = _receipt_rowids(self.conn, self._history_state["receipts"]).get(edge["publication_id"])
+                ledger = _receipts(self.conn, edge["publication_id"], rowid)
                 if len(ledger) != 1 or ledger[0]["first_project_seq"] != edge["project_seq"]:
                     raise ValueError("history receipt missing or ambiguous")
                 if edge["intent"] == "recorded":
@@ -2566,7 +2607,9 @@ class TimelineCommitStore:
         seq = self.conn.execute("SELECT COUNT(*) FROM timeline_events WHERE timeline_id=?", (timeline_id,)).fetchone()[0]
         publication_id = self.store._record_command_receipt("timeline.commit", scope(context), context["idempotency_key"], context["request_hash"],
             data, project_id=project_id, event_ids=event_ids, primary_stream_id=timeline_id, resulting_stream_seq=seq)
-        ledger = self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=?", (publication_id,)).fetchone()
+        ledger = self.conn.execute("SELECT * FROM command_idempotency WHERE command_kind='timeline.commit' "
+                                   "AND aggregate_id=? AND idempotency_key=?",
+                                   (scope(context), context["idempotency_key"])).fetchone()
         self.conn.execute("INSERT INTO timeline_commit_history VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (publication_id, project_id, timeline_id, revision_id, previous["publication_id"] if previous else None,
              previous["revision_id"], "recorded", canonical_json(records),
