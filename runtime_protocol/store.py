@@ -32,6 +32,7 @@ from .canonical_schema import (CANONICAL_FORMAT_ID, CANONICAL_SCHEMA_SQL,
                                REQUIREMENTS_OPERATION_SCHEMA_VERSION,
                                REQUIREMENTS_OPERATION_TABLES)
 from .cas import ContentAddressedStore
+from .committed_changes import CommittedChanges
 from .dirfd import remove_tree_at, open_directory_chain
 from .snapshot_refs import check_working_copy_base, parent_revision_row, prepare_snapshot, publish_snapshot, rewrite_spec_snapshots, source_kind_of, validate_capture_scope, working_copy_binding
 from .sqlite_uri import sqlite_file_uri
@@ -1114,6 +1115,7 @@ class RealmStore:
         store._lock_file = None
         store._admission_lock_file = None
         store._mutex = threading.RLock()
+        store._committed_changes = CommittedChanges(store._mutex)
         store._executor_seen = {}
         store._executor_seen_pending = None
         store.conn = None
@@ -1236,6 +1238,7 @@ class RealmStore:
         self._lock_file = None
         self._admission_lock_file = None
         self._mutex = threading.RLock()
+        self._committed_changes = CommittedChanges(self._mutex)
         self._executor_seen = {}
         self._executor_seen_pending = None
         self.conn = None
@@ -1479,6 +1482,7 @@ class RealmStore:
             if self._idempotency_prune_pending:
                 self._idempotency_prune_clocks.update(self._idempotency_prune_pending)
                 self._last_idempotency_prune = max(self._idempotency_prune_pending.values())
+            self._committed_changes.committed()
         finally:
             self._idempotency_prune_pending = None
             self._executor_seen_pending = None
@@ -2044,6 +2048,7 @@ class RealmStore:
         try:
             with self._mutex:
                 try:
+                    self._committed_changes.close()
                     if self.conn is not None:
                         clean_realm_id = None
                         if (orderly and getattr(self, "_admission_active", False)
