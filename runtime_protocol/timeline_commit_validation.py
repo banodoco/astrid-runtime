@@ -526,7 +526,8 @@ def validate_commit_value(value, definition: str) -> None:
                 compiled.validate(value)
             finally:
                 _prepared_memo_active.reset(token)
-            # No key means no room on the stack, so this cannot fail a valid commit.
+            # These records have passed as part of it. Near the recursion limit there
+            # is no key, so remembering them can never fail a valid commit.
             key = _record_key(value.get("records"))
             if key is not None and _prepared_records_are_a_recorder():
                 _remember_record(key, _validator(_RECORDER))

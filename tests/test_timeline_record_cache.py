@@ -69,8 +69,8 @@ def free_json(value):
 def test_neither_an_edit_nor_a_start_checks_a_record_again(service, checks):  # noqa: F811
     sequential._provider_with_capture(service)
     assert commit(service, auth.body(service))["data"]["status"] == "accepted"
-    # The commit around the record is still checked, by the test's provider,
-    # before it is stored and when it is read back. The record had 4 checks more.
+    # The commit is still checked by the test's provider, before it is stored and
+    # when it is read back. Its record used to get 4 more full checks of its own.
     assert checks == {"PreparedCommit": 3}
 
     root = service.store.root
