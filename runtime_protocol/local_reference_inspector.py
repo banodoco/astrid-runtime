@@ -37,6 +37,7 @@ class LocalReferenceBinding:
     # Construct only on the trusted side. There is deliberately no dynamic registration route.
     origin: str
     port: ScopedInspector = field(repr=False)
+    mount_id: str | None = None
     _busy: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _path: str = field(init=False)
 
@@ -44,6 +45,8 @@ class LocalReferenceBinding:
         match = re.fullmatch(r"http://(?:127\.0\.0\.1|localhost):([1-9]\d{0,4})", self.origin, re.ASCII)
         if not match or int(match[1]) > 65535:
             raise ValueError("An exact loopback App origin is required")
+        if self.mount_id is not None and not re.fullmatch(r"[a-f0-9]{32}", self.mount_id):
+            raise ValueError("Invalid local editor generation")
         p, t = self.port.project_id, self.port.timeline_id
         for identifier in (p, t):
             if not isinstance(identifier, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", identifier):
@@ -61,6 +64,9 @@ class LocalReferenceBinding:
                 or values("Host") != [host] or values("Origin") != [self.origin]
                 or len(values("Authorization")) != 1 or values("Cookie")):
             raise ForbiddenError("The bound local application and one authenticated request are required")
+        # Reject a delayed request from a previous mount, even on a reused same-origin URL.
+        if values("X-Astrid-Reference-Mount") != ([] if self.mount_id is None else [self.mount_id]):
+            raise ForbiddenError("The selected reference editor is no longer active")
         if (values("Content-Type") != ["application/json"] or values("Transfer-Encoding")
                 or values("Trailer") or values("Content-Encoding")):
             raise ProtocolError("An unencoded JSON request is required")
