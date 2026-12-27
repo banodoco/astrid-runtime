@@ -168,6 +168,26 @@ larger than its parent); the reported realm's commit distribution is not part
 of #5373. Contending on two vCPUs, neither process finishes the scan within
 the 600 s admission budget.
 
+### Receipt lookups since then
+
+The run above predates a change to how the scan finds receipts. It looked each
+one up by `txn_id`, which has no index, and every receipt stores a whole
+document ahead of its `txn_id`. So each lookup read every receipt in the realm,
+seven times per accepted commit. The scan now goes through the receipts once,
+notes where each one sits and reads it there.
+
+The same default shape, a `clean` start, both versions in turn on one other
+machine with two vCPUs, median of three runs each:
+
+| | Before | After |
+| --- | ---: | ---: |
+| Spawn to ready | 184.6 s | 12.1 s |
+| Daemon CPU (user / system) | 50.9 s / 126.4 s | 10.9 s / 0.7 s |
+| Read by the daemon | 965 GB | 1.7 GB |
+
+The machine of the 440 s run was not measured again. What is left is the replay
+of every accepted commit.
+
 Numbers to quote come from the hosted workflow: its job summary and the
 `cold-start-<run id>-<attempt>` artifact carry the same tables for the
 `ubuntu-latest` runner. Measurements bound to one machine are only comparable
