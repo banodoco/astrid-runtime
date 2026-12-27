@@ -7465,6 +7465,30 @@ class RealmStore:
             return verification.doctor()
         return self.integrity_report(catalog_path=catalog_path, timeout_seconds=self.admission_timeout, deep=deep)
 
+    def snapshot_doctor(self, *, catalog_path=None):
+        """``doctor()``'s full check of one committed snapshot, beside live work instead of under the mutex.
+
+        Work that commits meanwhile cannot make this view look damaged: the
+        snapshot does not move, object rows are never deleted, and a CAS file
+        is published before the row that names it commits.
+        """
+        verification = getattr(self, "_history_verification", None)
+        if verification is not None and verification.status["state"] != "complete":
+            return verification.doctor()
+        from .timeline_commit_store import TimelineCommitStore
+        with self._read_snapshot(owner_only=False) as connection:
+            inspector = object.__new__(type(self))
+            inspector.root = self.root
+            inspector.db_path = self.db_path
+            inspector.cas_root = self.cas_root
+            inspector.conn = connection
+            inspector._mutex = threading.RLock()
+            inspector.verified_cas = _SnapshotObjectIdentities(self.verified_cas)
+            # Without this the accepted-history scan would compare the live
+            # files beside the snapshot and call every new commit a change.
+            inspector._snapshot_version = TimelineCommitStore(inspector, validate_prepared=None)._store_version()
+            return inspector.integrity_report(catalog_path=catalog_path, timeout_seconds=self.admission_timeout)
+
     def integrity_report(self, *, catalog_path=None, timeout_seconds: float = REALM_ADMISSION_TIMEOUT_SECONDS, deep=True, admission_state=None):
         """Return a bounded report even when SQLite metadata is malformed."""
         if timeout_seconds <= 0:
@@ -8145,7 +8169,9 @@ class RealmStore:
             history_errors = []
             try:
                 history_progress = getattr(self, "_history_progress", None)
-                TimelineCommitStore(self, validate_prepared=None).integrity_errors(
+                TimelineCommitStore(
+                    self, validate_prepared=None, snapshot_version=getattr(self, "_snapshot_version", None),
+                ).integrity_errors(
                     deadline=deadline, errors=history_errors,
                     **({"progress": history_progress} if history_progress is not None else {}),
                 )
