@@ -1434,16 +1434,26 @@ class RuntimeDaemon:
             self._release_offline_custody(candidate_owner)
             validate_parent(self.root, active_identity)
             validate_parent(candidate, candidate_identity)
-            first = verify_restore_candidate(candidate, directory_identity=candidate_identity)
+            # Preserve admitted pre-journal tombstones before activation; a
+            # candidate prepared before that floor must be restored afresh.
+            self.service._seed_grant_revocation_journal()
+            first = verify_restore_candidate(candidate, directory_identity=candidate_identity, revocation_support_root=self.support_root)
             if self.service.realm["id"] != first["manifest"].get("realm", {}).get("id"):
                 raise ConflictError("replacement realm identity does not match the live realm")
+            # The session that verified the candidate is the only one that may
+            # activate it. A restart between verification and publication
+            # must re-verify rather than publish under a session that never
+            # checked the candidate.
+            verifying_session = self.service.runtime_session_id
             self._write_replacement_state(state="verified", candidate=candidate, superseded=superseded, retain_superseded=retain_superseded)
             self.stop()
             self._write_replacement_state(state="owner_stopped", candidate=candidate, superseded=superseded, retain_superseded=retain_superseded)
             validate_parent(self.root, active_identity)
             validate_parent(candidate, candidate_identity)
-            second = verify_restore_candidate(candidate, directory_identity=candidate_identity)
-            if second["database_sha256"] != first["database_sha256"]:
+            second = verify_restore_candidate(candidate, directory_identity=candidate_identity, revocation_support_root=self.support_root)
+            if (second["database_sha256"] != first["database_sha256"]
+                    or second["handoff"].get("requirements_custody") != first["handoff"].get("requirements_custody")
+                    or second["handoff"].get("revocation_journals") != first["handoff"].get("revocation_journals")):
                 raise ConflictError("replacement candidate changed during preparation")
             parent_fd = int(active_identity["_parent_fd"])
             os.rename(self.root.name, superseded.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
@@ -1459,6 +1469,11 @@ class RuntimeDaemon:
             self.instance_id = uuid.uuid4().hex
             self._replacement_admission_fd = candidate_admission
             self._start(rotate_credentials=True)
+            # Old sessions are excluded: the activated realm must boot a
+            # session distinct from the one that verified it, so no lease,
+            # receipt or authority bound to the verifying session survives.
+            if self.service.runtime_session_id == verifying_session:
+                raise ConflictError("replacement activated without a fresh runtime session")
             # The candidate is now serving requests. From this point onward
             # failures may affect bookkeeping or cleanup, never rollback.
             replacement_committed = True
@@ -1597,7 +1612,7 @@ class RuntimeDaemon:
             raise ConflictError("damaged active root must be retained as an ordinary directory")
         candidate = self.root.parent / f".{self.root.name}.candidate-{os.getpid()}-{time.time_ns()}"
         try:
-            restore_backup(backup, candidate)
+            restore_backup(backup, candidate, revocation_support_root=self.support_root)
         except Exception:
             if candidate.exists() and not candidate.is_symlink():
                 shutil.rmtree(candidate, ignore_errors=True)
@@ -1615,7 +1630,7 @@ class RuntimeDaemon:
             candidate_admission = admission_custody.enter_context(realm_admission_fence(candidate, blocking=False))
             candidate_owner = self._acquire_offline_custody(candidate)
             self._release_offline_custody(candidate_owner)
-            verify_restore_candidate(candidate, directory_identity=candidate_identity)
+            verify_restore_candidate(candidate, directory_identity=candidate_identity, revocation_support_root=self.support_root)
             custody = self._acquire_offline_custody()
             validate_parent(self.root, active_identity)
             validate_parent(candidate, candidate_identity)

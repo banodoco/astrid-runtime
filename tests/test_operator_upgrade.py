@@ -68,6 +68,10 @@ def _fixture(tmp_path, *, live=True, runtime_checkout=None, version=25):
     paths.ensure_support_dirs()
     realm_root = paths.realms_dir / "realm-1"
     RealmStore.initialize(realm_root, realm_id="realm-1").close()
+    if version < 33:
+        # Every historical target predates the v33 document-owner relation.
+        with sqlite3.connect(realm_root / "realm.sqlite3") as connection:
+            connection.execute("DROP TABLE project_document_owners")
     if version < 32:
         from test_runtime_upgrade import _remove_timeline_commit_schema
         with sqlite3.connect(realm_root / "realm.sqlite3") as connection:

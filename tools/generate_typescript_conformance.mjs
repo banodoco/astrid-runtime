@@ -208,6 +208,7 @@ export interface ManagedOutput {
 export interface ManagedOutputPage { items: ManagedOutput[]; next_cursor: string | null; }
 export interface ManagedOutputAdoption { association_id?: string; manifest_ref?: string | null; object_id?: string; digest?: string; size?: number; filename?: string; media_type?: string; output_port?: string; selector?: Record<string, unknown>; ordinal?: number; role?: string; durability?: ManagedOutputDurability; }
 export interface ManagedOutputLifecycle { operation: "lease" | "release" | "pin" | "unpin" | "expire" | "reclaim" | "promote"; expected_version: number; lease_id?: string; lease_owner?: string; lease_seconds?: number; provenance?: Record<string, unknown>; }
+export interface AppStateAuthority { readonly actor_id: string; readonly realm_id: string; readonly runtime_instance_id: string; readonly runtime_session_id: string }
 export interface AppStateResource { scope: "user"; actor_id: string; key: string; content: Record<string, unknown> | null; version: number; created_at: string | null; updated_at: string | null }
 export type PreferenceScope = "user" | "project";
 export interface PreferenceResource { scope: PreferenceScope; actor_id: string | null; project_id: string | null; document_id: string; content: string; version: number; created_at: string | null; updated_at: string | null }
@@ -298,11 +299,13 @@ export class WorkspaceClient {
     if (v.scope !== "user" || typeof v.actor_id !== "string" || !v.actor_id || v.key !== key || !(content === null || (typeof content === "object" && !Array.isArray(content))) || !Number.isInteger(v.version) || (v.version as number) < 0 || (content === null) !== (v.version === 0) || [v.created_at, v.updated_at].some(item => item !== null && typeof item !== "string")) throw new Error("invalid app-state resource ownership, content or version");
     return v as unknown as AppStateResource;
   }
-  async getUserAppState(key: string): Promise<AppStateResource> {
-    return this.appStateResource(this.json((await this.call("getUserAppState", "GET", "/v1/app-state/user/" + encodeURIComponent(key))).body), key);
+  async getUserAppState(key: string, expectedAuthority?: AppStateAuthority): Promise<AppStateResource> {
+    const query = expectedAuthority === undefined ? "" : "?expected_authority=" + encodeURIComponent(JSON.stringify(expectedAuthority));
+    return this.appStateResource(this.json((await this.call("getUserAppState", "GET", "/v1/app-state/user/" + encodeURIComponent(key) + query)).body), key);
   }
-  async updateUserAppState(key: string, content: Record<string, unknown>, expectedVersion: number, idempotencyKey: string): Promise<AppStateResource> {
-    const value = this.json<Record<string, unknown>>((await this.call("updateUserAppState", "PUT", "/v1/app-state/user/" + encodeURIComponent(key), new TextEncoder().encode(JSON.stringify({ content, expected_version: expectedVersion })), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey })).body);
+  async updateUserAppState(key: string, content: Record<string, unknown>, expectedVersion: number, idempotencyKey: string, expectedAuthority?: AppStateAuthority): Promise<AppStateResource> {
+    if (key.startsWith("ext.") && expectedAuthority === undefined) throw new Error("expected_authority is required for extension app-state");
+    const value = this.json<Record<string, unknown>>((await this.call("updateUserAppState", "PUT", "/v1/app-state/user/" + encodeURIComponent(key), new TextEncoder().encode(JSON.stringify({ content, expected_version: expectedVersion, ...(expectedAuthority === undefined ? {} : { expected_authority: expectedAuthority }) })), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey })).body);
     if (!value || typeof value !== "object" || !("data" in value) || value.receipt !== null) throw new Error("invalid app-state mutation: data and null receipt are required");
     return this.appStateResource(value.data, key);
   }
@@ -359,8 +362,8 @@ export class WorkspaceClient {
   async getProjectTimelineRevision(projectId: string, timelineId: string, revision: string): Promise<Record<string, unknown>> {
     return this.json<Record<string, unknown>>((await this.call("getProjectTimelineRevision", "GET", "/v1/projects/" + encodeURIComponent(projectId) + "/timelines/" + encodeURIComponent(timelineId) + "/revisions/" + encodeURIComponent(revision))).body);
   }
-  async listDocuments(projectId: string, cursor?: string, limit = 50, kind?: string): Promise<{ items: Record<string, unknown>[]; next_cursor: string | null }> {
-    const query = "?limit=" + limit + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "") + (kind !== undefined ? "&kind=" + encodeURIComponent(kind) : "");
+  async listDocuments(projectId: string, cursor?: string, limit = 50, kind?: string, expectedAuthority?: Record<string, string>): Promise<{ items: Record<string, unknown>[]; next_cursor: string | null }> {
+    const query = "?limit=" + limit + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "") + (kind !== undefined ? "&kind=" + encodeURIComponent(kind) : "") + (expectedAuthority !== undefined ? "&expected_authority=" + encodeURIComponent(JSON.stringify(expectedAuthority)) : "");
     return this.page<Record<string, unknown>>((await this.call("listDocuments", "GET", "/v1/projects/" + encodeURIComponent(projectId) + "/documents" + query)).body);
   }
   async getProjectTimeline(projectId: string, timelineId: string): Promise<Record<string, unknown>> {
