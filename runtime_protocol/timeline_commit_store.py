@@ -121,17 +121,21 @@ class _PostReadMovement(HeadBusyError):
 
 
 def _receipt_rowids(connection, noted):
-    """Note in one pass where each receipt sits, with None for a txn_id that several receipts carry.
+    """Note in one pass where the receipt of each accepted publication sits, or None if several carry its id.
 
     txn_id has no index and SQLite stores it behind a whole document, so one
     lookup by txn_id alone reads every receipt in the realm. Any write drops
     what is noted here, our own commits included. So a rowid is only used on
     the exact table it was read from, and never vouches for one of several.
+    SQLite compares the ids, as it does in that lookup. Reading them here would
+    let one damaged receipt, of any command, stop everyone else's.
     """
     if not noted:
         found = {}
-        for txn_id, rowid in connection.execute("SELECT txn_id, rowid FROM command_idempotency"):
-            found[txn_id] = None if txn_id in found else rowid
+        for publication_id, rowid in connection.execute(
+                "SELECT publication_id, command_idempotency.rowid FROM command_idempotency "
+                "CROSS JOIN timeline_commit_history ON publication_id=txn_id"):
+            found[publication_id] = None if publication_id in found else rowid
         noted.update(found)
     return noted
 

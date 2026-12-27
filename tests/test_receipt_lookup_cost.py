@@ -127,6 +127,9 @@ DAMAGES = {
         "history receipt missing or ambiguous"),
     "shared with another edit": (
         "UPDATE command_idempotency SET txn_id=:damaged WHERE txn_id=:other", "history receipt missing or ambiguous"),
+    "under an unreadable id": (
+        "UPDATE command_idempotency SET txn_id=CAST(x'74786e2de1' AS TEXT) WHERE txn_id=:damaged",
+        "history receipt missing or ambiguous"),
     "out of sequence": (
         "UPDATE command_idempotency SET first_project_seq=first_project_seq+1 WHERE txn_id=:damaged",
         "history receipt missing or ambiguous"),
@@ -149,9 +152,12 @@ def apply_damage(connection, damage, damaged, other):
     assert connection.execute(damage, names).rowcount == 1
 
 
-def reported(report, publication_id):
+def reported(report, damaged, other):
+    """Why the damaged edit is refused. No healthy edit may be named with it."""
     assert not report["ok"] and "revisions" in report["issues"]
-    return {error["id"]: error["reason"] for error in report["checks"]["revisions"]["errors"]}[publication_id]
+    reasons = {error["id"]: error["reason"] for error in report["checks"]["revisions"]["errors"]}
+    assert set(reasons) <= {damaged, other}
+    return reasons[damaged]
 
 
 @pytest.mark.parametrize("damage, reason", DAMAGES.values(), ids=DAMAGES)
@@ -161,7 +167,7 @@ def test_start_still_refuses_damaged_receipts(service, damage, reason):  # noqa:
     service.close()
     with closing(sqlite3.connect(root / "realm.sqlite3", isolation_level=None)) as connection:
         apply_damage(connection, damage, damaged, other)
-    assert reported(RealmStore.inspect_realm(root), damaged) == reason
+    assert reported(RealmStore.inspect_realm(root), damaged, other) == reason
 
 
 @pytest.mark.parametrize("writer", ["own connection", "another connection"])
@@ -187,7 +193,7 @@ def test_an_open_runtime_still_refuses_damaged_receipts(service, action, writer)
             attempt()
             pytest.fail(f"{action} accepted a receipt that is {name}")
         assert tuple(service.store.conn.execute(count).fetchone()) == damaged_count
-        assert reported(service.store.doctor(), damaged) == reason
+        assert reported(service.store.doctor(), damaged, other) == reason
 
         # And with the receipts back as they were, everything is accepted again.
         connection.execute("BEGIN")
@@ -197,6 +203,21 @@ def test_an_open_runtime_still_refuses_damaged_receipts(service, action, writer)
         attempt()
     if writer == "another connection":
         connection.close()
+
+
+def test_an_unreadable_id_on_another_commands_receipt_stops_nobody(service):  # noqa: F811
+    """One damaged byte in a receipt that no history uses must not close the workspace."""
+    with_project_receipt(service)
+    request = edit_request(service, 3)
+    with closing(sqlite3.connect(service.store.db_path, isolation_level=None)) as connection:
+        assert connection.execute("UPDATE command_idempotency SET txn_id=CAST(x'74786e2de1' AS TEXT) "
+                                  "WHERE command_kind='project.create'").rowcount == 1
+    assert len(history(service)) == 4 and verified_head(service)
+    assert commit(service, request, key="note-3")["data"]["status"] == "accepted"
+    assert service.store.doctor()["ok"]
+    root = service.store.root
+    service.close()
+    assert RealmStore.inspect_realm(root)["ok"]
 
 
 def test_a_save_whose_receipt_is_doubled_before_it_is_read_back_is_refused(service, monkeypatch):  # noqa: F811
