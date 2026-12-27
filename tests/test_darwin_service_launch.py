@@ -189,7 +189,7 @@ def test_supervised_host_drains_with_or_without_marker(tmp_path, mode):
     assert owner.phase == "complete" and owner.exit_code == 0
     assert len(owner.waits) == 1 and owner.admissions.keys() == owner.waits.keys()
     assert owner.task_scopes == (set(owner.waits) if mode.startswith("scope") else set())
-    assert (tmp_path / "generic-host.json").exists() == (mode == "retained")
+    assert (tmp_path / "generic-host.json").exists() == (mode in ("retained", "scope", "scope-early"))
     assert supervisor._services[0].process is None
     with pytest.raises(RuntimeError, match="spent"):
         owner.drain(1)
