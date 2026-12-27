@@ -162,6 +162,7 @@ class _DarwinHost:
         self.wait_guard = getattr(process, "_waitpid_lock", None)
         self.exit_code = self.handle = self.identity = None
         self.phase = "starting"
+        self.task_scopes = set()
 
     def retain(self):
         self.handle = process_binding.retain_child(self.process, reap_guard=self.guard)
@@ -248,20 +249,24 @@ class _DarwinHost:
 
         The measured parent must gate every launch and own every helper wait.
         No census can reconstruct a previously escaped, reparented descendant.
-        Only direct, admitted helpers in the private session are supported.
+        A task scope is an explicit direct child leading its own private
+        session. It cannot change groups or leave any members after its wait.
+        Regular admissions must stay in the foreground host's private group.
         """
         from . import darwin_process_binding as darwin
         sample = darwin._darwin_process_records()
         rows = {r["pid"]: r for r in sample}
         known = {self.pid, *self.admissions}
+        groups = {self.pid, *self.task_scopes}
         scope = {pid for pid, row in rows.items()
-                 if row["pgid"] == self.pid or pid in known or row["parent_pid"] in known}
+                 if row["pgid"] in groups or pid in known or row["parent_pid"] in known}
         if not rows or len(rows) != len(sample) or scope != expected:
             raise RuntimeError("Darwin foreground host membership is incomplete or a member survives")
         for pid in expected:
             row = rows[pid]
-            if (row["status"] not in (1, 2, 3, 4) or row["pgid"] != self.pid
-                    or row["uid"] != os.geteuid() or os.getsid(pid) != self.pid):
+            leader = pid if pid in self.task_scopes else self.pid
+            if (row["status"] not in (1, 2, 3, 4) or row["pgid"] != leader
+                    or row["uid"] != os.geteuid() or os.getsid(pid) != leader):
                 raise RuntimeError("Darwin foreground host group changed")
             if pid == self.pid:
                 if darwin._public_identity(row) != self.identity:
@@ -337,12 +342,14 @@ class _DarwinHost:
         if kind == "bind" and self.phase == "starting" and isinstance(value, str):
             self.check_registration(initial=value)
             self.phase = "running"
-        elif kind == "admit" and self.phase == "running":
+        elif kind in ("admit", "admit_scope") and self.phase == "running":
             if (not isinstance(value, list) or len(value) != 4 or any(type(v) is not int for v in value)
                     or value[0] <= 1 or value[0] == self.pid or value[0] in self.admissions
                     or value[1] != self.pid):
                 raise RuntimeError("Darwin foreground admission is not an original child")
             self.admissions[value[0]] = value
+            if kind == "admit_scope":
+                self.task_scopes.add(value[0])
         elif kind == "wait" and self.phase in ("running", "draining"):
             if (not isinstance(value, list) or len(value) != 5 or any(type(v) is not int for v in value)
                     or value[0] in self.waits or self.admissions.get(value[0]) != value[:4]):
@@ -414,7 +421,13 @@ class _DarwinHost:
                 self.phase = "freezing"
                 self.send(["freeze", self.attempt, self.nonce, self.registration[2]])
             if self.phase == "freezing":
-                if self.receive(deadline) != ["sealed", self.attempt, self.nonce]:
+                reply = self.receive(deadline)
+                sealed = ["sealed", self.attempt, self.nonce]
+                # Legacy peers wait for stdin EOF. A foreground peer sharing
+                # stdin with the host loop needs an explicit handoff before
+                # it can remove its registration or report completion.
+                self.ack_seal = reply == [*sealed, "ack"]
+                if not self.ack_seal and reply != sealed:
                     raise RuntimeError("Darwin foreground admission was not sealed")
                 self.phase = "sealed"
             if self.phase == "sealed":
@@ -422,6 +435,8 @@ class _DarwinHost:
                 self.coverage({self.pid} | (self.admissions.keys() - self.waits.keys()))
                 self.phase = "draining"
                 self.process.stdin.close()
+                if self.ack_seal:
+                    self.send(["ack", self.attempt, "sealed"])
             while self.phase == "draining":
                 message = self.receive(deadline)
                 if isinstance(message, list) and message[:1] == ["wait"]:
@@ -1236,7 +1251,7 @@ class ServiceSupervisor:
                     try:
                         message = owner.receive(time.monotonic() + self.grace)
                         with self._admission:
-                            if self._stop.is_set() and message[:1] == ["admit"]:
+                            if self._stop.is_set() and message[:1] in (["admit"], ["admit_scope"]):
                                 raise RuntimeError("Darwin foreground admission is closed")
                             owner.event(message)
                     except BaseException:
