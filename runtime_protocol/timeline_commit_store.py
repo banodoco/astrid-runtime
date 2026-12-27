@@ -893,32 +893,32 @@ class TimelineCommitStore:
         self._verify_accepted(row, edge, allow_archived=True)
         return self._envelope(row, edge["project_id"])
 
-    def _receipt_place(self, project_id, timeline_id, publication_id):
-        """The rowid of one publication's receipt, or None if only a full lookup can tell.
+    def _receipt_rowid(self, project_id, timeline_id, publication_id):
+        """Where one publication's receipt sits, or None if only a full lookup can tell.
 
         Receipts are keyed by command, and each stores a whole document ahead of
         its txn_id, so finding one by txn_id reads every receipt in the realm.
-        A timeline's receipts share the first two key columns. Note where they
-        sit once, then only those added since. A place is a hint, not a proof:
-        every reader still matches the txn_id of the row it finds there.
+        A timeline's receipts share the first two key columns. Note their rowids
+        once, then only those added since. A rowid is a hint, not a proof: SQLite
+        may renumber the table, so every reader still matches the txn_id.
         """
-        places, tails = self._history_state["receipts"], self._history_state["receipt_tails"]
-        if publication_id not in places:
+        rowids, tails = self._history_state["receipts"], self._history_state["receipt_tails"]
+        if publication_id not in rowids:
             scope = (project_id, timeline_id)
             # The unary plus keeps SQLite on the key instead of walking the table.
             for txn_id, rowid in self.store.conn.execute(
                     "SELECT txn_id, rowid FROM command_idempotency WHERE command_kind IN "
                     "('timeline.commit', 'parent_composition.publish') AND aggregate_id IN (?, ?) "
                     "AND +rowid>? ORDER BY +rowid", (canonical_json(scope), timeline_id, tails.get(scope, 0))):
-                places.setdefault(txn_id, rowid)
+                rowids.setdefault(txn_id, rowid)
                 tails[scope] = rowid
-        return places.get(publication_id)
+        return rowids.get(publication_id)
 
     def _receipt(self, project_id, timeline_id, publication_id):
-        place = self._receipt_place(project_id, timeline_id, publication_id)
-        if place is not None:
+        rowid = self._receipt_rowid(project_id, timeline_id, publication_id)
+        if rowid is not None:
             row = self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=? AND rowid=?",
-                                    (publication_id, place)).fetchone()
+                                    (publication_id, rowid)).fetchone()
             if row is not None:
                 return row
         return self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=?", (publication_id,)).fetchone()
@@ -1195,11 +1195,11 @@ class TimelineCommitStore:
             query = ("SELECT * FROM command_idempotency WHERE txn_id IN (SELECT publication_id "
                      "FROM timeline_commit_history WHERE project_id=? AND timeline_id=? AND project_seq>? AND project_seq<=?)")
             parameters = (*scope, low, ordinal)
-            places = [self._receipt_place(*scope, row["publication_id"]) for row in rows]
-            receipts = [] if None in places else self._history_prefix_rows(
-                "receipt", query + " AND rowid IN (SELECT value FROM json_each(?))", (*parameters, json.dumps(places)))
+            rowids = [self._receipt_rowid(*scope, row["publication_id"]) for row in rows]
+            receipts = [] if None in rowids else self._history_prefix_rows(
+                "receipt", query + " AND rowid IN (SELECT value FROM json_each(?))", (*parameters, json.dumps(rowids)))
             if len(receipts) != len(rows):
-                # One is missing or not where it was noted. Look at them all.
+                # One is missing or no longer where it was noted. Look at them all.
                 receipts = self._history_prefix_rows("receipt", query, parameters)
             ledgers = {row["txn_id"]: dict(row) for row in receipts}
             for row in rows:
@@ -1721,7 +1721,7 @@ class TimelineCommitStore:
             if deadline is not None and time.monotonic() >= deadline:
                 raise IntegrityDeadlineExceeded("history verification incomplete")
 
-        previous, places = {}, None
+        previous, rowids = {}, None
         check_deadline()
         scanned = 0
         total = self.conn.execute("SELECT COUNT(*) FROM timeline_commit_history").fetchone()[0] if progress is not None else None
@@ -1736,17 +1736,17 @@ class TimelineCommitStore:
                 if actual != (expected if expected else (None, None)):
                     raise ValueError("history ancestry mismatch")
                 previous[key] = (edge["publication_id"], edge["revision_id"])
-                if places is None:
-                    # One pass places every accepted receipt. A publication with
-                    # two has no single place and is refused as ambiguous below.
+                if rowids is None:
+                    # One pass finds every accepted receipt. A publication with
+                    # two has no single rowid and is refused as ambiguous below.
                     found = {}
                     for publication_id, rowid in self.conn.execute(
                             "SELECT publication_id, command_idempotency.rowid FROM command_idempotency "
                             "CROSS JOIN timeline_commit_history ON publication_id=txn_id"):
                         found[publication_id] = None if publication_id in found else rowid
-                    places = self._history_state["receipts"] = found
+                    rowids = self._history_state["receipts"] = found
                 ledger = self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=? AND rowid=?",
-                                           (edge["publication_id"], places.get(edge["publication_id"]))).fetchall()
+                                           (edge["publication_id"], rowids.get(edge["publication_id"]))).fetchall()
                 if len(ledger) != 1 or ledger[0]["first_project_seq"] != edge["project_seq"]:
                     raise ValueError("history receipt missing or ambiguous")
                 if edge["intent"] == "recorded":
