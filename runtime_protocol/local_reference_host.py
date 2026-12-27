@@ -6,7 +6,9 @@ Neither discovery nor the browser origin constitutes an editor grant.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
+from dataclasses import dataclass, field
+from typing import Callable
 from threading import Event, Lock
 from uuid import uuid4
 
@@ -20,7 +22,8 @@ def _deny():
 
 
 @contextmanager
-def mount_local_reference_editor(daemon, *, client, origin, project_id, timeline_id):
+def mount_local_reference_editor(daemon, *, client, origin, project_id, timeline_id,
+                                 revoke_signal=None):
     """Attach to the existing direct listener only. Do not start a client or a listener."""
     listener, service = daemon.httpd, daemon.service
     if (daemon.authoring_profile != "astrid" or listener is None or service is None
@@ -47,11 +50,17 @@ def mount_local_reference_editor(daemon, *, client, origin, project_id, timeline
     def verify():
         # This is an admission check, never hold SQLite during the SDK call to this Runtime.
         with service.store._mutex:
-            if (retired.is_set() or daemon.httpd is not listener or daemon.service is not service
+            if (retired.is_set() or (revoke_signal is not None and revoke_signal.is_set())
+                    or daemon.httpd is not listener or daemon.service is not service
                     or daemon.authoring_profile != "astrid" or service._timeline_commit_provider is not provider
                     or daemon.endpoint != endpoint or sdk.verified_session(endpoint=endpoint) != verified):
                 _deny()
             service._assert_app_state_authority(expected["actor_id"], expected, listener)
+            if revoke_signal is not None:
+                selected = service.current_project(expected["actor_id"])
+                if (selected["scope"] != "workspace" or selected["actor_id"] != expected["actor_id"]
+                        or selected["project"]["project_id"] != project_id):
+                    _deny()
             timeline = service.get_project_timeline(project_id, timeline_id)
             if (timeline.get("project_id") != project_id or timeline.get("timeline_id") != timeline_id
                     or timeline.get("archived") is not False):
@@ -98,3 +107,68 @@ def mount_local_reference_editor(daemon, *, client, origin, project_id, timeline
         with in_flight, service.store._mutex:
             if getattr(listener, "local_reference_binding", None) is binding:
                 listener.local_reference_binding = None
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedLocalEditor:
+    """One already-authorized host view. This is never deserialized from the UI.
+
+    Only the admitted in-process product host can supply present(). It receives
+    public mount metadata, must retire before selection changes, and closes its
+    view on context exit. This object cannot authorize a project by itself.
+    """
+
+    origin: str
+    actor_id: str
+    realm_id: str
+    project_id: str
+    timeline_id: str
+    present: Callable[[dict], AbstractContextManager] = field(repr=False)
+    _retired: Event = field(default_factory=Event, init=False, repr=False, compare=False)
+
+    def retire(self):
+        """The host must retire before changing selection or closing the view."""
+        self._retired.set()
+
+    @property
+    def retired(self):
+        return self._retired.is_set()
+
+
+@contextmanager
+def _launch_local_reference_editor(daemon, editor, credential, protocol):
+    """Private, post-bootstrap handoff. No new credentials, listener or discovery."""
+    with ExitStack() as stack:
+        try:
+            if editor.retired or not callable(editor.present):
+                _deny()
+            # Routing state can veto an explicit selection. It cannot confer one.
+            with daemon.service.store._mutex:
+                stack.enter_context(daemon.service.store.watch_workspace_selection(editor.actor_id, editor._retired))
+                selected = daemon.service.current_project(editor.actor_id)
+                if (selected["scope"] != "workspace" or selected["actor_id"] != editor.actor_id
+                        or selected["project"]["project_id"] != editor.project_id
+                        or selected["project"]["realm_id"] != editor.realm_id):
+                    _deny()
+            from astrid.sdk.client import AstridClient
+
+            client = stack.enter_context(AstridClient.open(
+                endpoint=daemon.endpoint, credential=credential, actor_id=editor.actor_id, realm_id=editor.realm_id,
+                client_name="selected-local-editor", client_version="v1", protocol_version=protocol,
+            ))
+            metadata = stack.enter_context(mount_local_reference_editor(
+                daemon, client=client, origin=editor.origin, project_id=editor.project_id, timeline_id=editor.timeline_id,
+                revoke_signal=editor._retired,
+            ))
+            if editor.retired:
+                _deny()
+            stack.enter_context(editor.present(metadata))
+            if editor.retired:
+                _deny()
+        except Exception:
+            editor.retire()
+            raise AuthorizationError("Selected local editor is unavailable") from None
+        try:
+            yield
+        finally:
+            editor.retire()

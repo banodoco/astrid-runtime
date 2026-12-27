@@ -1114,6 +1114,7 @@ class RealmStore:
         store._lock_file = None
         store._admission_lock_file = None
         store._mutex = threading.RLock()
+        store._selection_watches = set()
         store._executor_seen = {}
         store._executor_seen_pending = None
         store.conn = None
@@ -1236,6 +1237,7 @@ class RealmStore:
         self._lock_file = None
         self._admission_lock_file = None
         self._mutex = threading.RLock()
+        self._selection_watches = set()
         self._executor_seen = {}
         self._executor_seen_pending = None
         self.conn = None
@@ -2167,6 +2169,28 @@ class RealmStore:
     def list_projects(self):
         return {"items": [self._project(row["id"]) for row in self.conn.execute("SELECT id FROM projects ORDER BY created_at")], "next_cursor": None}
 
+    @contextmanager
+    def watch_workspace_selection(self, actor_id: str, retired: threading.Event):
+        """Fence this process's existing selections, never grant new access.
+
+        Two changes can have the same updated_at. Signal under the selection
+        lock, after replay detection. On a later rollback the safe result is
+        an unnecessary remount. No watcher or generation survives a boot.
+        """
+        entry = (actor_id, retired)
+        with self._mutex:
+            self._selection_watches.add(entry)
+        try:
+            yield
+        finally:
+            with self._mutex:
+                self._selection_watches.discard(entry)
+
+    def _retire_workspace_selection(self, actor_id):
+        for actor, retired in self._selection_watches:
+            if actor == actor_id:
+                retired.set()
+
     def select_project(self, actor_id: str, selector: str, scope: str = "workspace", *, idempotency_key=None):
         """Persist a project routing selection for one authenticated actor.
 
@@ -2198,6 +2222,8 @@ class RealmStore:
                     "ON CONFLICT(actor_id, scope) DO UPDATE SET project_id=excluded.project_id, updated_at=excluded.updated_at",
                     (actor_id, scope, project["id"], timestamp),
                 )
+                if scope == "workspace":
+                    self._retire_workspace_selection(actor_id)
                 result = {"actor_id": actor_id, "scope": scope, "project": self._project(project["id"]), "updated_at": timestamp}
                 if idempotency_key:
                     self._record_command_receipt(
@@ -2212,6 +2238,7 @@ class RealmStore:
             raise ValidationError("actor_id is required")
         with self._mutex, self._transaction():
             self.conn.execute("DELETE FROM project_selections WHERE actor_id=?", (actor_id,))
+            self._retire_workspace_selection(actor_id)
 
     def current_project(self, actor_id: str):
         """Return the actor's effective selection (workspace precedes user)."""
