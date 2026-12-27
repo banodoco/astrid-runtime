@@ -684,6 +684,7 @@ def _pack_management_payload(body):
     if action == "commit":
         payload["identities"] = _pack_management_identities(body.get("identities"))
     if action == "commit" or action == "cancel":
+        # The Agent helper's own contract: 32 lowercase hex, forwarded unchanged.
         attempt_id = body.get("attempt_id")
         if not isinstance(attempt_id, str) or not _PACK_MANAGEMENT_ATTEMPT_ID.fullmatch(attempt_id):
             raise InvalidRequestError("pack management attempt_id must be 32 lowercase hex characters")
@@ -703,6 +704,8 @@ def _run_pack_management_helper(python, agent, runtime, payload):
     env = {key: value for key, value in os.environ.items()
            if key not in {"ASTRID_INSTALL_MANIFEST_URL", "PYTHONPATH", "PYTHONHOME"}}
     try:
+        # The helper's bounded runtime is the authority: 300 seconds, however
+        # much shorter the caller's own request timeout (the client's is 30).
         result = subprocess.run([str(python), "-I", "-B", "-c", script, str(agent), str(runtime)],
                                 input=json.dumps(payload), text=True, capture_output=True,
                                 timeout=300, env=env)
