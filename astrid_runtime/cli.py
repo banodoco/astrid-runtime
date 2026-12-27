@@ -518,7 +518,7 @@ def _foreground_logging(stream):
         handler.close()
 
 
-def _run_foreground(paths: RuntimePaths, config: BootstrapConfig, *, json_mode: bool) -> int:
+def _run_foreground(paths: RuntimePaths, config: BootstrapConfig, *, json_mode: bool, selected_editor=None) -> int:
     from runtime_protocol.logs import RotatingLog
     # In-flight handlers may outlive this call; retain the production error
     # policy for the lifetime of the foreground process.
@@ -543,19 +543,24 @@ def _run_foreground(paths: RuntimePaths, config: BootstrapConfig, *, json_mode: 
             safe_stderr = _FailClosedLogStream(log)
             with _foreground_logging(safe_stderr), contextlib.redirect_stdout(log), contextlib.redirect_stderr(safe_stderr):
                 try:
-                    with cancellation.startup_scope(stopped):
-                        result = bootstrap(paths, boundary, config)
-                        cancellation.check()
-                        boundary.check_running()
-                        if config.door is not None or result.door_endpoint or result.door_origin:
-                            _wait_for_door(paths, result, boundary)
-                        startup_ready = True
-                        cancellation.check()
-                        _emit_ready(result, json_mode=json_mode)
-                        if result.door_origin:
-                            print(f"Astrid Runtime ready: {result.door_origin}", file=original_stderr, flush=True)
-                    while not stopped.wait(0.2):
-                        boundary.check_running()
+                    with contextlib.ExitStack() as editors:
+                        with cancellation.startup_scope(stopped):
+                            result = bootstrap(paths, boundary, config)
+                            cancellation.check()
+                            boundary.check_running()
+                            if config.door is not None or result.door_endpoint or result.door_origin:
+                                _wait_for_door(paths, result, boundary)
+                            if selected_editor is not None:
+                                editors.enter_context(boundary.selected_local_editor(paths, result, selected_editor))
+                            startup_ready = True
+                            cancellation.check()
+                            _emit_ready(result, json_mode=json_mode)
+                            if result.door_origin:
+                                print(f"Astrid Runtime ready: {result.door_origin}", file=original_stderr, flush=True)
+                        while not stopped.wait(0.2):
+                            boundary.check_running()
+                            if selected_editor is not None and selected_editor.retired:
+                                editors.close()
                 except Exception as exc:
                     if not (startup_ready and stopped.is_set() and isinstance(exc, cancellation.StartupCancelled)):
                         failure = str(exc)
@@ -576,7 +581,7 @@ def _run_foreground(paths: RuntimePaths, config: BootstrapConfig, *, json_mode: 
     return 0
 
 
-def main(argv: list[str] | None = None, *, managed_launch: dict | None = None) -> int:
+def main(argv: list[str] | None = None, *, managed_launch: dict | None = None, selected_editor=None) -> int:
     args = parser().parse_args(argv)
     try:
         paths = _paths(args)
@@ -653,6 +658,10 @@ def main(argv: list[str] | None = None, *, managed_launch: dict | None = None) -
                 expected = {"data_root": str(paths.app_support), "profile": str(config.source_manifest)}
                 if managed_launch != expected:
                     raise BootstrapError("Managed Astrid must be started by its installation service")
+                if selected_editor is not None:
+                    return _run_foreground(paths, config, json_mode=args.json, selected_editor=selected_editor)
+            elif selected_editor is not None:
+                raise BootstrapError("A local editor requires an admitted managed service")
             return _run_foreground(paths, config, json_mode=args.json)
         except Exception as exc:
             _emit({"ok": False, "error": str(exc), "log": str(platform.log_dir(paths.home) / "runtime.log")}, json_mode=True)
