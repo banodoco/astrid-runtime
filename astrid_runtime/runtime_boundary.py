@@ -1596,25 +1596,36 @@ class ForegroundRuntimeBoundary(LocalRuntimeBoundary):
 
     def selected_local_editor(self, paths, result, editor):
         """Accept only a fresh launch receipt from this foreground product owner."""
-        from runtime_protocol.local_reference_host import ApprovedLocalEditor, _launch_local_reference_editor
+        from runtime_protocol.local_reference_host import (
+            ApprovedLocalEditor, ManagedLocalEditorPicker, _launch_local_reference_editor,
+        )
 
         self.check_running()
         daemon = self.daemon
         credential = paths.app_support / "credentials" / "astrid.json"
-        if (not isinstance(result, BootstrapResult) or not isinstance(editor, ApprovedLocalEditor)
+        if (not isinstance(result, BootstrapResult)
+                or not isinstance(editor, (ApprovedLocalEditor, ManagedLocalEditorPicker))
                 or result.status != "started" or result.source_profile != "astrid"
-                or result.actor_id != editor.actor_id or result.realm_id != editor.realm_id
+                or (isinstance(editor, ApprovedLocalEditor) and (
+                    result.actor_id != editor.actor_id or result.realm_id != editor.realm_id))
                 or daemon.support_root != paths.app_support / "runtime" or result.credential_file != credential
                 or daemon.endpoint != result.endpoint or not result.runtime_instance_id
-                or daemon.instance_id != result.runtime_instance_id or daemon.service.realm["id"] != editor.realm_id
+                or daemon.instance_id != result.runtime_instance_id or daemon.service.realm["id"] != result.realm_id
                 or daemon.authoring_profile != "astrid"):
             raise BootstrapError("Selected local editor requires this foreground product launch")
+        if isinstance(editor, ManagedLocalEditorPicker):
+            # Installation metadata can veto the picker. It never requests one.
+            if (result.door_origin or result.door_endpoint or daemon.door is not None
+                    or daemon.startup_identity_instance_id != result.runtime_instance_id
+                    or (daemon.startup_identity or {}).get("managed_by") != "pinokio"):
+                raise BootstrapError("A local editor picker requires a managed local-only view")
         info = credential.lstat()
         if (not stat.S_ISREG(info.st_mode) or credential.resolve(strict=True) != credential
                 or not platform.is_owner_only(credential, directory=False)
                 or not platform.is_owner_only(credential.parent, directory=True)):
             raise BootstrapError("Selected local editor requires the private product identity")
-        return _launch_local_reference_editor(daemon, editor, credential, PROTOCOL_VERSION)
+        return _launch_local_reference_editor(daemon, editor, credential, PROTOCOL_VERSION,
+                                              actor_id=result.actor_id, realm_id=result.realm_id)
 
     def check_running(self):
         if self.daemon is None:
