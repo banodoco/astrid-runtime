@@ -282,3 +282,35 @@ def test_closing_astrid_ends_a_running_check_without_a_verdict(service, monkeypa
     assert not os.path.exists(f"{service.store.db_path}-wal")
     assert json.loads((root / "admission-state.json").read_text())["clean_shutdown"] is True
     assert RealmStore.inspect_realm(root, timeout_seconds=600)["checks"]["deep_verification"]["performed"] is False
+
+
+def test_closing_astrid_does_not_wait_for_a_step_that_cannot_be_cancelled(service, monkeypatch):  # noqa: F811
+    """One read of a very large file can outlast the wait. The store closes anyway and nothing is lost or judged."""
+    root, gate, ended = service.store.root, _Gate(), []
+    service.ingest(service.test_project, b"clip", idempotency_key="clip")
+    digest = RealmStore._cas_digest
+
+    def settings():
+        try:
+            ended.append(service.support_report())
+        except BaseException as exc:
+            ended.append(exc)
+
+    with monkeypatch.context() as slow:
+        slow.setattr(RealmStore, "_cas_digest", lambda self, *a, **k: (gate.hold(), digest(self, *a, **k))[1])
+        asking = threading.Thread(target=settings)
+        asking.start()
+        assert gate.reached.wait(HANG)
+        service.create_project({"slug": "beside", "name": "Saved beside the check"})
+        service.close()
+        assert service.store.conn is None and ended == []
+        gate.released.set()
+        asking.join(HANG)
+    assert [type(value) for value in ended] == [cancellation.StartupCancelled]
+    assert service._admission_failure is None
+    reopened = RealmStore(root, admission_timeout=600)
+    try:
+        assert reopened.conn.execute("SELECT name FROM projects WHERE slug='beside'").fetchone()[0] == "Saved beside the check"
+        assert reopened.doctor()["ok"] is True
+    finally:
+        reopened.close()
