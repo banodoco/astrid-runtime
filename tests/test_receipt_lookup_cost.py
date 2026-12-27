@@ -135,15 +135,42 @@ def test_start_still_refuses_damaged_receipts(service, damage, reason):  # noqa:
     assert reasons[damaged] == reason
 
 
+@pytest.mark.parametrize("move", ["UPDATE command_idempotency SET rowid=rowid+1000", "VACUUM"])
+def test_history_is_still_accepted_after_its_receipts_move(service, move):  # noqa: F811
+    """SQLite may renumber this table's rows, so where a receipt was noted can never decide anything."""
+    provider(service)
+    for number in range(4):
+        edit(service, number)
+    commits, _ = service._timeline_commits()
+    commits.clear_replay_memo()
+    expected = history(service)
+    chains = dict(commits._history_state["chains"])
+    noted = {name: dict(commits._history_state[name]) for name in ("receipts", "receipt_tails")}
+    with closing(sqlite3.connect(service.store.db_path, isolation_level=None)) as other:
+        other.execute("DELETE FROM command_idempotency WHERE command_kind='project.create'")
+        other.execute(move)
+    # Another connection's commit drops everything noted.
+    assert history(service) == expected
+    # Had the old places survived, every receipt would still be found in full.
+    commits.clear_replay_memo()
+    commits._history_state.update(noted)
+    assert history(service) == expected
+    assert commits._history_state["chains"] == chains
+    assert edit(service, 4)["data"]["status"] == "accepted"
+    assert [entry["publication_id"] for entry in history(service)[:-1]] == [entry["publication_id"] for entry in expected]
+
+
 def test_a_receipt_that_is_not_where_it_was_noted_is_still_found(service):  # noqa: F811
     provider(service)
     accepted = [edit(service, number)["receipt"]["receipt_id"] for number in range(3)]
-    expected = history(service)
     commits, _ = service._timeline_commits()
+    commits.clear_replay_memo()
+    expected, chains = history(service), dict(commits._history_state["chains"])
     for misplaced in (10**6, 1, None):
         commits.clear_replay_memo()
         commits._history_state["receipts"].update(dict.fromkeys(accepted, misplaced))
         assert history(service) == expected
+        assert commits._history_state["chains"] == chains
 
 
 def test_a_failed_save_leaves_no_receipt_behind_for_the_next_one(service, monkeypatch):  # noqa: F811

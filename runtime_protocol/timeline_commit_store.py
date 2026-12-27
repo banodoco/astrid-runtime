@@ -1196,10 +1196,12 @@ class TimelineCommitStore:
                      "FROM timeline_commit_history WHERE project_id=? AND timeline_id=? AND project_seq>? AND project_seq<=?)")
             parameters = (*scope, low, ordinal)
             places = [self._receipt_place(*scope, row["publication_id"]) for row in rows]
-            if None not in places:
-                query += " AND rowid IN (SELECT value FROM json_each(?))"
-                parameters += (json.dumps(places),)
-            ledgers = {row["txn_id"]: dict(row) for row in self._history_prefix_rows("receipt", query, parameters)}
+            receipts = [] if None in places else self._history_prefix_rows(
+                "receipt", query + " AND rowid IN (SELECT value FROM json_each(?))", (*parameters, json.dumps(places)))
+            if len(receipts) != len(rows):
+                # One is missing or not where it was noted. Look at them all.
+                receipts = self._history_prefix_rows("receipt", query, parameters)
+            ledgers = {row["txn_id"]: dict(row) for row in receipts}
             for row in rows:
                 chains[(*scope, row["project_seq"])] = previous
                 # Hash the actual stored JSON strings, including legacy rows;
