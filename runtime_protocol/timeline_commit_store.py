@@ -120,6 +120,13 @@ class _PostReadMovement(HeadBusyError):
     """The counters moved between the released snapshot and its final sample."""
 
 
+def _receipts(connection, publication_id, rowid):
+    """The receipts of one publication, first where it was noted. Only the full lookup may find none."""
+    query = "SELECT * FROM command_idempotency WHERE txn_id=?"
+    noted = [] if rowid is None else connection.execute(query + " AND rowid=?", (publication_id, rowid)).fetchall()
+    return noted or connection.execute(query, (publication_id,)).fetchall()
+
+
 def request_identity(context):
     invocation = context["invocation"]
     return hashlib.sha256(canonical_json({"operation": invocation["operation"], "path": invocation["path"],
@@ -916,12 +923,7 @@ class TimelineCommitStore:
 
     def _receipt(self, project_id, timeline_id, publication_id):
         rowid = self._receipt_rowid(project_id, timeline_id, publication_id)
-        if rowid is not None:
-            row = self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=? AND rowid=?",
-                                    (publication_id, rowid)).fetchone()
-            if row is not None:
-                return row
-        return self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=?", (publication_id,)).fetchone()
+        return next(iter(_receipts(self.conn, publication_id, rowid)), None)
 
     @_evaluation
     def _verify_accepted(self, row, edge, *, allow_archived=False, selected_head=False):
@@ -1738,15 +1740,14 @@ class TimelineCommitStore:
                 previous[key] = (edge["publication_id"], edge["revision_id"])
                 if rowids is None:
                     # One pass finds every accepted receipt. A publication with
-                    # two has no single rowid and is refused as ambiguous below.
+                    # two gets no rowid, so the full lookup below sees both.
                     found = {}
                     for publication_id, rowid in self.conn.execute(
                             "SELECT publication_id, command_idempotency.rowid FROM command_idempotency "
                             "CROSS JOIN timeline_commit_history ON publication_id=txn_id"):
                         found[publication_id] = None if publication_id in found else rowid
                     rowids = self._history_state["receipts"] = found
-                ledger = self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=? AND rowid=?",
-                                           (edge["publication_id"], rowids.get(edge["publication_id"]))).fetchall()
+                ledger = _receipts(self.conn, edge["publication_id"], rowids.get(edge["publication_id"]))
                 if len(ledger) != 1 or ledger[0]["first_project_seq"] != edge["project_seq"]:
                     raise ValueError("history receipt missing or ambiguous")
                 if edge["intent"] == "recorded":
