@@ -174,21 +174,26 @@ def test_a_receipt_that_is_not_where_it_was_noted_is_still_found(service):  # no
 
 
 def test_a_failed_save_leaves_no_receipt_behind_for_the_next_one(service, monkeypatch):  # noqa: F811
+    """SQLite gives the next receipt the row of the one that was rolled back, so nothing noted about it may stay."""
     provider(service)
     edit(service, 0)
     commits, _ = service._timeline_commits()
-    project_text = commits._project_text_bindings
+    project_text, noted = commits._project_text_bindings, {}
 
-    def fail(*args, **kwargs):
+    def fail(document, records, publication_id):
         history(service)  # reads the provisional receipt inside the write that is about to roll back
+        noted.update(commits._history_state["receipts"], failed=commits._history_state["receipts"][publication_id])
         raise RuntimeError("stopped after the receipt was written")
 
     monkeypatch.setattr(commits, "_project_text_bindings", fail)
     with pytest.raises(CommitUnavailable) as refused:
         edit(service, 1)
     assert "stopped after the receipt was written" in str(refused.value.__cause__)
+    assert not commits._history_state["receipts"] and not commits._history_state["receipt_tails"]
     monkeypatch.setattr(commits, "_project_text_bindings", project_text)
     with receipt_walks(monkeypatch, service.store.conn) as walks:
-        saved = edit(service, 1)  # takes the row the failed receipt had
-        assert history(service)[-1]["publication_id"] == saved["receipt"]["receipt_id"]
+        saved = edit(service, 1)["receipt"]["receipt_id"]
+        assert history(service)[-1]["publication_id"] == saved
     assert not walks, walks
+    assert service.store.conn.execute(
+        "SELECT rowid FROM command_idempotency WHERE txn_id=?", (saved,)).fetchone()[0] == noted["failed"]
