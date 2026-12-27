@@ -7480,6 +7480,36 @@ class RealmStore:
             return verification.doctor()
         return self.integrity_report(catalog_path=catalog_path, timeout_seconds=self.admission_timeout, deep=deep)
 
+    def snapshot_doctor(self, *, catalog_path=None):
+        """``doctor()``'s full check of one committed snapshot, beside live work instead of under the mutex.
+
+        Work that commits meanwhile cannot make this view look damaged: the
+        snapshot does not move, object rows are never deleted, and a CAS file
+        is published before the row that names it commits.
+        """
+        verification = getattr(self, "_history_verification", None)
+        if verification is not None and verification.status["state"] != "complete":
+            return verification.doctor()
+        from .timeline_commit_store import TimelineCommitStore
+        as_of = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+        with self._read_snapshot(owner_only=False) as connection:
+            inspector = object.__new__(type(self))
+            inspector.root = self.root
+            inspector.db_path = self.db_path
+            inspector.cas_root = self.cas_root
+            inspector.conn = connection
+            inspector._mutex = threading.RLock()
+            inspector.verified_cas = _SnapshotObjectIdentities(self.verified_cas)
+            # Without this the accepted-history scan would compare the live
+            # files beside the snapshot and call every new commit a change.
+            inspector._snapshot_version = TimelineCommitStore(inspector, validate_prepared=None)._store_version()
+            report = inspector.integrity_report(catalog_path=catalog_path, timeout_seconds=self.admission_timeout)
+            report["damage_seen"] = not report["ok"] and any(getattr(inspector, "_found_so_far", ()))
+            if report["ok"]:
+                # The realm goes on changing. Say which moment this is about.
+                report["as_of"] = as_of
+            return report
+
     def integrity_report(self, *, catalog_path=None, timeout_seconds: float = REALM_ADMISSION_TIMEOUT_SECONDS, deep=True, admission_state=None):
         """Return a bounded report even when SQLite metadata is malformed."""
         if timeout_seconds <= 0:
@@ -7516,6 +7546,9 @@ class RealmStore:
                 self.conn.set_progress_handler(None, 0)
 
     def _integrity_report(self, *, catalog_path=None, deadline=None, deep=True, admission_state=None):
+        # What each check has found so far, empty when it found nothing. If time
+        # runs out, this still tells a damaged realm from one that looked fine.
+        found = self._found_so_far = []
         timing = current_timing()
         timing.begin("sqlite_quick_check")
         try:
@@ -7524,8 +7557,10 @@ class RealmStore:
         except sqlite3.DatabaseError as exc:
             cancellation.check()
             if deadline is not None and time.monotonic() >= deadline:
+                found.append(getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT)
                 raise IntegrityDeadlineExceeded("realm inspection timed out") from exc
             quick = f"error: {exc}"
+        found.append(quick != "ok")
         timing.end("sqlite_quick_check")
         timing.begin("foreign_key_check")
         try:
@@ -7533,9 +7568,11 @@ class RealmStore:
         except sqlite3.DatabaseError as exc:
             cancellation.check()
             if deadline is not None and time.monotonic() >= deadline:
+                found.append(getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT)
                 raise IntegrityDeadlineExceeded("realm inspection timed out") from exc
             fk_rows = [("error", str(exc))]
         fk = [tuple(row) for row in fk_rows]
+        found.append(fk)
         timing.end("foreign_key_check")
         timing.begin("schema")
         actual_tables = {row[0] for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -7587,6 +7624,7 @@ class RealmStore:
                 guard_check = {"ok": False, "version": 1, "reason": str(exc)}
             except ValidationError:
                 schema_ok = False
+        found.append(not schema_ok)
         realm_identity = {"ok": False, "realm_id": None, "row_count": None, "reason": "realm_table_missing"}
         if "realm" in actual_tables:
             realm_rows = self.conn.execute("SELECT id FROM realm LIMIT 2").fetchall()
@@ -7611,6 +7649,7 @@ class RealmStore:
             and isinstance(previous_verification.get("deep_verified_at"), str)
             and bool(previous_verification["deep_verified_at"])
         )
+        found.append(not realm_identity["ok"])
         run_deep = deep or not trusted_previous or quick != "ok" or bool(fk) or not schema_ok or not realm_identity["ok"]
         timing.end("schema")
         timing.begin("cas_objects")
@@ -7620,6 +7659,7 @@ class RealmStore:
         missing = []
         corrupt = []
         cas_read_errors = []
+        found += [missing, corrupt, cas_read_errors]
         for object_row in objects if run_deep else ():
             digest = str(object_row["digest"])
             try:
@@ -7656,6 +7696,7 @@ class RealmStore:
         timing.begin("event_chain")
         cas_ok = not missing and not corrupt and not cas_read_errors
         event_errors = []
+        found.append(event_errors)
         if run_deep and {"runs", "events"}.issubset(actual_tables):
             for run in self.conn.execute("SELECT id FROM runs"):
                 previous = ""
@@ -7699,6 +7740,7 @@ class RealmStore:
         timing.begin("relational_rows")
         relational_errors = []
         revision_errors = []
+        found += [relational_errors, revision_errors]
         if run_deep and "task_specs" in actual_tables:
             for spec_row in self.conn.execute("SELECT digest, body_json FROM task_specs"):
                 if hashlib.sha256(spec_row["body_json"].encode("utf-8")).hexdigest() != spec_row["digest"]:
@@ -8160,7 +8202,9 @@ class RealmStore:
             history_errors = []
             try:
                 history_progress = getattr(self, "_history_progress", None)
-                TimelineCommitStore(self, validate_prepared=None).integrity_errors(
+                TimelineCommitStore(
+                    self, validate_prepared=None, snapshot_version=getattr(self, "_snapshot_version", None),
+                ).integrity_errors(
                     deadline=deadline, errors=history_errors,
                     **({"progress": history_progress} if history_progress is not None else {}),
                 )

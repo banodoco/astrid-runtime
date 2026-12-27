@@ -1039,7 +1039,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             from astrid_runtime.diagnostics import diagnostics_report
             from astrid_runtime.paths import RuntimePaths
             paths = RuntimePaths.current(data_root=self.runtime.support_root.parent if self.runtime.support_root else None)
-            support = self.runtime.doctor()
+            support = self.runtime.support_report()
             daemon = getattr(self.server, "daemon_runtime", None)
             # The running owner's startup snapshot names the live release; the
             # selection record only names what the installer last selected.

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from . import platform, store as runtime_store
+from . import cancellation, platform, store as runtime_store
 
 from .cas import ContentAddressedStore, StagedObject, DEFAULT_MAX_OBJECT_BYTES, file_identity
 from .canonical_schema import generation_tag_expression
@@ -44,6 +44,7 @@ import subprocess
 import uuid
 import stat
 import math
+import threading
 from collections.abc import Mapping
 from functools import wraps
 from datetime import datetime, timedelta, timezone
@@ -69,6 +70,11 @@ MEDIA_IMPORT_EXECUTOR = "runtime-host-media-import"
 MEDIA_IMPORT_CAPABILITY_DIGEST = "sha256:" + hashlib.sha256(MEDIA_IMPORT_CAPABILITY.encode()).hexdigest()
 TARGETED_EXECUTION_BINDING_CAPABILITY = "execution_binding.targeted.v1"
 VERIFIED_TIMELINE_HEAD_CAPABILITY = "timeline.verified_head.v1"
+# How long a support report waits for a check that is already running. The App
+# asks again every 30 seconds and never takes a request back, and a browser
+# gives a page six connections to this Runtime. Requests that waited as long as
+# a check of a large library takes would use them up, and saves could not be sent.
+SUPPORT_CHECK_JOIN_SECONDS = 10
 QUALIFIED_REMOTE_CAPABILITY = "h3_av.transform"
 PLACEMENT_RECOVERY_SCHEMA_VERSION = 1
 PLACEMENT_LOSS_EVIDENCE_MAX_AGE_SECONDS = 15 * 60
@@ -697,6 +703,10 @@ class RuntimeService:
             if not math.isfinite(admission_timeout) or admission_timeout <= 0:
                 raise ValidationError("admission_timeout must be a finite positive number")
             store_kwargs["admission_timeout"] = admission_timeout
+        self._support_check_lock = threading.Lock()
+        self._support_check_stop = threading.Event()
+        self._support_checks_finished = 0
+        self._support_check_report = None
         self.store = RealmStore(root_path, _start_history_verification=False, **store_kwargs)
         self._verified = False
         self._admission_failure = None
@@ -781,6 +791,11 @@ class RuntimeService:
         self.store.start_history_verification()
 
     def close(self):
+        # A running support check holds a snapshot of the realm open. Cancel it
+        # and let it leave before the store closes.
+        self._support_check_stop.set()
+        if self._support_check_lock.acquire(timeout=2):
+            self._support_check_lock.release()
         for _record, fd in self._pack_leases.values():
             os.close(fd)
         self._pack_leases.clear()
@@ -952,6 +967,49 @@ class RuntimeService:
                     except Exception:
                         pass
             return report
+
+    def support_report(self):
+        """``doctor()``'s report for the support diagnostics, without saves and reads waiting for it.
+
+        Settings asks for this twice each time it opens, and every 30 seconds
+        while it stays open. One check runs at a time. A request that finds one
+        running shares its report, or says not checked if that takes too long.
+        """
+        finished = self._support_checks_finished
+        if self._support_check_lock.acquire(timeout=SUPPORT_CHECK_JOIN_SECONDS):
+            try:
+                if self._support_checks_finished == finished:
+                    with cancellation.startup_scope(self._support_check_stop):
+                        self._support_check_report = self._check_support()
+                    self._support_checks_finished += 1
+                report = self._support_check_report
+            finally:
+                self._support_check_lock.release()
+        else:
+            report = self.store._integrity_not_checked(SUPPORT_CHECK_JOIN_SECONDS, "a check is still running")
+        # The report describes a snapshot. If the live realm has lost write
+        # admission by now, that verdict wins for everyone who asked. It stands
+        # until a fresh start verifies the repair, as in doctor().
+        with self.store._mutex:
+            if self._verified:
+                return report
+            failure = self._admission_failure or {}
+            return {"state": "unhealthy", "issues": [failure.get("reason", "write_admission")], **failure, "ok": False}
+
+    def _check_support(self):
+        catalog = (self.support_root / "catalog.json") if self.support_root else None
+        try:
+            report = self.store.snapshot_doctor(catalog_path=catalog)
+        except (OSError, sqlite3.Error):
+            # No snapshot could be opened. That is for the live check to judge.
+            return self.doctor()
+        # Running out of time is not evidence of damage. If nothing was found
+        # until then, say not checked and leave write admission as it is.
+        if report.get("ok") or (report.get("state") == "not_checked" and not report.get("damage_seen")):
+            return report
+        # Anything else is decided on the live realm, under the mutex, where
+        # real damage revokes write admission.
+        return self.doctor()
 
     @_verified_mutation
     def tombstone(self, body=None):

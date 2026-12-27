@@ -323,6 +323,7 @@ def diagnostics_report(
         _row("Disk", f"{_gb(free)} free"),
         *([_row("Realm verification", str(verification.get("reason") or verification.get("state")))]
           if isinstance(verification, dict) else []),
+        *([_row("Workspace checked", f"as it was at {support['as_of']}")] if support.get("as_of") else []),
         _row("Problems", "; ".join(problems) if problems else "none detected"),
         "",
         "--- Raw detail ---",
