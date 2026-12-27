@@ -53,6 +53,10 @@ export interface ClipRenderRequest { project: string; revision: string; clip: st
 export interface ClipRenderResult { project_id: string; timeline_id: string; revision_id: string; clip: string; phase: "check" | "copy" | "complete"; task: Task; copy: { task_id: string; attempt_id: string; current: boolean; render_identity: string; outputs: { clip_copy: ManagedOutput; contact_sheet: ManagedOutput } } | null }
 export interface Task { stuck?: Record<string, unknown>; task_id: string; run_id: string; project_id: string | null; state: TaskState; version: number; capability_id: string; capability_digest: string; idempotency_key: string; created_at: string; updated_at: string; attempt_id?: string | null; runtime_epoch: number; input_object_ids: string[]; spec: Record<string, unknown>; execution_request?: ExecutionRequest; execution_binding?: ExecutionBinding; generation_intent?: Record<string, unknown>; required_facts?: ExecutionFacts; storage_estimate?: StorageEstimate; result?: Record<string, unknown> | null }
 export interface AttemptFence { deadline_at?: string; attempt_id: string; task_id: string; run_id: string; project_id: string | null; lease_id: string; fence: number; lease_expires_at: string; runtime_epoch: number; input_object_ids: string[]; spec: Record<string, unknown>; execution_request?: ExecutionRequest; execution_binding?: ExecutionBinding; generation_intent?: Record<string, unknown>; expected_effect?: Record<string, unknown>; required_facts?: ExecutionFacts; storage_estimate?: StorageEstimate }
+interface WaitIdentity { runtime_session_id: string; runtime_epoch: number }
+export interface WaitShutdown extends WaitIdentity { reason: "shutdown"; cursor: null }
+export interface TaskWaitSnapshot extends WaitIdentity { reason: "changed" | "timeout"; cursor: string; task: Task; managed_outputs: Page<ManagedOutput>; lease_expired: boolean }
+export interface WorkWaitSnapshot extends WaitIdentity { reason: "changed" | "timeout"; cursor: string; available: boolean; capability_ids: string[] }
 export interface ClaimWaiting { task: Task; waiting_reason: "waiting_for_worker" | "capability_unavailable" | "insufficient_storage" | "waiting_for_gpu" | "waiting_for_cpu" | "waiting_for_network" | "waiting_for_executor_facts" | "waiting_for_dependencies" | "dependency_failed" | "dependency_cancelled" | "execution_binding_missing" | "execution_binding_mismatch" | "provider_state_unknown" | "remote_activation_missing" | "execution_qualification_mismatch" }
 export interface TerminalEvidence { outputs?: Record<string, unknown>[]; result?: Record<string, unknown> }
 export interface CancellationEvidence extends TerminalEvidence { attempt_id: string; lease_id: string; fence: number; runtime_epoch: number; stop_observed?: boolean }
@@ -86,13 +90,13 @@ export class ApiError extends Error { constructor(public status: number, public 
 export class WorkspaceClient {
   public handshakeInfo?: Handshake;
   constructor(private readonly baseUrl: string, private readonly token?: string, private readonly transport?: Transport) {}
-  private async request(method: string, path: string, body?: RequestBody, headers: HeadersLike = {}, expected = [200]): Promise<{ status: number; headers: HeadersLike; body: Uint8Array }> {
+  private async request(method: string, path: string, body?: RequestBody, headers: HeadersLike = {}, expected = [200], signal?: AbortSignal): Promise<{ status: number; headers: HeadersLike; body: Uint8Array }> {
     const requestHeaders: HeadersLike = { Accept: "application/json", ...headers };
     if (this.token) requestHeaders.Authorization ??= `Bearer ${this.token}`;
     let response: { status: number; headers: HeadersLike; body: Uint8Array };
     if (this.transport) response = await this.transport(method, path, requestHeaders, body);
     else {
-      const responseObj = await fetch(`${this.baseUrl.replace(/\/$/, "")}${path}`, { method, headers: requestHeaders, body: body as BodyInit | undefined });
+      const responseObj = await fetch(`${this.baseUrl.replace(/\/$/, "")}${path}`, { method, headers: requestHeaders, body: body as BodyInit | undefined, signal });
       const bytes = new Uint8Array(await responseObj.arrayBuffer());
       const responseHeaders: HeadersLike = {}; responseObj.headers.forEach((value, key) => { responseHeaders[key] = value });
       response = { status: responseObj.status, headers: responseHeaders, body: bytes };
@@ -315,6 +319,17 @@ export class WorkspaceClient {
   async lookupClipRender(input: ClipRenderRequest, idempotencyKey: string): Promise<MutationResult<ClipRenderResult>> { return this.mutation<ClipRenderResult>((await this.request("POST", "/v1/clip-renders/lookup", new TextEncoder().encode(JSON.stringify(input)), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey })).body) }
   async admitTask(input: { capability_id: string; capability_digest: string; input_object_ids: string[]; schema_version?: string; settlement_effect?: Record<string, unknown>; project?: string; spec?: Record<string, unknown>; generation_intent?: Record<string, unknown>; storage_estimate?: StorageEstimate; required_facts?: ExecutionFacts; execution_request?: ExecutionRequest }, idempotencyKey: string): Promise<MutationResult<Task>> { return this.mutation<Task>((await this.request("POST", "/v1/tasks", new TextEncoder().encode(JSON.stringify({ schema_version: "1", ...input })), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey }, [200, 201])).body) }
   async admitDelegatedTask(input: { authority: string; task: Record<string, unknown> }, idempotencyKey: string): Promise<MutationResult<Task>> { return this.mutation<Task>((await this.request("POST", "/v1/delegated-tasks", new TextEncoder().encode(JSON.stringify(input)), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey }, [200, 201])).body) }
+  async waitForTask(taskId: string, options: { cursor?: string; timeoutSeconds?: number; expectedAuthority?: AppStateAuthority; signal?: AbortSignal } = {}): Promise<TaskWaitSnapshot | WaitShutdown> {
+    const query = options.expectedAuthority === undefined ? "" : `?expected_authority=${encodeURIComponent(JSON.stringify(options.expectedAuthority))}`;
+    const body = new TextEncoder().encode(JSON.stringify({ cursor: options.cursor, timeout_seconds: options.timeoutSeconds ?? 25 }));
+    const response = await this.request("POST", `/v1/tasks/${encodeURIComponent(taskId)}/wait${query}`, body, { "Content-Type": "application/json" }, [200], options.signal);
+    return this.json<TaskWaitSnapshot | WaitShutdown>(response.body);
+  }
+  async waitForWork(executorId: string, capabilityIds: string[], runtimeEpoch: number, options: { target?: ExecutionTarget; cursor?: string; timeoutSeconds?: number; signal?: AbortSignal } = {}): Promise<WorkWaitSnapshot | WaitShutdown> {
+    const body = new TextEncoder().encode(JSON.stringify({ executor_id: executorId, capability_ids: capabilityIds, runtime_epoch: runtimeEpoch, target: options.target, cursor: options.cursor, timeout_seconds: options.timeoutSeconds ?? 25 }));
+    const response = await this.request("POST", "/v1/tasks/wait-for-work", body, { "Content-Type": "application/json" }, [200], options.signal);
+    return this.json<WorkWaitSnapshot | WaitShutdown>(response.body);
+  }
   async getTask(taskId: string, expectedAuthority?: AppStateAuthority): Promise<Task> { return this.json<Task>((await this.request("GET", `/v1/tasks/${encodeURIComponent(taskId)}${expectedAuthority !== undefined ? `?expected_authority=${encodeURIComponent(JSON.stringify(expectedAuthority))}` : ""}`)).body) }
   async listProjectTasks(projectId: string, cursor?: string, limit = 50, kind?: "root_generation", order?: "admitted_desc", expectedAuthority?: AppStateAuthority): Promise<Page<Task>> { return this.page((await this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/tasks?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}${kind !== undefined ? `&kind=${encodeURIComponent(kind)}` : ""}${order !== undefined ? `&order=${encodeURIComponent(order)}` : ""}&${this.authorityQuery(expectedAuthority)}`)).body) }
   async claimDelegatedChild(taskId: string, body: { executor_id: string; capability_ids: string[]; runtime_epoch: number; target: ExecutionTarget; authority: string }, idempotencyKey: string): Promise<AttemptFence> { return this.json<AttemptFence>((await this.request("POST", `/v1/tasks/${encodeURIComponent(taskId)}/claim-delegated-child`, new TextEncoder().encode(JSON.stringify(body)), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey }, [200])).body) }

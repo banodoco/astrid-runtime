@@ -230,6 +230,9 @@ class RuntimeHTTPServer(ThreadingHTTPServer):
 
     def server_close(self):
         self.accepting_authenticated_requests = False
+        close_waits = getattr(getattr(self, "runtime", None), "close_task_waits", None)
+        if callable(close_waits):
+            close_waits()
         super().server_close()
         # RuntimeDaemon closes its store after the listener. Drain the one
         # admitted reaper before that connection can be closed or replaced.
@@ -366,6 +369,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         if method == "POST" and (path in (["v1", "handshake"], ["v1", "credentials"]) or (
                 len(path) == 6 and path[:2] == ["v1", "projects"]
                 and path[3] == "timelines" and path[5] == "inspect")):
+            return
+        # Both subscription POSTs only read committed state.
+        if method == "POST" and (path == ["v1", "tasks", "wait-for-work"] or (
+                len(path) == 4 and path[:2] == ["v1", "tasks"] and path[3] == "wait")):
             return
         # In-memory pack retention leases are required by the read/open path
         # and cannot change realm content or receipts.
@@ -1639,6 +1646,18 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             return self._send(200, self.runtime.claim_delegated_child(
                 path[2], self._body(), idempotency_key=self._idempotency_key(), identity=identity,
             ))
+        if path == ["v1", "tasks", "wait-for-work"] and method == "POST":
+            identity = self._identity("worker:execute")
+            return self._send(200, self.runtime.wait_for_work(
+                self._body(), identity=identity, auth_check=lambda: self._identity("worker:execute")))
+        if len(path) == 4 and path[:2] == ["v1", "tasks"] and path[3] == "wait" and method == "POST":
+            self._identity("tasks:read")
+
+            def authenticate_wait():
+                current = self._identity("tasks:read")
+                return read_history_optional(current, lambda: current)
+
+            return self._send(200, self.runtime.wait_for_task(path[2], self._body(), auth_check=authenticate_wait))
         if path == ["v1", "tasks", "claim"] and method == "POST":
             identity = self._identity("worker:execute")
             key = self.headers.get("Idempotency-Key")
