@@ -26,6 +26,7 @@ from .store import (
     IDEMPOTENCY_RESULT_WINDOW_SECONDS,
 )
 from .startup_timing import current_timing
+from .task_waits import TaskWaits
 from .util import atomic_json_write
 from .util import canonical_json, durable_json_bytes, new_id, now, sha256_bytes
 from .render_observer import admitted_run_id
@@ -663,7 +664,7 @@ def _project_element_snapshot_bytes(data, project_id, entry):
         corrupt()
 
 
-class RuntimeService:
+class RuntimeService(TaskWaits):
     """Neutral application service composed by the daemon or an isolated test."""
 
     def __init__(self, root, *, display_name="Workspace", realm_id=None, support_root=None, export_root=None, reboot_executor=None, reboot_allowlist=None, runtime_epoch_floor=None, admission_timeout=None, _admission_fd=None, pack_admissions=None, _local_worker_composition=None, _local_worker_composition_required=False):
@@ -9256,14 +9257,7 @@ class RuntimeService:
                 "runtime_session_id",
             ) if key in value} | ({"verified_facts": value["verified_facts"]} if "verified_facts" in value else {})
 
-    @_durable_mutation(reap_task_lifetimes=True)
-    def claim_next(self, body, *, idempotency_key=None, identity=None):
-        """Atomically select, claim, fence, and record a canonical claim.
-
-        A claim has no task path, so its command aggregate is the endpoint's
-        claim namespace.  The request hash binds executor, capabilities, and
-        runtime epoch; a replay can never consume a second queued task.
-        """
+    def _claim_inputs(self, body, identity):
         _require_runtime_epoch_for_lease(body)
         body = _wire_object(
             body,
@@ -9282,48 +9276,14 @@ class RuntimeService:
         if body.get("target") is not None:
             requested_target = _normalize_execution_target(body["target"])
         trusted_placement = self._trusted_execution_placement(identity)
-        request_hash = hashlib.sha256(canonical_json({
-            "executor_id": executor_id, "capability_ids": capability_ids,
-            "runtime_epoch": runtime_epoch, "target": requested_target,
-            "trusted_execution_placement": trusted_placement,
-        }).encode()).hexdigest()
-        # Epoch validation intentionally precedes the idempotency lookup: a
-        # stale worker must never turn an old claim receipt into a live lease.
-        epoch = self.store._validate_runtime_epoch(runtime_epoch, identity="executor", identity_id=executor_id, required=True)
-        replayed, replay = self._command_replay_state(
-            "task.claim", "claim", idempotency_key, request_hash, with_receipt=False,
-        )
-        if replayed:
-            if isinstance(replay, dict):
-                self.store.assert_attempt_not_abandoned(replay.get("attempt_id"))
-            if isinstance(replay, dict) and replay.get("task_id"):
-                replay_capability = self.store.conn.execute(
-                    "SELECT capability FROM tasks WHERE id=?", (replay["task_id"],)
-                ).fetchone()
-                qualified_identity = (
-                    isinstance(identity, dict)
-                    and isinstance(identity.get("qualified_activation"), dict)
-                )
-                if (replay_capability is not None and (
-                        self._task_requires_remote_activation(replay["task_id"])
-                        or qualified_identity
-                    )
-                        and not self._remote_activation_matches(
-                            replay["task_id"], identity, trusted_placement,
-                            require_fresh=not bool(replay.get("attempt_id")),
-                        )):
-                    raise AuthorizationError("remote activation is missing, revoked, or stale")
-            return replay
-        # Enforce hard bounds and contain expired authority before selecting
-        # work. Ordinary expiry alone does not make a running task claimable.
-        self.store._reap_expired_leases()
+        return executor_id, capability_ids, runtime_epoch, requested_target, trusted_placement
+
+    def _claim_candidates(self, executor_id, capability_ids, requested_target, trusted_placement, identity):
         caps = set(capability_ids)
         rows = self.store.conn.execute(
             "SELECT id, capability, execution_request_json, spec_digest, waiting_reason "
             "FROM tasks WHERE status='queued' ORDER BY rowid"
         ).fetchall()
-        row = None
-        selected_binding = None
         for item in rows:
             if caps and item["capability"] not in caps:
                 continue
@@ -9359,23 +9319,9 @@ class RuntimeService:
                         continue
                 elif canonical_json(binding["resolved_target"]) != canonical_json(requested_target):
                     continue
-                selected_binding = binding
-            row = item
-            break
-        if row is None:
-            # Persist the empty outcome too.  Otherwise a retry after another
-            # task is admitted would silently claim new work.
-            return self._command_record("task.claim", "claim", idempotency_key, request_hash, None, project_id="unscoped", with_receipt=False)
-        if row["waiting_reason"] == "provider_state_unknown":
-            value = self.store.get_task(row["id"])
-            result = {
-                "task": self._task_resource(value),
-                "waiting_reason": "provider_state_unknown",
-            }
-            return self._command_record(
-                "task.claim", "claim", idempotency_key, request_hash, result,
-                project_id="unscoped", with_receipt=False,
-            )
+            yield item, binding if targeted else None
+
+    def _claim_binding_wait(self, row, selected_binding, identity, trusted_placement):
         qualified_identity = (
             isinstance(identity, dict)
             and isinstance(identity.get("qualified_activation"), dict)
@@ -9402,14 +9348,79 @@ class RuntimeService:
                 reason = "remote_activation_missing"
             else:
                 reason = None
-            if reason is not None:
-                self.store._set_waiting_reason(row["id"], reason)
-                value = self.store.get_task(row["id"])
-                result = {"task": self._task_resource(value), "waiting_reason": reason}
-                return self._command_record(
-                    "task.claim", "claim", idempotency_key, request_hash, result,
-                    project_id="unscoped", with_receipt=False,
+            return reason
+        return None
+
+    @_durable_mutation(reap_task_lifetimes=True)
+    def claim_next(self, body, *, idempotency_key=None, identity=None):
+        """Atomically select, claim, fence, and record a canonical claim.
+
+        A claim has no task path, so its command aggregate is the endpoint's
+        claim namespace.  The request hash binds executor, capabilities, and
+        runtime epoch; a replay can never consume a second queued task.
+        """
+        executor_id, capability_ids, runtime_epoch, requested_target, trusted_placement = self._claim_inputs(body, identity)
+        request_hash = hashlib.sha256(canonical_json({
+            "executor_id": executor_id, "capability_ids": capability_ids,
+            "runtime_epoch": runtime_epoch, "target": requested_target,
+            "trusted_execution_placement": trusted_placement,
+        }).encode()).hexdigest()
+        # Epoch validation intentionally precedes the idempotency lookup: a
+        # stale worker must never turn an old claim receipt into a live lease.
+        epoch = self.store._validate_runtime_epoch(runtime_epoch, identity="executor", identity_id=executor_id, required=True)
+        replayed, replay = self._command_replay_state(
+            "task.claim", "claim", idempotency_key, request_hash, with_receipt=False,
+        )
+        if replayed:
+            if isinstance(replay, dict):
+                self.store.assert_attempt_not_abandoned(replay.get("attempt_id"))
+            if isinstance(replay, dict) and replay.get("task_id"):
+                replay_capability = self.store.conn.execute(
+                    "SELECT capability FROM tasks WHERE id=?", (replay["task_id"],)
+                ).fetchone()
+                qualified_identity = (
+                    isinstance(identity, dict)
+                    and isinstance(identity.get("qualified_activation"), dict)
                 )
+                if (replay_capability is not None and (
+                        self._task_requires_remote_activation(replay["task_id"])
+                        or qualified_identity
+                    )
+                        and not self._remote_activation_matches(
+                            replay["task_id"], identity, trusted_placement,
+                            require_fresh=not bool(replay.get("attempt_id")),
+                        )):
+                    raise AuthorizationError("remote activation is missing, revoked, or stale")
+            return replay
+        # Enforce hard bounds and contain expired authority before selecting
+        # work. Ordinary expiry alone does not make a running task claimable.
+        self.store._reap_expired_leases()
+        row, selected_binding = next(self._claim_candidates(
+            executor_id, capability_ids, requested_target, trusted_placement, identity,
+        ), (None, None))
+        if row is None:
+            # Persist the empty outcome too.  Otherwise a retry after another
+            # task is admitted would silently claim new work.
+            return self._command_record("task.claim", "claim", idempotency_key, request_hash, None, project_id="unscoped", with_receipt=False)
+        if row["waiting_reason"] == "provider_state_unknown":
+            value = self.store.get_task(row["id"])
+            result = {
+                "task": self._task_resource(value),
+                "waiting_reason": "provider_state_unknown",
+            }
+            return self._command_record(
+                "task.claim", "claim", idempotency_key, request_hash, result,
+                project_id="unscoped", with_receipt=False,
+            )
+        reason = self._claim_binding_wait(row, selected_binding, identity, trusted_placement)
+        if reason is not None:
+            self.store._set_waiting_reason(row["id"], reason)
+            value = self.store.get_task(row["id"])
+            result = {"task": self._task_resource(value), "waiting_reason": reason}
+            return self._command_record(
+                "task.claim", "claim", idempotency_key, request_hash, result,
+                project_id="unscoped", with_receipt=False,
+            )
         attempt_id, lease_id = new_id(), new_id()
         value = self.store._claim_task(row["id"], executor_id, lease_id, runtime_epoch=epoch, _transactional=False)
         if value["task"]["status"] == "failed":
