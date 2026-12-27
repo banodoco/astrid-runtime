@@ -1306,11 +1306,11 @@ def test_update_request_makes_temporary_folder_owner_only_not_validate_only(tmp_
         world.stop()
 
 OBSERVED_OPERATION_ID = "3" * 32
-# Generated from the versioned contract after Plan 35 (S35-2b3-runtime) made
-# expected_authority mandatory on the bound enumeration and lifecycle-event reads,
-# which re-pinned the OpenAPI document and its schemas. Update status sits
-# outside the contract, so observed_job must leave this schema digest unchanged.
-BASE_SCHEMA_DIGEST = "sha256:3b29649468d8f7efb220b45bf43798e0cfe39caa1f6eacd458a20fda3981a5f2"
+# Generated from the versioned contract after Plan 55 (LS-7) added the optional
+# validated settlement `progress` checkpoint, which re-pinned the OpenAPI document
+# and its schemas. Update status sits outside the contract, so observed_job must
+# leave this schema digest unchanged.
+BASE_SCHEMA_DIGEST = "sha256:4a5842b9cb25a55abcdb82c8597c01aca96ba20fc4ff1385bb0e9808e2fb2883"
 
 
 def _observed(state="failed", **fields):

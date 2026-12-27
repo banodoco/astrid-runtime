@@ -27,6 +27,7 @@ from .store import (
 )
 from .startup_timing import current_timing
 from .task_waits import TaskWaits
+from .progress import normalize_progress
 from .util import atomic_json_write
 from .util import canonical_json, durable_json_bytes, new_id, now, sha256_bytes
 from .render_observer import admitted_run_id
@@ -9650,8 +9651,11 @@ class RuntimeService(TaskWaits):
         idempotency_key = require_idempotency_key(idempotency_key)
         body = dict(_wire_object(
             body,
-            allowed=("attempt_id", "lease_id", "fence", "runtime_epoch", "outputs", "effect", "result"),
+            allowed=("attempt_id", "lease_id", "fence", "runtime_epoch", "outputs", "effect", "result", "progress"),
         ))
+        progress = normalize_progress(body.get("progress"))
+        if progress is not None:
+            body["progress"] = progress
         supplied_attempt_id = body.get("attempt_id")
         if supplied_attempt_id is not None and str(supplied_attempt_id) != str(attempt_id):
             raise ConflictError("attempt_id does not match the attempt path")
@@ -9855,6 +9859,9 @@ class RuntimeService(TaskWaits):
                 recorded = None
                 def record(value, *, event_ids=(), primary_stream_id=None, resulting_stream_seq=None, created_at=None):
                     nonlocal recorded
+                    if progress is not None:
+                        progress_id = self.store._append_event(task["run_id"], row["task_id"], "task.progress", progress)
+                        event_ids = (*event_ids, progress_id)
                     recorded = self._command_record(
                         "attempt.settle", attempt_id, idempotency_key, request_hash,
                         self._task_resource(value), project_id=project_id or "unscoped",
@@ -11069,35 +11076,9 @@ class RuntimeService(TaskWaits):
             or body["lease_seconds"] <= 0
         ):
             raise ValidationError("lease_seconds must be a positive integer")
-        progress = body.get("progress")
+        progress = normalize_progress(body.get("progress"))
         if progress is not None:
-            if not isinstance(progress, Mapping):
-                raise ValidationError("progress must be an object")
-            unexpected = set(progress) - {"phase", "percent", "current", "total"}
-            if unexpected:
-                raise ValidationError("progress contains unsupported fields", details={"fields": sorted(unexpected)})
-            normalized_progress = {}
-            if "phase" in progress:
-                phase = progress["phase"]
-                if not isinstance(phase, str) or not phase.strip() or len(phase) > 128:
-                    raise ValidationError("progress.phase must be a non-empty string of at most 128 characters")
-                normalized_progress["phase"] = phase.strip()
-            for key in ("percent", "current", "total"):
-                if key not in progress:
-                    continue
-                value = progress[key]
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
-                    raise ValidationError(f"progress.{key} must be a finite number")
-                if key == "percent" and not 0 <= float(value) <= 100:
-                    raise ValidationError("progress.percent must be between 0 and 100")
-                if key == "total" and float(value) < 1:
-                    raise ValidationError("progress.total must be at least 1")
-                if key == "current" and float(value) < 0:
-                    raise ValidationError("progress.current must be non-negative")
-                normalized_progress[key] = value
-            if not normalized_progress:
-                raise ValidationError("progress must contain phase, percent, current, or total")
-            body["progress"] = normalized_progress
+            body["progress"] = progress
         with self.store._mutex:
             row = self.store.conn.execute("SELECT * FROM attempts WHERE id=?", (attempt_id,)).fetchone()
             self._assert_attempt_identity(row, identity)
