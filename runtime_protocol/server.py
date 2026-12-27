@@ -1902,6 +1902,12 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 if urlsplit(getattr(self, "path", "")).path.startswith("/v1/update"):
                     # Admission and network preparation never hold the shared SQLite writer.
                     self._update_route()
+                elif (type(self) is RuntimeHandler
+                      and (binding := getattr(self.server, "local_reference_binding", None)) is not None
+                      and binding.accepts(self.command, self.path)):
+                    # Optional authenticated SDK calls return through the ordinary Runtime
+                    # listener. Keep them outside the serialized SQLite section.
+                    binding.serve(self)
                 elif self._is_task_settlement_control():
                     self._task_settlement_control()
                 elif self._is_local_worker_control():
