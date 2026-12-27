@@ -35,6 +35,7 @@ from .cas import ContentAddressedStore
 from .catalog import _safe_path
 from .errors import ConflictError, OwnerBusyError, RealmAdmissionError, ValidationError
 from .store import (REQUIRED_SCHEMA_COLUMNS, REQUIRED_SCHEMA_TABLES, SCHEMA_VERSION, RealmStore,
+                    _realm_snapshot_directory, _remove_stale_realm_snapshot_dirs,
                     realm_admission_fence,
                     IDEMPOTENCY_RESULT_MARKER_PREFIX, IDEMPOTENCY_RESULT_WINDOW_SECONDS,
                     EXPIRABLE_RESULT_SQL, expired_command_result, expired_publication_result,
@@ -399,6 +400,7 @@ def _canonical_schema_identity(connection: sqlite3.Connection, *, expected_realm
 def inspect_realm_schema(root: str | Path, *, expected_realm_id: str | None = None) -> dict[str, object]:
     """Classify a detached, WAL-aware copy without opening the source in SQLite."""
     from .v33_manifest import canonical_manifest, legacy_manifest
+    _remove_stale_realm_snapshot_dirs()
     root = _safe_realm_root(root)
     if not root.is_dir() or root.is_symlink():
         raise RealmAdmissionError("realm root is missing or invalid")
@@ -415,7 +417,7 @@ def inspect_realm_schema(root: str | Path, *, expected_realm_id: str | None = No
             raise ValidationError(f"SQLite component is not a regular file: {path.name}")
         return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     before = {path: identity(path) for path in paths}
-    with tempfile.TemporaryDirectory(prefix="astrid-upgrade-observation-") as tmp:
+    with _realm_snapshot_directory("astrid-upgrade-observation-") as tmp:
         for path in paths:
             if before[path] is not None:
                 shutil.copyfile(path, Path(tmp) / path.name)

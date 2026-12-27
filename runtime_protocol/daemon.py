@@ -24,6 +24,7 @@ from .errors import ConflictError, NotFoundError, ProtocolError, RuntimeErrorBas
 from .server import RuntimeHTTPServer, RuntimeHandler
 from .service import RuntimeService
 from .startup_identity import capture_startup_identity
+from .startup_timing import capture, current_timing
 from .store import realm_admission_fence, InstalledPackAdmissions, selected_installed_pack_root
 from .util import atomic_json_write, now
 
@@ -151,7 +152,9 @@ class RuntimeDaemon:
             return self
         if self._startup_identity_instance_id == self.instance_id:
             self.instance_id = uuid.uuid4().hex
-        self._start(rotate_credentials=False)
+        with capture("startup") as timing:
+            self._start(rotate_credentials=False)
+            timing.outcome = "ready"
         self._cleanup_completed_replacement()
         return self
 
@@ -323,14 +326,22 @@ class RuntimeDaemon:
         return load_timeline_commit_provider(self.authoring_profile)
 
     def _start(self, *, rotate_credentials=False):
+        timing = current_timing()
+        timing.begin("startup_identity")
         self._bind_startup_identity()
         cancellation.check()
+        timing.end("startup_identity")
         # Fix signalling policy from Runtime support before anything is spawned.
+        timing.begin("process_control")
         process_control.configure_from(self.support_root)
         self.process_signalling = platform.process_control_probe()
         process_control.announce(self.process_signalling)
+        timing.end("process_control")
+        timing.begin("provider_load")
         provider = self._load_installed_timeline_commit_provider()
         epoch_floor = self._read_epoch_floor()
+        timing.end("provider_load")
+        timing.begin("service_open")
         self.service = RuntimeService(self.root, display_name=self.display_name, realm_id=self.realm_id, support_root=self.support_root, export_root=self.export_root, reboot_executor=self.reboot_executor, reboot_allowlist=self.reboot_allowlist, runtime_epoch_floor=epoch_floor, admission_timeout=self.admission_timeout, _admission_fd=self._replacement_admission_fd, pack_admissions=self.pack_admissions, _local_worker_composition=self._local_worker_composition, _local_worker_composition_required=self._local_worker_composition_required)
         if provider is not None:
             register = getattr(self.service, "register_timeline_commit_provider", None)
@@ -350,13 +361,17 @@ class RuntimeDaemon:
             self.service = None
             raise ConflictError("migrated realm requires fresh Timeline provider registration before readiness")
         cancellation.check()
+        timing.end("service_open")
         self.service.set_readiness_callback(self._revoke_readiness)
         self.service.set_local_claim_generation_verifier(self._verify_local_claim_generation, actor=WORKER_ACTOR)
         self.catalog.bind_owner(self._catalog_owner_valid)
+        timing.begin("credentials")
         self._provision_credentials(rotate=rotate_credentials)
         cancellation.check()
         if self.local_worker_profiles and not self._local_worker_deferred:
             self._create_local_worker_launcher()
+        timing.end("credentials")
+        timing.begin("http_bind")
         self.httpd = RuntimeHTTPServer((self.host, self.port), RuntimeHandler)
         self.httpd.runtime = self.service
         self.httpd.daemon_runtime = self
@@ -383,6 +398,8 @@ class RuntimeDaemon:
                     self._shutdown_http()
                     name = "Darwin" if sys.platform == "darwin" else "Linux"
                     raise ConflictError(f"native {name} Runtime owner listener unavailable: {exc}") from exc
+        timing.end("http_bind")
+        timing.begin("catalog_register")
         try:
             owner = self.service.catalog_admission(self.instance_id)
             # Persist the observed epoch before readiness publication.  A restored
@@ -392,7 +409,11 @@ class RuntimeDaemon:
             birth_id = process_birth_identity()
             if self.owner_lock:
                 atomic_json_write(self.owner_lock, {"pid": os.getpid(), "process_birth_id": birth_id, "runtime_instance_id": self.instance_id, "realm_id": self.service.realm["id"], "realm_root": str(self.root)})
+            timing.end("catalog_register")
+            timing.begin("discovery_publish")
             self.discovery.publish(version=1, endpoint=self.endpoint, pid=os.getpid(), process_birth_id=birth_id, runtime_instance_id=self.startup_identity_instance_id, identity=self.startup_identity, active_realm=self.service.realm["id"], realm_root=str(self.root), protocol_version="workspace.v1", schema_version="workspace-schema-v1", coordinator_epoch=self.instance_id, credential_file=str(self.credential_path), worker_credential_file=str(self.worker_credential_path), worker_credential_pending=bool(self.local_worker_profiles), worker_actor=WORKER_ACTOR, worker_scopes=list(WORKER_SCOPES), **({"door_endpoint": self.door_endpoint, "door_origin": self.door.origin} if self.door_httpd else {}))
+            timing.end("discovery_publish")
+            timing.begin("http_serve")
             self.thread = threading.Thread(target=self.httpd.serve_forever, name="astrid-runtime-protocol", daemon=True)
             self.thread.start()
             if self.door_httpd is not None:
@@ -410,6 +431,7 @@ class RuntimeDaemon:
                 except BaseException:
                     self.stop()
                     raise
+            timing.end("http_serve")
             return self
         except BaseException:
             self._close_native_owner_listener()

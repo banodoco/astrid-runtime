@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import os
 import sqlite3
 import stat
 import threading
+import time
 from contextlib import contextmanager
 
 from . import cancellation
@@ -21,6 +23,11 @@ from .history_guards import HISTORY_GUARD_RECOVERY, HistoryGuardManifestError, h
 _LOG = logging.getLogger(__name__)
 _PENDING = "verification in progress, retry in a moment"
 _MAX_VERIFICATION_ATTEMPTS = 3
+# Suggested client poll interval while verification is pending when no
+# progress-based estimate is available yet, and its clamps when one is.
+_PENDING_RETRY_SECONDS = 5.0
+_PENDING_RETRY_MIN_SECONDS = 1.0
+_PENDING_RETRY_MAX_SECONDS = 30.0
 
 
 def may_defer_history(report, root):
@@ -89,18 +96,83 @@ class DeferredHistoryVerification:
         self._status = {"state": "pending", "message": _PENDING,
                         "history_rows_checked": 0, "history_rows_total": None,
                         "phase": "waiting_for_boot"}
+        # (monotonic time, rows checked, rows total) samples bracketing the
+        # current history attempt, used only to estimate a client wait.
+        # They never gate admission and are not persisted: a restart
+        # re-verifies from scratch (see _run), so no progress is trusted
+        # across a restart.
+        self._progress_baseline = None
+        self._progress_last = None
+
+    def _estimated_wait(self, status):
+        """Estimated seconds to finish the history scan, or None.
+
+        Derived from the rate between the first and latest progress
+        samples of the current attempt, so it stays stable while a
+        caller polls. Returns 0.0 once the scan is complete.
+        """
+        if status.get("state") == "complete":
+            return 0.0
+        if status.get("state") != "pending":
+            return None
+        checked = status.get("history_rows_checked")
+        total = status.get("history_rows_total")
+        if checked is None or total is None:
+            return None
+        if checked >= total:
+            return 0.0
+        baseline, last = self._progress_baseline, self._progress_last
+        if baseline is None or last is None:
+            return None
+        done = last[1] - baseline[1]
+        elapsed = last[0] - baseline[0]
+        if done <= 0 or elapsed <= 0 or last[2] != total:
+            return None
+        return elapsed / done * (total - last[1])
+
+    def _retry_after(self, status, estimated):
+        if status.get("state") == "complete":
+            return 0.0
+        if status.get("state") != "pending":
+            return None
+        if estimated is None:
+            return _PENDING_RETRY_SECONDS
+        return min(max(estimated, _PENDING_RETRY_MIN_SECONDS), _PENDING_RETRY_MAX_SECONDS)
+
+    @staticmethod
+    def _pending_message(status):
+        message = _PENDING
+        checked = status.get("history_rows_checked")
+        total = status.get("history_rows_total")
+        if checked is not None and total is not None:
+            message += f" ({checked}/{total} history rows checked)"
+        estimated = status.get("estimated_wait_seconds")
+        if estimated is not None:
+            message += f"; estimated wait {max(1, math.ceil(estimated))} seconds"
+        return message
 
     @property
     def status(self):
         # Publish immutable replacement dictionaries, never mutable scan state.
-        return dict(self._status)
+        result = dict(self._status)
+        estimated = self._estimated_wait(result)
+        result["estimated_wait_seconds"] = estimated
+        result["retry_after_seconds"] = self._retry_after(result, estimated)
+        return result
 
     def assert_writable(self):
         state = self._status["state"]
         if state == "complete":
             return
         if state == "pending":
-            raise RealmAdmissionError(_PENDING, details={"verification": self.status})
+            status = self.status
+            raise RealmAdmissionError(self._pending_message(status), details={
+                "verification": status,
+                "history_rows_checked": status["history_rows_checked"],
+                "history_rows_total": status["history_rows_total"],
+                "estimated_wait_seconds": status["estimated_wait_seconds"],
+                "retry_after_seconds": status["retry_after_seconds"],
+            })
         report = self.store.admission_report
         checks = ", ".join(report.get("issues", [])) or "history_verification"
         raise RealmAdmissionError(
@@ -112,8 +184,9 @@ class DeferredHistoryVerification:
         result = copy.deepcopy(self.store.admission_report)
         result["verification"] = self.status
         if self._status["state"] == "pending":
-            result["message"] = _PENDING
-            result["next_action"] = result["recovery_action"] = _PENDING
+            message = self._pending_message(result["verification"])
+            result["message"] = message
+            result["next_action"] = result["recovery_action"] = message
         return result
 
     @contextmanager
@@ -202,6 +275,10 @@ class DeferredHistoryVerification:
 
     def _progress(self, checked, total):
         cancellation.check()
+        sample = (time.monotonic(), checked, total)
+        if checked == 0 or self._progress_baseline is None or self._progress_baseline[2] != total:
+            self._progress_baseline = sample
+        self._progress_last = sample
         self._status = {**self._status, "phase": "history",
                         "history_rows_checked": checked, "history_rows_total": total}
 
@@ -233,6 +310,8 @@ class DeferredHistoryVerification:
                     cancellation.check()
                     self._status = {**self._status, "phase": "snapshot", "attempt": attempt,
                                     "history_rows_checked": 0, "history_rows_total": None}
+                    self._progress_baseline = None
+                    self._progress_last = None
                     with store._mutex:
                         cancellation.check()
                         before = self._authority()

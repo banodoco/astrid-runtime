@@ -11,6 +11,7 @@ import json
 import os
 import re
 import socket
+import threading
 import time
 import urllib.parse
 
@@ -402,6 +403,167 @@ def test_object_reads_range_head_and_caching(tmp_path):
         reply = world.call(f"{API_RUNTIME}/v1/projects")
         assert reply.status == 200
         assert reply.headers["cache-control"] == "no-store"
+    finally:
+        world.stop()
+
+
+def test_object_stream_outlives_idle_timeout_when_reader_pauses(tmp_path):
+    """A media reader that pauses past the idle timeout must still get the whole object.
+
+    Browsers stop consuming a media download once enough is buffered, easily
+    for longer than the door idle timeout. The response has already started,
+    so the stream must wait for the reader instead of aborting on idle.
+    """
+    idle = 0.5
+    world = start_door_world(tmp_path, idle_timeout=idle)
+    try:
+        data = os.urandom(4 * 1024 * 1024)
+        project_id = _new_project(world)
+        object_id = _ingest(world, project_id, data)["object_id"]
+        path = f"{API_RUNTIME}/v1/objects/" + urllib.parse.quote(object_id, safe="")
+        request = (
+            f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{world.port}\r\nOrigin: {HOSTED}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        sock = socket.socket()
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+            sock.settimeout(10)
+            sock.connect(("127.0.0.1", world.port))
+            sock.sendall(request)
+            received = b""
+            while b"\r\n\r\n" not in received:
+                chunk = sock.recv(16384)
+                assert chunk, "connection closed before response headers"
+                received += chunk
+            head, _, body = received.partition(b"\r\n\r\n")
+            assert head.split(b"\r\n", 1)[0].endswith(b"200 OK")
+            assert f"Content-Length: {len(data)}".encode() in head
+            # Consume a little, then pause well past the idle timeout while
+            # the server is blocked sending the rest.
+            while len(body) < 64 * 1024:
+                chunk = sock.recv(16384)
+                assert chunk, "connection closed mid-response before pause"
+                body += chunk
+            time.sleep(idle * 3)
+            while True:
+                chunk = sock.recv(262144)
+                if not chunk:
+                    break
+                body += chunk
+        finally:
+            sock.close()
+        assert body == data
+    finally:
+        world.stop()
+
+
+def test_object_stream_stalled_reader_is_cut_off_after_stall_timeout(tmp_path, monkeypatch):
+    """A reader that never resumes is cut off once the stall limit passes.
+
+    The pause test above resumes within the bound and gets the whole object.
+    This reader never resumes: the started body must fail at the finite,
+    per-progress stall timeout, releasing the handler thread and closing
+    the CAS stream, and the next request must still work.
+    """
+    stall = 2.0
+    monkeypatch.setattr(
+        "runtime_protocol.server.OBJECT_STALL_TIMEOUT_SECONDS", stall, raising=False)
+    world = start_door_world(tmp_path, idle_timeout=0.5)
+    opened = []
+    try:
+        # Far larger than any loopback send/receive buffer, so the server
+        # really blocks when this reader stops consuming.
+        data = os.urandom(16 * 1024 * 1024)
+        project_id = _new_project(world)
+        object_id = _ingest(world, project_id, data)["object_id"]
+
+        service = world.daemon.service
+        real_open_object = service.open_object
+
+        class _TrackedStream:
+            def __init__(self, raw):
+                self._raw, self.closed = raw, False
+
+            def read(self, size=-1):
+                return self._raw.read(size)
+
+            def seek(self, offset, whence=0):
+                return self._raw.seek(offset, whence)
+
+            def close(self):
+                self.closed = True
+                return self._raw.close()
+
+        def tracking_open_object(digest):
+            metadata, stream = real_open_object(digest)
+            tracked = _TrackedStream(stream)
+            opened.append(tracked)
+            return metadata, tracked
+
+        monkeypatch.setattr(service, "open_object", tracking_open_object, raising=False)
+        baseline_threads = threading.active_count()
+
+        path = f"{API_RUNTIME}/v1/objects/" + urllib.parse.quote(object_id, safe="")
+        request = (
+            f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{world.port}\r\nOrigin: {HOSTED}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        sock = socket.socket()
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+            sock.settimeout(10)
+            sock.connect(("127.0.0.1", world.port))
+            sock.sendall(request)
+            received = b""
+            while b"\r\n\r\n" not in received:
+                chunk = sock.recv(16384)
+                assert chunk, "connection closed before response headers"
+                received += chunk
+            head, _, body = received.partition(b"\r\n\r\n")
+            assert head.split(b"\r\n", 1)[0].endswith(b"200 OK")
+            while len(body) < 64 * 1024:
+                chunk = sock.recv(16384)
+                assert chunk, "connection closed mid-response before pause"
+                body += chunk
+            # Never resume reading: stay paused past the stall limit, then
+            # drain only to observe whether the server cut the connection.
+            paused_at = time.monotonic()
+            time.sleep(stall + 1.0)
+            closed = False
+            try:
+                while True:
+                    chunk = sock.recv(262144)
+                    if not chunk:
+                        closed = True
+                        break
+                    body += chunk
+            except (ConnectionResetError, BrokenPipeError):
+                closed = True
+            except socket.timeout:
+                raise AssertionError(
+                    "stalled reader was never cut off; the connection is held unbounded") from None
+            elapsed = time.monotonic() - paused_at
+        finally:
+            sock.close()
+        assert closed, "server kept the stalled connection open"
+        assert len(body) < len(data), (
+            "reader paused past the stall limit was not cut off; "
+            "the whole object arrived when reading resumed")
+        assert elapsed >= stall, f"cut off after {elapsed:.2f}s, before the stall limit"
+        assert elapsed < stall + 8, f"cut off only after {elapsed:.2f}s, past the stall limit"
+        # The CAS stream was closed.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not (opened and opened[-1].closed):
+            time.sleep(0.05)
+        assert opened and opened[-1].closed, "CAS stream was not closed after the stall cutoff"
+        # The handler thread was released.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and threading.active_count() > baseline_threads:
+            time.sleep(0.05)
+        assert threading.active_count() <= baseline_threads, "handler thread still held after cutoff"
+        # The next request still works, complete.
+        reply = world.call(path)
+        assert reply.status == 200
+        assert reply.body == data
     finally:
         world.stop()
 
