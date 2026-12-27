@@ -283,11 +283,14 @@ def test_restart_preserves_original_task_bounds(service, bound):
         restarted.close()
 
 
-@pytest.mark.parametrize("rollback", [False, True])
-def test_get_task_during_deadline_settlement_sees_only_committed_state(service, monkeypatch, rollback):
+@pytest.mark.parametrize("claimed", [False, True], ids=["queued", "leased"])
+@pytest.mark.parametrize("rollback", [False, True], ids=["commit", "rollback"])
+def test_get_task_during_deadline_settlement_sees_only_committed_state(service, monkeypatch, rollback, claimed):
     task_id = _admit(service)
+    attempt = _claim(service) if claimed else None
     _deadline(service, task_id)
     store = service.store
+    before = store.get_task(task_id)
     mutex, conn = store._mutex, store.conn
     writer = threading.current_thread()
     attempted = threading.Event()
@@ -327,8 +330,12 @@ def test_get_task_during_deadline_settlement_sees_only_committed_state(service, 
             service.reap_task_lifetimes()
         assert reader is not None
         value = reader.result(timeout=2)
-    expected = "queued" if rollback else "failed"
-    assert value["task"]["status"] == value["run"]["status"] == expected
+    # Match the entire snapshot, including the previous lease on rollback
+    # and the terminal payload and resource disposition on commit.
+    if rollback:
+        assert value == before == store.get_task(task_id)
+    else:
+        assert value == _assert_failed(service, task_id, "task_deadline_exceeded", attempt=attempt)
 
 
 def test_existing_server_poll_terminalizes_without_client_reads(service):
