@@ -789,6 +789,19 @@ paths:
       parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/AdmitTask' } } } }
       responses: { '201': { description: Admitted task with committed receipt, content: { application/json: { schema: { $ref: '#/components/schemas/CommittedMutation' } } } }, '409': { $ref: '#/components/responses/Conflict' } }
+  /v1/tasks/wait-for-work:
+    post:
+      operationId: waitForWork
+      description: Requires worker:execute. A hint about committed eligibility never grants a claim or a lease.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: './schemas/worker.json#/definitions/WorkWaitRequest' } } } }
+      responses: { '200': { description: Work hint or shutdown, content: { application/json: { schema: { oneOf: [ { $ref: './schemas/worker.json#/definitions/WorkWaitSnapshot' }, { $ref: './schemas/worker.json#/definitions/WaitShutdown' } ] } } } }, '409': { $ref: '#/components/responses/Conflict' } }
+  /v1/tasks/{task_id}/wait:
+    post:
+      operationId: waitForTask
+      description: Requires tasks:read. Read the committed task and its managed outputs together. A cursor resumes observation without re-admission.
+      parameters: [ { $ref: '#/components/parameters/TaskId' }, { name: expected_authority, in: query, required: false, description: JSON-encoded frozen actor and Runtime identity checked on every wakeup., schema: { type: string } } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: './schemas/worker.json#/definitions/TaskWaitRequest' } } } }
+      responses: { '200': { description: Task snapshot or shutdown, content: { application/json: { schema: { oneOf: [ { $ref: './schemas/worker.json#/definitions/TaskWaitSnapshot' }, { $ref: './schemas/worker.json#/definitions/WaitShutdown' } ] } } } }, '409': { $ref: '#/components/responses/Conflict' } }
   /v1/tasks/claim:
     post:
       operationId: claimTask

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import math
 import re
+import socket
+import threading
 import urllib.error
 import urllib.request
 import uuid
@@ -17,8 +20,8 @@ from .timeline_commit_types import CommitAcceptedMutation, CommitPreviewResponse
 
 PROTOCOL = "workspace.v1"
 _UNSET = object()
-SCHEMA_DIGEST = "sha256:3b29649468d8f7efb220b45bf43798e0cfe39caa1f6eacd458a20fda3981a5f2"
-OPERATIONS = ('health', 'handshake', 'getRealm', 'doctor', 'createBackup', 'restoreBackup', 'exportRealm', 'tombstoneRealm', 'recoverRealm', 'purgeRealm', 'listProjects', 'createProject', 'getProject', 'updateProject', 'currentProject', 'selectProject', 'clearProjectSelection', 'getPreferences', 'updatePreferences', 'listGrants', 'getGrantStatus', 'approveGrant', 'revokeGrant', 'reapproveGrant', 'getUserAppState', 'updateUserAppState', 'listDocuments', 'createDocument', 'getDocument', 'updateDocument', 'listProjectObjects', 'ingestProjectObject', 'importProjectMedia', 'getProjectMediaImport', 'listProjectTasks', 'listManagedOutputs', 'getManagedOutput', 'adoptManagedOutput', 'getProjectObjectLocation', 'exportManagedOutput', 'updateManagedOutputLifecycle', 'listProjectRuns', 'createTimeline', 'listTimelines', 'getProjectTimeline', 'renameTimeline', 'importTimeline', 'inspectTimeline', 'createTimelineView', 'commitTimeline', 'listTimelineCommits', 'getProjectMediaSelection', 'getProjectVerifiedMedia', 'getProjectVerifiedDocumentObject', 'getProjectVerifiedDocument', 'listProjectParentCompositionRevisions', 'publishParentComposition', 'replaceParentCompositionMedia', 'getProjectParentCompositionRevision', 'restoreProjectParentCompositionRevision', 'createTimelineDocument', 'getProjectShotRevision', 'getProjectTimelineRevision', 'listTimelineHistory', 'replaceTimelineClip', 'diffTimeline', 'archiveTimeline', 'recoverTimeline', 'getShot', 'createProjectShot', 'listProjectShots', 'getProjectShot', 'updateProjectShot', 'archiveProjectShot', 'recoverProjectShot', 'addShotItem', 'removeShotItem', 'promoteProjectShotCandidate', 'reorderShotItems', 'listProjectShotTextBindings', 'setProjectShotTextBinding', 'getProjectShotTextBinding', 'setProjectShotTextBindingById', 'rebindProjectShotTextBinding', 'createProjectReference', 'listProjectReferences', 'getProjectReference', 'updateProjectReference', 'archiveProjectReference', 'recoverProjectReference', 'associateReference', 'setPrimaryReference', 'linkReferences', 'getReference', 'listMediaRelations', 'createMediaRelation', 'getSourceFrameThumbnail', 'ensureSourceFrameThumbnail', 'ingestObject', 'getObject', 'headObject', 'requestClipRender', 'lookupClipRender', 'admitTask', 'claimTask', 'claimDelegatedChild', 'admitDelegatedTask', 'getTask', 'cancelTask', 'retryTask', 'recoverTaskPlacement', 'recordRemoteActivation', 'controlRemoteCredential', 'revokeRemoteActivation', 'getRun', 'cancelRun', 'retryRun', 'listRunEvents', 'listEvents', 'registerExecutor', 'getExecutor', 'getTaskSettlement', 'confirmTaskStopped', 'abandonTask', 'getLocalWorkerGeneration', 'startLocalWorker', 'relinquishLocalWorker', 'listCapabilities', 'registerCapability', 'listGenerations', 'createGeneration', 'getGeneration', 'listVariants', 'createVariant', 'markGenerationVariantsViewed', 'getVariant', 'attachVariantThumbnail', 'markVariantViewed', 'settleAttempt', 'publishRecoverableSnapshot', 'issueChildAuthority', 'prepareReboot', 'checkpointAttempt', 'publishTimelineRender', 'failAttempt', 'heartbeatAttempt', 'requestReboot', 'resumeAttempt')
+SCHEMA_DIGEST = "sha256:74f48b880ff3daad83e303f3d906ce3a55cb60722d373342b24e7e4211b735a2"
+OPERATIONS = ('health', 'handshake', 'getRealm', 'doctor', 'createBackup', 'restoreBackup', 'exportRealm', 'tombstoneRealm', 'recoverRealm', 'purgeRealm', 'listProjects', 'createProject', 'getProject', 'updateProject', 'currentProject', 'selectProject', 'clearProjectSelection', 'getPreferences', 'updatePreferences', 'listGrants', 'getGrantStatus', 'approveGrant', 'revokeGrant', 'reapproveGrant', 'getUserAppState', 'updateUserAppState', 'listDocuments', 'createDocument', 'getDocument', 'updateDocument', 'listProjectObjects', 'ingestProjectObject', 'importProjectMedia', 'getProjectMediaImport', 'listProjectTasks', 'listManagedOutputs', 'getManagedOutput', 'adoptManagedOutput', 'getProjectObjectLocation', 'exportManagedOutput', 'updateManagedOutputLifecycle', 'listProjectRuns', 'createTimeline', 'listTimelines', 'getProjectTimeline', 'renameTimeline', 'importTimeline', 'inspectTimeline', 'createTimelineView', 'commitTimeline', 'listTimelineCommits', 'getProjectMediaSelection', 'getProjectVerifiedMedia', 'getProjectVerifiedDocumentObject', 'getProjectVerifiedDocument', 'listProjectParentCompositionRevisions', 'publishParentComposition', 'replaceParentCompositionMedia', 'getProjectParentCompositionRevision', 'restoreProjectParentCompositionRevision', 'createTimelineDocument', 'getProjectShotRevision', 'getProjectTimelineRevision', 'listTimelineHistory', 'replaceTimelineClip', 'diffTimeline', 'archiveTimeline', 'recoverTimeline', 'getShot', 'createProjectShot', 'listProjectShots', 'getProjectShot', 'updateProjectShot', 'archiveProjectShot', 'recoverProjectShot', 'addShotItem', 'removeShotItem', 'promoteProjectShotCandidate', 'reorderShotItems', 'listProjectShotTextBindings', 'setProjectShotTextBinding', 'getProjectShotTextBinding', 'setProjectShotTextBindingById', 'rebindProjectShotTextBinding', 'createProjectReference', 'listProjectReferences', 'getProjectReference', 'updateProjectReference', 'archiveProjectReference', 'recoverProjectReference', 'associateReference', 'setPrimaryReference', 'linkReferences', 'getReference', 'listMediaRelations', 'createMediaRelation', 'getSourceFrameThumbnail', 'ensureSourceFrameThumbnail', 'ingestObject', 'getObject', 'headObject', 'requestClipRender', 'lookupClipRender', 'admitTask', 'waitForWork', 'waitForTask', 'claimTask', 'claimDelegatedChild', 'admitDelegatedTask', 'getTask', 'cancelTask', 'retryTask', 'recoverTaskPlacement', 'recordRemoteActivation', 'controlRemoteCredential', 'revokeRemoteActivation', 'getRun', 'cancelRun', 'retryRun', 'listRunEvents', 'listEvents', 'registerExecutor', 'getExecutor', 'getTaskSettlement', 'confirmTaskStopped', 'abandonTask', 'getLocalWorkerGeneration', 'startLocalWorker', 'relinquishLocalWorker', 'listCapabilities', 'registerCapability', 'listGenerations', 'createGeneration', 'getGeneration', 'listVariants', 'createVariant', 'markGenerationVariantsViewed', 'getVariant', 'attachVariantThumbnail', 'markVariantViewed', 'settleAttempt', 'publishRecoverableSnapshot', 'issueChildAuthority', 'prepareReboot', 'checkpointAttempt', 'publishTimelineRender', 'failAttempt', 'heartbeatAttempt', 'requestReboot', 'resumeAttempt')
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -699,16 +702,20 @@ class WorkspaceClient:
         if not math.isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError("timeout must be finite and positive")
         self.handshake_info: Handshake | None = None
+        self._wait_lock = threading.Lock()
+        self._wait_sockets: set[socket.socket] = set()
+        self._waits_closed = False
 
-    def _request(self, method: str, path: str, *, body: bytes | BinaryIO | None = None, headers: Mapping[str, str] | None = None, expected: tuple[int, ...] = (200,), response_reader: Callable[[Any], bytes] | None = None) -> tuple[int, Mapping[str, str], bytes]:
+    def _request(self, method: str, path: str, *, body: bytes | BinaryIO | None = None, headers: Mapping[str, str] | None = None, expected: tuple[int, ...] = (200,), response_reader: Callable[[Any], bytes] | None = None, cancellable_wait: bool = False) -> tuple[int, Mapping[str, str], bytes]:
         request_headers = {"Accept": "application/json", **dict(headers or {})}
         request_id = request_headers.setdefault("X-Request-ID", f"request-{uuid.uuid4().hex}")
         if self.token:
             request_headers.setdefault("Authorization", f"Bearer {self.token}")
         reading_response = False
         try:
-            if self._transport:
-                status, response_headers, response_body = self._transport(method, path, request_headers, body)
+            if self._transport or cancellable_wait:
+                transport = self._transport or self._wait_transport
+                status, response_headers, response_body = transport(method, path, request_headers, body)
                 if response_reader is not None:
                     reading_response = True
                     with io.BytesIO(response_body) as response:
@@ -1402,6 +1409,111 @@ class WorkspaceClient:
         if child_delegation is not None: payload["child_delegation"] = dict(child_delegation)
         _, _, body = self._request("POST", "/v1/tasks", body=json.dumps(payload, separators=(",", ":")).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key}, expected=(200, 201))
         return self._mutation_json(body)
+
+    def cancel_waits(self) -> None:
+        """Close this client's subscriptions. No task or lease is changed."""
+        with self._wait_lock:
+            self._waits_closed = True
+            pending = tuple(self._wait_sockets)
+        for sock in pending:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # The response may already have completed.
+
+    def _wait_transport(self, method, path, headers, body):
+        # Waits need a cancellable socket. Like _urlopen_loopback, use no
+        # proxy and never forward a bearer credential to a remote endpoint.
+        url = self.base_url + path
+        _require_loopback(url)
+        address = urlsplit(url)
+        if address.scheme not in {"http", "https"}:
+            raise ValueError("waits require a loopback HTTP endpoint")
+        connection_type = http.client.HTTPSConnection if address.scheme == "https" else http.client.HTTPConnection
+        connection = connection_type(address.hostname, address.port, timeout=self.timeout)
+        sock = None
+        try:
+            connection.connect()
+            sock = connection.sock
+            with self._wait_lock:
+                if self._waits_closed:
+                    raise ApiError(0, "wait_cancelled", "read subscription closed")
+                self._wait_sockets.add(sock)
+            target = address.path + ("?" + address.query if address.query else "")
+            connection.request(method, target, body=body, headers=headers)
+            with connection.getresponse() as response:
+                return response.status, dict(response.headers), response.read()
+        except (OSError, http.client.HTTPException) as exc:
+            with self._wait_lock:
+                closed = self._waits_closed
+            code = "transport_timeout" if isinstance(exc, TimeoutError) else "transport_error"
+            raise ApiError(0, "wait_cancelled" if closed else code, "read subscription ended",
+                           request_id=headers["X-Request-ID"]) from exc
+        finally:
+            with self._wait_lock:
+                self._wait_sockets.discard(sock)
+            connection.close()
+
+    def _wait_request(self, path, payload, *, task_id=None):
+        info = self.handshake_info
+        if info is not None:
+            if info.protocol != PROTOCOL or info.schema_digest != SCHEMA_DIGEST:
+                raise ApiError(409, "schema_mismatch", "incompatible Runtime for task waits")
+            if "task_waits.v1" not in info.capabilities:
+                raise ApiError(0, "unsupported", "Runtime does not advertise task waits")
+        with self._wait_lock:
+            if self._waits_closed:
+                raise ApiError(0, "wait_cancelled", "read subscription closed")
+        _, _, data = self._request("POST", path, body=json.dumps(payload, allow_nan=False).encode(),
+                                   headers={"Content-Type": "application/json"}, cancellable_wait=True)
+        try:
+            result = self._json(data)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ApiError(0, "invalid_response", "invalid wait response") from exc
+        reason = result.get("reason")
+        epoch = result.get("runtime_epoch")
+        session = result.get("runtime_session_id")
+        if not (isinstance(session, str) and session and type(epoch) is int and epoch > 0):
+            raise ApiError(0, "invalid_response", "missing Runtime identity")
+        if reason == "shutdown" and "cursor" in result and result["cursor"] is None:
+            return result
+        if reason not in ("changed", "timeout") or not isinstance(result.get("cursor"), str) or not result["cursor"]:
+            raise ApiError(0, "invalid_response", "invalid wait reason or cursor")
+        if task_id is not None:
+            task, outputs = result.get("task"), result.get("managed_outputs")
+            if (not isinstance(task, dict) or task.get("task_id") != task_id
+                    or not isinstance(task.get("state"), str) or not isinstance(outputs, dict)
+                    or not isinstance(outputs.get("items"), list) or type(result.get("lease_expired")) is not bool):
+                raise ApiError(0, "invalid_response", "invalid task wait snapshot")
+        else:
+            hints = result.get("capability_ids")
+            allowed = payload["capability_ids"]
+            if (not isinstance(hints, list) or any(not isinstance(cap, str) or not cap for cap in hints)
+                    or len(hints) != len(set(hints)) or (allowed and not set(hints).issubset(allowed))
+                    or result.get("available") is not bool(hints) or bool(hints) != (reason == "changed")):
+                raise ApiError(0, "invalid_response", "invalid work wait snapshot")
+        return result
+
+    def wait_for_task(self, task_id: str, *, cursor: str | None = None, timeout_seconds: float = 25.0,
+                      expected_authority: Mapping[str, str] | None = None) -> Mapping[str, Any]:
+        """Resume a committed task snapshot without reissuing the admission."""
+        payload: dict[str, Any] = {"timeout_seconds": timeout_seconds}
+        if cursor is not None:
+            payload["cursor"] = cursor
+        query = _query(_authority_query(expected_authority))
+        return self._wait_request(f"/v1/tasks/{_path_part(task_id)}/wait{query}", payload, task_id=task_id)
+
+    def wait_for_work(self, *, executor_id: str, capability_ids: list[str], runtime_epoch: int,
+                      target: Mapping[str, Any] | None = None, cursor: str | None = None,
+                      timeout_seconds: float = 25.0) -> Mapping[str, Any]:
+        """Observe eligibility. A worker still needs a successful fenced claim."""
+        payload: dict[str, Any] = {"executor_id": executor_id, "capability_ids": capability_ids,
+                                   "runtime_epoch": runtime_epoch, "timeout_seconds": timeout_seconds}
+        if target is not None:
+            payload["target"] = dict(target)
+        if cursor is not None:
+            payload["cursor"] = cursor
+        return self._wait_request("/v1/tasks/wait-for-work", payload)
 
     def get_task(self, task_id: str, *, expected_authority: Mapping[str, str] | None = None) -> Task:
         query = _query(_authority_query(expected_authority))

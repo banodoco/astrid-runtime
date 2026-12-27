@@ -4,6 +4,62 @@
   "title": "Executor registration and fenced settlement",
   "type": "object", "additionalProperties": false,
   "definitions": {
+    "TaskWaitRequest": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "cursor": { "type": "string", "pattern": "^v1[.][0-9a-f]{64}[.][0-9a-f]{64}$" },
+        "timeout_seconds": { "type": "number", "minimum": 0, "maximum": 25, "default": 25 }
+      }
+    },
+    "WorkWaitRequest": {
+      "type": "object", "additionalProperties": false,
+      "required": ["executor_id", "capability_ids", "runtime_epoch"],
+      "properties": {
+        "executor_id": { "type": "string", "minLength": 1 },
+        "capability_ids": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+        "runtime_epoch": { "type": "integer", "minimum": 1 },
+        "target": { "type": "object" },
+        "cursor": { "$ref": "#/definitions/TaskWaitRequest/properties/cursor" },
+        "timeout_seconds": { "$ref": "#/definitions/TaskWaitRequest/properties/timeout_seconds" }
+      }
+    },
+    "WaitShutdown": {
+      "type": "object", "additionalProperties": false,
+      "required": ["reason", "cursor", "runtime_session_id", "runtime_epoch"],
+      "properties": {
+        "reason": { "const": "shutdown" }, "cursor": { "type": "null" },
+        "runtime_session_id": { "type": "string", "minLength": 1 },
+        "runtime_epoch": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "TaskWaitSnapshot": {
+      "type": "object", "additionalProperties": false,
+      "required": ["reason", "cursor", "runtime_session_id", "runtime_epoch", "task", "managed_outputs", "lease_expired"],
+      "properties": {
+        "reason": { "enum": ["changed", "timeout"] },
+        "cursor": { "$ref": "#/definitions/TaskWaitRequest/properties/cursor" },
+        "runtime_session_id": { "type": "string", "minLength": 1 },
+        "runtime_epoch": { "type": "integer", "minimum": 1 },
+        "task": { "$ref": "task.json" },
+        "managed_outputs": {
+          "type": "object", "additionalProperties": false, "required": ["items", "next_cursor"],
+          "properties": { "items": { "type": "array", "items": { "$ref": "managed-output.json" } }, "next_cursor": { "type": "null" } }
+        },
+        "lease_expired": { "type": "boolean" }
+      }
+    },
+    "WorkWaitSnapshot": {
+      "type": "object", "additionalProperties": false,
+      "required": ["reason", "cursor", "runtime_session_id", "runtime_epoch", "available", "capability_ids"],
+      "properties": {
+        "reason": { "enum": ["changed", "timeout"] },
+        "cursor": { "$ref": "#/definitions/TaskWaitRequest/properties/cursor" },
+        "runtime_session_id": { "type": "string", "minLength": 1 },
+        "runtime_epoch": { "type": "integer", "minimum": 1 },
+        "available": { "type": "boolean" },
+        "capability_ids": { "$ref": "#/definitions/WorkWaitRequest/properties/capability_ids" }
+      }
+    },
     "Capability": {
       "type": "object", "additionalProperties": false,
       "required": ["capability_id", "definition_digest", "status", "required_resource_keys", "estimated_scratch_bytes", "estimated_output_bytes"],
