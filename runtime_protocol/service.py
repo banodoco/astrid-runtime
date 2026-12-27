@@ -994,9 +994,9 @@ class RuntimeService:
         except (OSError, sqlite3.Error):
             # No snapshot could be opened. That is for the live check to judge.
             return self.doctor()
-        # Running out of time is not evidence of damage. Say so in the report,
-        # and leave write admission as it is.
-        if report.get("ok") or report.get("state") == "not_checked":
+        # Running out of time is not evidence of damage. If nothing was found
+        # until then, say not checked and leave write admission as it is.
+        if report.get("ok") or (report.get("state") == "not_checked" and not report.get("damage_seen")):
             return report
         # Anything else is decided on the live realm, under the mutex, where
         # real damage revokes write admission.

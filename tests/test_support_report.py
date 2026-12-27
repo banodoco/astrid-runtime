@@ -126,6 +126,7 @@ def test_the_check_is_the_doctors_own(world):
     store = world.daemon.service.store
     catalog = world.support / "catalog.json"
     beside, locked = store.snapshot_doctor(catalog_path=catalog), store.doctor(catalog_path=catalog)
+    assert beside.pop("damage_seen") is False
     for report in (beside, locked):
         assert report["checks"]["deep_verification"].pop("verified_at")
     assert beside == locked and beside["checks"]["deep_verification"] == {"performed": True, "result": "ok"}
@@ -218,6 +219,51 @@ def test_a_check_that_runs_out_of_time_says_so_and_does_not_end_saves(world, mon
     assert commit(runtime, _next(runtime, "after"), key="after")["data"]["status"] == "accepted"
     assert runtime.health()["status"] == "ok"
     assert world.call("/api/runtime/v1/projects/film").status == 200
+
+
+@pytest.mark.parametrize("damage", ["media changed", "media missing", "foreign key", "event chain"])
+def test_damage_seen_before_time_runs_out_still_ends_saves(world, monkeypatch, damage):
+    """The report cannot name it, but what a cut-off check had already found is not forgotten."""
+    runtime = world.daemon.service
+    db, digest, seen = runtime.store.conn, RealmStore._cas_digest, []
+
+    def out_of_time(*_args, **_options):
+        raise IntegrityDeadlineExceeded("realm inspection timed out")
+
+    def reading(self, name, **options):
+        if seen:
+            out_of_time()
+        try:
+            actual = digest(self, name, **options)
+        except OSError:
+            seen.append(name)
+            raise
+        if actual != name:
+            seen.append(name)
+        return actual
+
+    if damage.startswith("media"):
+        # Time runs out on the file after the damaged one, or on the scan that follows the last file.
+        path = _media_file(runtime)
+        path.unlink()
+        if damage == "media changed":
+            path.write_bytes(b"other clip")
+        monkeypatch.setattr(RealmStore, "_cas_digest", reading)
+        monkeypatch.setattr(RealmStore, "_cas_orphans", out_of_time)
+    else:
+        if damage == "foreign key":
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("UPDATE timelines SET project_id='gone' WHERE id='main'")
+            db.execute("PRAGMA foreign_keys=ON")
+        else:
+            db.execute("UPDATE timeline_events SET event_hash=? WHERE timeline_id='main'", ("0" * 64,))
+        monkeypatch.setattr(RealmStore, "_catalog_check", out_of_time)
+
+    report = world.call(DIAGNOSTICS).json()["report"]
+    assert "This Runtime's support state: not_checked (healthy=False)" in report
+    with pytest.raises(RealmAdmissionError, match="not admitted for mutations"):
+        runtime.create_project({"slug": "refused", "name": "Refused"})
+    assert runtime.health()["status"] == "degraded"
 
 
 def test_a_finding_the_live_workspace_does_not_share_ends_nothing(world, monkeypatch):
