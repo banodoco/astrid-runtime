@@ -108,8 +108,9 @@ with platform.file_lock(lock):
     marker.write_bytes(raw)
     marker.chmod(0o600)
 event("bind", digest)
+task = mode in ("scope", "scope-early")
 helper = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read()"],
-    stdin=subprocess.PIPE)
+    stdin=subprocess.PIPE, start_new_session=task)
 guard = threading.RLock()
 held = process_binding.retain_child(helper, reap_guard=guard)
 try:
@@ -126,19 +127,23 @@ try:
         if mode != "omitted":
             event("wait", key + [helper.returncode])
     if mode != "uncovered":
-        event("admit", key)
-    if mode == "early":
+        event("admit_scope" if task else "admit", key)
+    if mode in ("early", "scope-early"):
         settle()
     (root / "ready").touch()
     command, launch, nonce, binding = receive()
     assert [command, launch, binding] == ["freeze", attempt, digest]
-    send("sealed", attempt, nonce)
+    if task:
+        send("sealed", attempt, nonce, "ack")
+        assert receive() == ["ack", attempt, "sealed"]
+    else:
+        send("sealed", attempt, nonce)
     assert sys.stdin.buffer.read() == b""
     if mode == "late-admit":
         event("admit", key)
     if mode == "survivor":
         event("wait", key + [0])
-    elif mode != "early":
+    elif mode not in ("early", "scope-early"):
         settle()
         if mode == "duplicate":
             event("wait", key + [helper.returncode])
@@ -177,13 +182,14 @@ def launch(root, mode, instance="a" * 32):
     return supervisor, supervisor._services[0].darwin_host
 
 
-@pytest.mark.parametrize("mode", ["retained", "removed"])
+@pytest.mark.parametrize("mode", ["retained", "removed", "scope", "scope-early"])
 def test_supervised_host_drains_with_or_without_marker(tmp_path, mode):
     supervisor, owner = launch(tmp_path, mode)
     supervisor.stop()
     assert owner.phase == "complete" and owner.exit_code == 0
     assert len(owner.waits) == 1 and owner.admissions.keys() == owner.waits.keys()
-    assert (tmp_path / "generic-host.json").exists() == (mode == "retained")
+    assert owner.task_scopes == (set(owner.waits) if mode.startswith("scope") else set())
+    assert (tmp_path / "generic-host.json").exists() == (mode in ("retained", "scope", "scope-early"))
     assert supervisor._services[0].process is None
     with pytest.raises(RuntimeError, match="spent"):
         owner.drain(1)

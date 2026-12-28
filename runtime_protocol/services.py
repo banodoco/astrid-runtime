@@ -162,6 +162,7 @@ class _DarwinHost:
         self.wait_guard = getattr(process, "_waitpid_lock", None)
         self.exit_code = self.handle = self.identity = None
         self.phase = "starting"
+        self.task_scopes = set()
 
     def retain(self):
         self.handle = process_binding.retain_child(self.process, reap_guard=self.guard)
@@ -248,20 +249,24 @@ class _DarwinHost:
 
         The measured parent must gate every launch and own every helper wait.
         No census can reconstruct a previously escaped, reparented descendant.
-        Only direct, admitted helpers in the private session are supported.
+        A task scope is an explicit direct child leading its own private
+        session. It cannot change groups or leave any members after its wait.
+        Regular admissions must stay in the foreground host's private group.
         """
         from . import darwin_process_binding as darwin
         sample = darwin._darwin_process_records()
         rows = {r["pid"]: r for r in sample}
         known = {self.pid, *self.admissions}
+        groups = {self.pid, *self.task_scopes}
         scope = {pid for pid, row in rows.items()
-                 if row["pgid"] == self.pid or pid in known or row["parent_pid"] in known}
+                 if row["pgid"] in groups or pid in known or row["parent_pid"] in known}
         if not rows or len(rows) != len(sample) or scope != expected:
             raise RuntimeError("Darwin foreground host membership is incomplete or a member survives")
         for pid in expected:
             row = rows[pid]
-            if (row["status"] not in (1, 2, 3, 4) or row["pgid"] != self.pid
-                    or row["uid"] != os.geteuid() or os.getsid(pid) != self.pid):
+            leader = pid if pid in self.task_scopes else self.pid
+            if (row["status"] not in (1, 2, 3, 4) or row["pgid"] != leader
+                    or row["uid"] != os.geteuid() or os.getsid(pid) != leader):
                 raise RuntimeError("Darwin foreground host group changed")
             if pid == self.pid:
                 if darwin._public_identity(row) != self.identity:
@@ -337,13 +342,15 @@ class _DarwinHost:
         if kind == "bind" and self.phase == "starting" and isinstance(value, str):
             self.check_registration(initial=value)
             self.phase = "running"
-        elif kind == "admit" and self.phase == "running":
+        elif kind in ("admit", "admit_scope") and self.phase == "running":
             if (not isinstance(value, list) or len(value) != 4 or any(type(v) is not int for v in value)
                     or value[0] <= 1 or value[0] == self.pid or value[0] in self.admissions
                     or value[1] != self.pid):
                 raise RuntimeError("Darwin foreground admission is not an original child")
             self.admissions[value[0]] = value
-        elif kind == "wait" and self.phase in ("running", "draining"):
+            if kind == "admit_scope":
+                self.task_scopes.add(value[0])
+        elif kind == "wait" and self.phase in ("running", "freezing", "draining"):
             if (not isinstance(value, list) or len(value) != 5 or any(type(v) is not int for v in value)
                     or value[0] in self.waits or self.admissions.get(value[0]) != value[:4]):
                 raise RuntimeError("Darwin foreground wait missing or repeated")
@@ -354,12 +361,58 @@ class _DarwinHost:
         self.check_owner()
         self.send(["ack", self.attempt, kind])
 
+    def withdraw(self, grace):
+        """Stop and reap a child that never bound the rendezvous.
+
+        A child that never sent ``bind`` wrote nothing, was admitted no helper
+        and was granted no custody, so there is no exchange to resume and no
+        result that could be lost. Terminate its private process group and
+        consume the one original wait through the same guarded reaper as every
+        other attempt, exactly as the Linux drain does for a peer that never
+        came up. Every admitted member is required to stay in this group, so
+        the group is the whole scope and no settlement is ever recorded here.
+        """
+        with self.guard:
+            if self.phase != "starting":
+                raise RuntimeError("Darwin foreground host is not an unbound child")
+            self.phase = "withdrawing"
+            self.channel.close()
+            self.process.stdin.close()
+            for signum, timeout in ((platform.TERM, grace), (platform.KILL, max(2.0, grace))):
+                try:
+                    # The private group is only signalled while the retained
+                    # right still names this exact live child in this session.
+                    # A gone or unprovable incarnation is reaped, never signalled.
+                    self.verify_live()
+                except (OSError, RuntimeError):
+                    pass
+                else:
+                    try:
+                        platform.signal_tree(self.process, signum)
+                    except ProcessLookupError:
+                        pass
+                try:
+                    self.wait(max(0.1, timeout))
+                except TimeoutError:
+                    continue
+                break
+            else:
+                raise RuntimeError("Darwin foreground host survived withdrawal")
+            self.handle.close()
+            self.phase = "withdrawn"
+            return self.exit_code
+
     def drain(self, grace):
         """Single private exchange with the original measured foreground parent.
 
         No file authorizes cleanup. A timed-out consume can resume in place,
         without resending the request or accepting a second result.
         """
+        if self.phase == "starting":
+            # Never bound: no exchange began and no registration exists, so
+            # nothing can be settled. Stop the private group and reap the
+            # original child instead of refusing the whole teardown.
+            return self.withdraw(grace)
         with self.guard:
             deadline = time.monotonic() + max(grace, 0.1)
             if self.phase == "running":
@@ -367,8 +420,20 @@ class _DarwinHost:
                 self.nonce = uuid.uuid4().hex
                 self.phase = "freezing"
                 self.send(["freeze", self.attempt, self.nonce, self.registration[2]])
-            if self.phase == "freezing":
-                if self.receive(deadline) != ["sealed", self.attempt, self.nonce]:
+            while self.phase == "freezing":
+                reply = self.receive(deadline)
+                # The host can finish a child between our last event poll
+                # and freeze. Verify its wait under the original deadline
+                # before requiring the seal. Admission stays closed.
+                if isinstance(reply, list) and reply[:1] == ["wait"]:
+                    self.event(reply)
+                    continue
+                sealed = ["sealed", self.attempt, self.nonce]
+                # Legacy peers wait for stdin EOF. A foreground peer sharing
+                # stdin with the host loop needs an explicit handoff before
+                # it can remove its registration or report completion.
+                self.ack_seal = reply == [*sealed, "ack"]
+                if not self.ack_seal and reply != sealed:
                     raise RuntimeError("Darwin foreground admission was not sealed")
                 self.phase = "sealed"
             if self.phase == "sealed":
@@ -376,6 +441,8 @@ class _DarwinHost:
                 self.coverage({self.pid} | (self.admissions.keys() - self.waits.keys()))
                 self.phase = "draining"
                 self.process.stdin.close()
+                if self.ack_seal:
+                    self.send(["ack", self.attempt, "sealed"])
             while self.phase == "draining":
                 message = self.receive(deadline)
                 if isinstance(message, list) and message[:1] == ["wait"]:
@@ -1190,7 +1257,7 @@ class ServiceSupervisor:
                     try:
                         message = owner.receive(time.monotonic() + self.grace)
                         with self._admission:
-                            if self._stop.is_set() and message[:1] == ["admit"]:
+                            if self._stop.is_set() and message[:1] in (["admit"], ["admit_scope"]):
                                 raise RuntimeError("Darwin foreground admission is closed")
                             owner.event(message)
                     except BaseException:

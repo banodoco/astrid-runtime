@@ -8,7 +8,9 @@ RPC, request payload, or process signal.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+from collections.abc import Mapping
 from pathlib import Path
 import socket
 import stat
@@ -258,12 +260,20 @@ def _retain_darwin_owner_peer(instance_id, *, expected):
     handle = None
     try:
         address = Path(_address(instance_id))
-        root_identity = _path_identity(address.parent, directory=True)
-        socket_identity = _path_identity(address, directory=False)
-        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
+            # Only the probe may report an unbound rendezvous: an absent owner
+            # directory, an absent socket, or a stale one nothing listens on.
+            # Every answering peer is still held to the incarnation checks
+            # below, with no fallback.
+            root_identity = _path_identity(address.parent, directory=True)
+            socket_identity = _path_identity(address, directory=False)
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             connection.settimeout(2.0)
             connection.connect(str(address))
+        except (FileNotFoundError, ConnectionRefusedError) as exc:
+            raise OwnerPeerAbsent(
+                f"native Darwin Runtime owner authority unavailable: {exc}") from exc
+        try:
             if connection.recv(1) != b"\0":
                 raise process_binding.ProcessBindingError("native Darwin owner rendezvous did not acknowledge")
             # The live kernel peer, not the file name or cached identity, is
@@ -282,6 +292,8 @@ def _retain_darwin_owner_peer(instance_id, *, expected):
         # A failed close also prevents transfer of the retained authority.
         connection.close()
         return handle
+    except OwnerPeerAbsent:
+        raise
     except BaseException as primary:
         if handle is not None:
             try:
@@ -428,5 +440,264 @@ def retain_legacy_service_owner(absent: OwnerPeerAbsent, *, expected, recorded_i
     except process_binding.ProcessBindingError as exc:
         raise process_binding.ProcessBindingError(
             f"{absent} (the owner records Release 15, which serves no owner-peer rendezvous; "
+            f"legacy ownership was not proven: {exc})"
+        ) from exc
+
+
+# The only owner the legacy Darwin handoff below may ever stop: the unmanaged
+# macOS service a Release 9 installer launches. Release 9 predates Pinokio
+# management, so its identity carries no manager. Which launch agent that
+# install registered is never assumed: it is read from the install's own
+# records, or refused.
+RELEASE_9_OWNER_IDENTITY = {"release": 9, "managed_by": None}
+
+
+def _read_install_json(path):
+    """Only an absent selection may fall back to discovery."""
+    try:
+        if path.is_symlink():
+            raise process_binding.ProcessBindingError("its install record is linked")
+        with open(path, "rb") as handle:
+            value = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise process_binding.ProcessBindingError("its install record is unreadable") from exc
+    if not isinstance(value, dict):
+        raise process_binding.ProcessBindingError("its install record must be an object")
+    return value
+
+
+def _load_launch_agent(path):
+    """The launch agent manifest at ``path``, else refuse."""
+    import plistlib
+    if path.is_symlink():
+        raise process_binding.ProcessBindingError("its launch agent is linked")
+    try:
+        with open(path, "rb") as handle:
+            manifest = plistlib.load(handle)
+    except (OSError, ValueError, plistlib.InvalidFileException) as exc:
+        raise process_binding.ProcessBindingError(f"its launch agent is unreadable: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise process_binding.ProcessBindingError("its launch agent is not a Runtime service declaration")
+    return manifest
+
+
+def _installed_runtime_launch_agent():
+    """The label and manifest of the launch agent this install registered, else refuse.
+
+    An R0-to-R1 handoff records ``service_label`` in both the selection record
+    and the program's install marker; that recorded label is authoritative and
+    its plist must declare exactly it. A plain install records no label, so
+    the one plist under ``~/Library/LaunchAgents`` that declares itself a
+    Runtime service names it. Nothing here guesses: a record whose plist is
+    missing or disagrees, or no single Runtime declaration, refuses. An
+    unreadable plist that is not the selected declaration is no evidence
+    either way, so it never decides the label.
+    """
+    home = Path.home()
+    agents = home / "Library" / "LaunchAgents"
+    selection = _read_install_json(home / ".local" / "share" / "astrid-install.json")
+    program_root = selection.get("program_root") if selection else None
+    if program_root is not None and (not isinstance(program_root, str) or not Path(program_root).is_absolute()):
+        raise process_binding.ProcessBindingError("the install records a malformed program root")
+    records = [selection]
+    if program_root:
+        records.append(_read_install_json(Path(program_root) / "install.json"))
+    recorded = None
+    for document in records:
+        if document is None:
+            continue
+        label = document.get("service_label")
+        if "service_label" in document and not _valid_launch_label(label):
+            raise process_binding.ProcessBindingError("the install records a malformed launch agent label")
+        if recorded is not None and label is not None and label != recorded:
+            raise process_binding.ProcessBindingError("the install records disagree about the launch agent label")
+        recorded = recorded or label
+    if recorded is not None:
+        manifest = _load_launch_agent(agents / f"{recorded}.plist")
+        if manifest.get("Label") != recorded:
+            raise process_binding.ProcessBindingError(
+                f"its recorded launch agent label {recorded!r} does not match its manifest")
+        if not _declares_runtime_service(manifest, selection):
+            raise process_binding.ProcessBindingError("its recorded launch agent is not the selected Runtime service")
+        return recorded, manifest
+    try:
+        names = sorted(path.name for path in agents.iterdir() if path.name.endswith(".plist"))
+    except OSError as exc:
+        raise process_binding.ProcessBindingError(f"its launch agents are unreadable: {exc}") from exc
+    runtime_services = []
+    for name in names:
+        path = agents / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            manifest = _load_launch_agent(path)
+        except process_binding.ProcessBindingError:
+            continue
+        label = manifest.get("Label")
+        if _valid_launch_label(label) and _declares_runtime_service(manifest, selection):
+            runtime_services.append((label, manifest))
+    if len(runtime_services) != 1:
+        raise process_binding.ProcessBindingError(
+            f"no single installed Runtime launch agent was found ({len(runtime_services)} candidates)")
+    return runtime_services[0]
+
+
+def _valid_launch_label(label):
+    return (isinstance(label, str) and label not in ("", ".", "..")
+            and all(c.isascii() and (c.isalnum() or c in ".-_") for c in label))
+
+
+def _declares_runtime_service(manifest, selection=None):
+    """Whether a launch agent manifest declares the Runtime's service command."""
+    arguments = manifest.get("ProgramArguments")
+    if not (isinstance(arguments, list) and arguments
+            and all(isinstance(argument, str) and argument for argument in arguments)):
+        return False
+    if len(arguments) >= 3 and arguments[-2] == "-c" and "from astrid_runtime.cli import main" in arguments[-1]:
+        return True
+    # BoundaryRegistration installs the generated launcher, not a Python -c
+    # command. Bind both roots to this install, even during R0 handoff.
+    if not selection or selection.get("uninstalled"):
+        return False
+    root = selection.get("program_root")
+    data = selection.get("r1_data_root", selection.get("data_root"))
+    if not (isinstance(root, str) and Path(root).is_absolute()
+            and isinstance(data, str) and Path(data).is_absolute()):
+        return False
+    return arguments == [str(Path(root) / "bin" / "runtime"), "run", "--profile", "astrid",
+                         "--data-root", data]
+
+
+def _launch_agent_arguments(label, manifest):
+    """The installed launch agent's declared ProgramArguments, else refuse."""
+    arguments = manifest.get("ProgramArguments")
+    if (manifest.get("Label") != label
+            or not isinstance(arguments, list) or not arguments
+            or any(not isinstance(argument, str) or not argument for argument in arguments)):
+        raise process_binding.ProcessBindingError("its launch agent is not a Runtime service declaration")
+    return list(arguments)
+
+
+def _launchctl_service_record(shown):
+    """The one service's ``state``, ``pid`` and rendered ``arguments``."""
+    fields = {"state": None, "pid": None, "arguments": None}
+    lines, index = shown.splitlines(), 0
+    while index < len(lines):
+        key, separator, value = lines[index].strip().partition(" = ")
+        index += 1
+        if not separator or key not in fields:
+            continue
+        if key == "arguments" and fields[key] is None and value.strip() == "{":
+            collected = []
+            while index < len(lines) and lines[index].strip() != "}":
+                collected.append(lines[index].strip())
+                index += 1
+            fields[key] = collected
+        elif fields[key] is None:
+            fields[key] = value.strip()
+    if fields["state"] != "running" or not (fields["pid"] or "").isdigit() or fields["arguments"] is None:
+        raise process_binding.ProcessBindingError(
+            f"launchd does not report it running (state={fields['state']}, pid={fields['pid']})")
+    return {"state": fields["state"], "pid": int(fields["pid"]), "program_arguments": fields["arguments"]}
+
+
+def launchd_service_main(pid):
+    """This user's own launchd's record that ``pid`` runs the installed Runtime launch agent.
+
+    The kernel names nothing here. The launch agent the install actually
+    registered is derived from the install's own records (never assumed), the
+    installed manifest must declare it, and the user's launchd must report
+    that same label running as exactly this PID with the manifest's
+    ProgramArguments. All are read afresh on every call, so the caller can
+    repeat them around the retained Mach right. A rendered argument list that
+    differs from the manifest refuses; that is the safe direction.
+    """
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        raise process_binding.ProcessBindingError("its PID is invalid")
+    label, manifest = _installed_runtime_launch_agent()
+    arguments = _launch_agent_arguments(label, manifest)
+    target = f"gui/{os.getuid()}/{label}"
+    try:
+        shown = subprocess.run(
+            ["launchctl", "print", target], check=True, capture_output=True, text=True,
+            timeout=10, stdin=subprocess.DEVNULL,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise process_binding.ProcessBindingError(f"launchd could not describe {target}: {exc}") from exc
+    record = _launchctl_service_record(shown)
+    if record["pid"] != pid or record["program_arguments"] != arguments:
+        raise process_binding.ProcessBindingError(
+            f"launchd reports {target} as pid {record['pid']}, not this owner")
+    return {"label": label, "pid": pid, "program_arguments": arguments}
+
+
+def _retain_darwin_service_main(expected, *, attest):
+    """Pin a pre-rendezvous Darwin owner its own launchd attests, by Mach right.
+
+    Only for a Release 9 (or earlier) macOS Runtime owner, which never binds
+    the owner-peer rendezvous. ``attest(pid)`` must return the caller's own
+    launchd's record that this exact PID runs the installed Runtime launch
+    agent as the manifest declares, or raise. The record is read before and
+    again after the Mach right is held, and the held right must still name the
+    expected kernel incarnation and audit token, so a reused PID, a replaced
+    job or an exec replacement refuses. Deliberately not a general retain_pid.
+    """
+    from . import darwin_process_binding as darwin
+    if not callable(attest):
+        raise process_binding.ProcessBindingError("Darwin service-manager attestation is unavailable")
+    pid = expected.get("pid") if isinstance(expected, Mapping) else None
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        raise process_binding.ProcessBindingError("native Darwin owner PID is invalid")
+    handle = None
+    try:
+        before = attest(pid)
+        if not before:
+            raise process_binding.ProcessBindingError("launchd does not attest the expected owner")
+        native, row, value = darwin._capture(pid, expected=expected)
+        try:
+            handle = darwin.PeerHandle(native, row, value, _factory=darwin._FACTORY)
+        except BaseException as error:
+            native._release_after_failure(error)
+            raise
+        if attest(pid) != before:
+            raise process_binding.ProcessBindingError(
+                "launchd attestation changed while retaining the owner")
+        handle.verify(expected)
+        return handle
+    except BaseException as primary:
+        if handle is not None:
+            try:
+                handle.close()
+            except BaseException as cleanup:
+                _append_release_error(primary, cleanup)
+        raise
+
+
+def retain_legacy_darwin_service_owner(absent: OwnerPeerAbsent, *, expected, recorded_identity, attest=None):
+    """Retain a positively identified Release 9 owner, which serves no rendezvous.
+
+    ``recorded_identity`` is the startup identity the selected owner itself
+    recorded in its discovery file and serves from health, agreeing. Unless it
+    is exactly a Release 9 install's, ``absent`` is re-raised unchanged: a
+    missing rendezvous alone never selects this path. For a Release 9 owner,
+    the user's own launchd must report the installed Runtime launch agent
+    running as the exact PID, with the manifest's ProgramArguments, and the
+    retained Mach right must name that same kernel incarnation and audit
+    token. Both are read before and again after the right is held. Release 9's
+    operator stopped its own owner after the caller's identity fences; those
+    fences still run.
+    """
+    if not isinstance(absent, OwnerPeerAbsent):
+        raise process_binding.ProcessBindingError("native Darwin Runtime owner authority unavailable")
+    if recorded_identity != RELEASE_9_OWNER_IDENTITY:
+        raise absent
+    service = attest if attest is not None else launchd_service_main
+    try:
+        return _retain_darwin_service_main(expected, attest=service)
+    except process_binding.ProcessBindingError as exc:
+        raise process_binding.ProcessBindingError(
+            f"{absent} (the owner records Release 9, which serves no owner-peer rendezvous; "
             f"legacy ownership was not proven: {exc})"
         ) from exc
