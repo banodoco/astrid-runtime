@@ -40,7 +40,8 @@ _STATUS_REASONS = frozenset({"busy", "autostart-off", "unsupported-service-manag
 _SETTLED_REFUSAL_REASONS = frozenset({"windows-upgrade-unsupported"})
 # GET /v1/update/status may also say these; a helper or POST refusal may not.
 # "source" is the POST refusal's own reason; "none" means the Runtime can update.
-_REPORTED_REASONS = _STATUS_REASONS | {"needs-repair", "managed-elsewhere", "source"}
+# "local-launcher" is status-only too: POST keeps refusing a source Runtime with source.
+_REPORTED_REASONS = _STATUS_REASONS | {"needs-repair", "managed-elsewhere", "source", "local-launcher"}
 
 
 class UpdateRefusal(ConflictError):
@@ -171,6 +172,30 @@ def _availability_fingerprint(home, key):
     return (key, tuple(_stat_signature(path) for path in files)), unresolved
 
 
+def _launcher_parent():
+    """Whether the live Runtime's parent is the dev:local launcher's runtime up command."""
+    if sys.platform != "linux":
+        # only linux publishes a readable parent pid in /proc, so ownership is unproven elsewhere
+        return False
+    try:
+        # /proc/<pid>/stat: pid and comm come first, so after comm's closing ')' the fields
+        # start at state (field 3) and ppid (field 4) is the second one. comm may hold
+        # spaces and ')', which is why the split starts after the last ')'.
+        with open("/proc/self/stat", "rb") as stream:
+            fields = stream.read().decode("utf-8", "replace").rpartition(")")[2].split()
+        ppid = int(fields[1])
+        with open("/proc/%d/cmdline" % ppid, "rb") as stream:
+            argv = [part.decode("utf-8", "replace") for part in stream.read().split(b"\0") if part]
+    except (OSError, ValueError, IndexError):
+        # a vanished or unreadable parent proves nothing
+        return False
+    # The launcher starts the source Runtime with `astrid-runtime up --profile astrid
+    # --source-manifest <file> --json`. Pinokio's start and a terminal `astrid-runtime up`
+    # without the launcher's manifest never carry that exact combination.
+    profile_astrid = any(argv[index:index + 2] == ["--profile", "astrid"] for index in range(len(argv) - 1))
+    return profile_astrid and {"up", "--source-manifest", "--json"} <= set(argv)
+
+
 class UpdateAdmission:
     def __init__(self, daemon, launcher=None):
         self.daemon = daemon
@@ -224,6 +249,10 @@ class UpdateAdmission:
             available = False
             candidate = refusal.details.get("reason")
             reason = "managed-elsewhere" if candidate == "pinokio" else candidate
+            if candidate == "source" and self._launcher_owned():
+                # POST keeps the source refusal; only GET names the launcher that owns this
+                # Runtime, so the App asks for npm run update instead of the hosted Update now.
+                reason = "local-launcher"
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             available = False
         if available and _installer_lock_held(home):
@@ -232,6 +261,23 @@ class UpdateAdmission:
         return read_update_status(home, available=available, reason=reason, self_update=self_update,
                                   observed_job=observed_job, remediation=remediation,
                                   selection_unreadable=selection_unreadable)
+
+    def _launcher_owned(self):
+        """Whether the dev:local launcher owns this live source Runtime."""
+        discovery = getattr(self.daemon, "discovery", None)
+        if discovery is None:
+            # no published discovery means the owner cannot be matched to a live process
+            return False
+        try:
+            published = discovery.read()
+        except (OSError, ValueError, TypeError):
+            # an unreadable record is no evidence of who owns this Runtime
+            return False
+        # a stale record from another owner must not prove this Runtime is the launcher's
+        if (not isinstance(published, dict)
+                or published.get("runtime_instance_id") != self.daemon.startup_identity_instance_id):
+            return False
+        return _launcher_parent()
 
     def _status_availability(self, python, agent, runtime, *, home=None):
         """Read the Agent capability without invoking admission or recovery.
@@ -669,8 +715,8 @@ def read_update_status(home=None, *, available=False, reason=None, self_update=F
     the Agent's availability reply is applied read-only; nothing is written.
 
     State recovery-needed says what POST /v1/update says for the same cause, never a policy
-    reason such as autostart-off. A source or Pinokio Runtime keeps source or managed-elsewhere,
-    which POST refuses with before any recovery. Otherwise: busy with remediation M1 (wait while another request holds
+    reason such as autostart-off. A source, launcher or Pinokio Runtime keeps source, local-launcher
+    or managed-elsewhere, which POST refuses with before any recovery. Otherwise: busy with remediation M1 (wait while another request holds
     the update lock), as the route normalizes a recovery refusal; or needs-repair where
     install.json, the journal or the selection is unreadable or mismatched, which POST
     refuses as selection-or-inputs-invalid.
@@ -679,8 +725,8 @@ def read_update_status(home=None, *, available=False, reason=None, self_update=F
     cause = result.pop("_cause", None)
     result["self_update"] = self_update is True
     if result.get("state") == "recovery-needed":
-        if reason in {"source", "managed-elsewhere"}:
-            # POST refuses a source or Pinokio Runtime by identity, before any recovery.
+        if reason in {"source", "managed-elsewhere", "local-launcher"}:
+            # POST refuses a source or launcher-owned Runtime by identity, before any recovery.
             result["reason"] = reason
         elif cause == "unreadable" or selection_unreadable:
             result["reason"] = "needs-repair"
