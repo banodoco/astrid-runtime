@@ -9,6 +9,7 @@ its own checks read.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -50,6 +51,16 @@ def test_schema_is_a_json_schema_outside_the_contract():
         assert "helper-protocol" not in text
 
 
+def _reasons(base):
+    """`base`'s refusal reason and every subclass's: what the helper answers with exit 1."""
+    reasons, pending = set(), [base]
+    while pending:
+        cls = pending.pop()
+        reasons.add(cls.reason)
+        pending.extend(cls.__subclasses__())
+    return reasons
+
+
 def test_enums_match_the_runtime_reader_and_the_pinned_helper(astrid_importable):
     from astrid.installer import update_job as agent
 
@@ -61,6 +72,23 @@ def test_enums_match_the_runtime_reader_and_the_pinned_helper(astrid_importable)
     assert set(protocol.ROUTE_DISPOSITIONS) == agent._ROUTE_DISPOSITIONS
     assert set(protocol.ATTEMPT_PHASES) == agent._ATTEMPT_PHASES
     assert set(protocol.ATTEMPT_SUBMITS) == agent._ATTEMPT_SUBMITS
+    # Every reason the pinned helper refuses with, and both it reports as unavailable.
+    assert (_reasons(agent._BusyRefusal) | _reasons(agent._UnsupportedServiceManager)
+            == set(protocol.REFUSAL_REASONS))
+    assert _reasons(agent._UnsupportedServiceManager) == set(protocol.UNAVAILABLE_REASONS)
+
+
+def test_module_loads_by_path_without_the_runtime_package(tmp_path):
+    # The Agent repository loads this one file by path (see the module docstring), so the module
+    # must import nothing from the rest of astrid_runtime.
+    copy = tmp_path / "helper_protocol.py"
+    copy.write_bytes(Path(protocol.__file__).read_bytes())
+    spec = importlib.util.spec_from_file_location("helper_protocol_by_path", copy)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert module.validate_reply("availability", {"available": True}) == protocol.RESULT
+    assert module.reply_kind("launch", {"available": True}) == protocol.MALFORMED
 
 
 def _canned_reply(payload):
