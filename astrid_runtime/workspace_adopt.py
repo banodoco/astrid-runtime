@@ -36,14 +36,14 @@ _LIVE_SOURCE = ("source realm is live; stop the old runtime first: astrid-runtim
 
 
 @contextlib.contextmanager
-def _pinned_backup_source(root: Path, realm_id: str):
+def _pinned_backup_source(root: Path, realm_id: str, *, key: bytes | None = None, key_path: str | Path | None = None):
     """Retain source descriptors and authenticated evidence across the copy."""
     parent = None
     source_fd = -1
     try:
         try:
             parent, source_fd, source_stat = pin_directory(root)
-            verified = _verify_backup_pinned(root, directory_identity=parent, directory_fd=source_fd, older_schema=True)
+            verified = _verify_backup_pinned(root, key=key, key_path=key_path, directory_identity=parent, directory_fd=source_fd, older_schema=True)
             if verified["manifest"]["realm"]["id"] != realm_id:
                 raise WorkspaceAdoptError("backup holds a different realm than the requested one")
             backup = {"fd": source_fd, "parent": parent, "stat": source_stat, "verified": verified,
@@ -106,9 +106,13 @@ def _materialize_backup(root: Path, temporary: Path, backup: dict) -> dict[str, 
     return {"bytes_cloned": 0, "bytes_copied": sum(size for _, size in files)}
 
 
-def adopt_workspace(paths: RuntimePaths, boundary: RuntimeBoundary, config: BootstrapConfig, *, source: str | Path, realm_id: str, read_only_source: bool = False, no_start: bool = False) -> dict[str, Any]:
+def adopt_workspace(paths: RuntimePaths, boundary: RuntimeBoundary, config: BootstrapConfig, *, source: str | Path, realm_id: str, read_only_source: bool = False, no_start: bool = False, key: bytes | None = None, key_path: str | Path | None = None) -> dict[str, Any]:
     if read_only_source != no_start:
         raise WorkspaceAdoptError("--read-only-source and --no-start must be used together")
+    if read_only_source and (key is not None or key_path is not None):
+        raise WorkspaceAdoptError("--key-path / external key is only supported for authenticated backup adoption")
+    if key is not None and key_path is not None:
+        raise WorkspaceAdoptError("supply either key or key_path, not both")
     if read_only_source:
         from .workspace_copy import adopt_copy
         return adopt_copy(paths, config, source=source, realm_id=realm_id)
@@ -116,8 +120,10 @@ def adopt_workspace(paths: RuntimePaths, boundary: RuntimeBoundary, config: Boot
     # An incomplete/unsafe manifest must fail verification rather than being
     # reclassified as a stopped realm.
     if any((root / name).exists() or (root / name).is_symlink() for name in ("manifest.json", "cas-manifest.json")):
-        with _pinned_backup_source(root, realm_id) as backup:
+        with _pinned_backup_source(root, realm_id, key=key, key_path=key_path) as backup:
             return _adopt_workspace(paths, boundary, config, source=root, realm_id=realm_id, backup=backup)
+    if key is not None or key_path is not None:
+        raise WorkspaceAdoptError("external backup key requires an authenticated backup source")
     return _adopt_workspace(paths, boundary, config, source=source, realm_id=realm_id)
 
 

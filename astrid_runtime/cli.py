@@ -120,6 +120,7 @@ def parser() -> argparse.ArgumentParser:
     workspace_adopt.add_argument("--realm-id", required=True)
     workspace_adopt.add_argument("--read-only-source", action="store_true")
     workspace_adopt.add_argument("--no-start", action="store_true")
+    workspace_adopt.add_argument("--key-path", type=Path, default=None, help="path to an external backup authentication key")
 
     backup = sub.add_parser("backup", help="create a verified backup through the runtime")
     _read_args(backup)
@@ -608,7 +609,7 @@ def main(argv: list[str] | None = None, *, managed_launch: dict | None = None) -
                 )
             elif args.workspace_command == "adopt":
                 from .workspace_adopt import adopt_workspace
-                result = adopt_workspace(paths, boundary, _config(args, paths), source=args.source, realm_id=args.realm_id, read_only_source=args.read_only_source, no_start=args.no_start)
+                result = adopt_workspace(paths, boundary, _config(args, paths), source=args.source, realm_id=args.realm_id, read_only_source=args.read_only_source, no_start=args.no_start, key_path=args.key_path)
             else:
                 result = configure_workspace(
                     paths,

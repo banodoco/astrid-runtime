@@ -192,10 +192,183 @@ def _live_backup(tmp_path):
     return store, backup, paths, config
 
 
-def _adopt_from(source, paths, config, monkeypatch, realm_id="film"):
+def _adopt_from(source, paths, config, monkeypatch, realm_id="film", **kwargs):
     monkeypatch.setattr("astrid_runtime.workspace_adopt.bootstrap", lambda *_: object())
     monkeypatch.setattr("astrid_runtime.workspace_adopt._verify_running", lambda *_: {"health": True})
-    return adopt_workspace(paths, _Boundary(), config, source=source, realm_id=realm_id)
+    return adopt_workspace(paths, _Boundary(), config, source=source, realm_id=realm_id, **kwargs)
+
+
+def _external_key_backup(tmp_path, *, projects=(("prj_a0", "Project A"), ("prj_b", "Project B")), actor="actor-1"):
+    """A whole-workspace authenticated backup whose operator key lives outside it.
+
+    The manifest records the non-colocated key path, so a recovery that loses
+    the original key file must be able to supply the retained key explicitly.
+    """
+    import json as _json
+    from runtime_protocol.backup import create_backup
+
+    store = RealmStore.initialize(tmp_path / "source" / "film", realm_id="film")
+    media = b"external-key-media"
+    digest = hashlib.sha256(media).hexdigest()
+    obj = store.cas_root / digest[:2] / digest[2:]
+    obj.parent.mkdir(parents=True, exist_ok=True)
+    obj.write_bytes(media)
+    store.record_object(digest, len(media), "application/octet-stream")
+    timestamp = "2026-01-01T00:00:00+00:00"
+    created = [(store.create_project(slug, name), name) for slug, name in projects]
+    store.conn.execute(
+        "INSERT INTO project_objects(project_id, digest, relation, created_at) VALUES (?, ?, 'managed', ?)",
+        (created[0][0]["id"], digest, timestamp),
+    )
+    store.conn.execute(
+        "INSERT INTO user_preferences(actor_id, id, content, version, created_at, updated_at) VALUES (?, 'prefs-doc', 'prefers-dark', 2, ?, ?)",
+        (actor, timestamp, timestamp),
+    )
+    store.conn.execute(
+        "INSERT INTO user_app_state(actor_id, key, content_json, version, created_at, updated_at) VALUES (?, 'theme', '{\"mode\": \"dark\"}', 3, ?, ?)",
+        (actor, timestamp, timestamp),
+    )
+    store.select_project(actor, "prj_a0")
+    key_path = tmp_path / "retained-keys" / "operator-backup.key"
+    backup = tmp_path / "backup"
+    create_backup(store, backup, key_path=key_path)
+    # The manifest names the external key; it never copies the key inside.
+    assert _json.loads((backup / "manifest.json").read_text())["authentication"]["key_path"] == str(key_path)
+    assert not (backup / "operator-backup.key").exists()
+    return store, backup, key_path, key_path.read_bytes(), digest, media
+
+
+def _rows(database, sql, params=()):
+    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    try:
+        return connection.execute(sql, params).fetchall()
+    finally:
+        connection.close()
+
+
+def test_retained_external_key_adopts_when_manifest_key_path_is_absent(tmp_path, monkeypatch):
+    store, backup, key_path, key = _external_key_backup(tmp_path)[:4]
+    try:
+        before = _fingerprints(backup)
+        key_path.unlink()
+        assert not key_path.exists()
+        retained = tmp_path / "recovery-media" / "retained-operator.key"
+        retained.parent.mkdir(parents=True)
+        retained.write_bytes(key)
+        for label, kwargs in (("bytes", {"key": key}), ("path", {"key_path": retained})):
+            paths = RuntimePaths.current(data_root=tmp_path / f"recovery-{label}")
+            config = BootstrapConfig(source_profile=SourceProfile("astrid", str(tmp_path), str(tmp_path)))
+            result = _adopt_from(backup, paths, config, monkeypatch, **kwargs)
+            destination = paths.realms_dir / "film"
+            assert result["source_kind"] == "backup"
+            assert inspect_canonical_schema(destination)["version"] == SCHEMA_VERSION
+            assert RealmStore.inspect_realm(destination, deep=True)["ok"]
+            assert _rows(destination / "realm.sqlite3", "SELECT actor_id, content, version FROM user_preferences") == [
+                ("actor-1", "prefers-dark", 2)
+            ]
+            assert _rows(destination / "realm.sqlite3", "SELECT actor_id, key, version FROM user_app_state") == [
+                ("actor-1", "theme", 3)
+            ]
+        assert _fingerprints(backup) == before
+    finally:
+        store.close()
+
+
+def test_absent_manifest_key_without_external_key_refuses(tmp_path, monkeypatch):
+    store, backup, key_path, key = _external_key_backup(tmp_path)[:4]
+    try:
+        key_path.unlink()
+        paths = RuntimePaths.current(data_root=tmp_path / "recovery")
+        config = BootstrapConfig(source_profile=SourceProfile("astrid", str(tmp_path), str(tmp_path)))
+        with pytest.raises(WorkspaceAdoptError, match="backup did not verify"):
+            _adopt_from(backup, paths, config, monkeypatch)
+        assert not (paths.realms_dir / "film").exists()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("variant", ["key", "key_path"])
+def test_wrong_external_key_refuses_and_leaves_destination_clean(tmp_path, monkeypatch, variant):
+    store, backup, key_path, key = _external_key_backup(tmp_path)[:4]
+    try:
+        key_path.unlink()
+        wrong = bytes((byte + 1) % 256 for byte in key)
+        assert wrong != key and len(wrong) == len(key)
+        wrong_path = tmp_path / "recovery-media" / "wrong-operator.key"
+        wrong_path.parent.mkdir(parents=True)
+        wrong_path.write_bytes(wrong)
+        kwargs = {"key": wrong} if variant == "key" else {"key_path": wrong_path}
+        paths = RuntimePaths.current(data_root=tmp_path / "recovery")
+        config = BootstrapConfig(source_profile=SourceProfile("astrid", str(tmp_path), str(tmp_path)))
+        with pytest.raises(WorkspaceAdoptError, match="backup did not verify"):
+            _adopt_from(backup, paths, config, monkeypatch, **kwargs)
+        assert not (paths.realms_dir / "film").exists()
+        assert not list(paths.realms_dir.glob(".film.adopt-*"))
+    finally:
+        store.close()
+
+
+def test_external_key_only_applies_to_authenticated_backup_sources(tmp_path, monkeypatch):
+    root, paths, config = _setup(tmp_path)
+    external = tmp_path / "operator.key"
+    with pytest.raises(WorkspaceAdoptError, match="only supported for authenticated backup adoption"):
+        adopt_workspace(paths, _Boundary(), config, source=root, realm_id="film", read_only_source=True, no_start=True, key_path=external)
+    with pytest.raises(WorkspaceAdoptError, match="only supported for authenticated backup adoption"):
+        adopt_workspace(paths, _Boundary(), config, source=root, realm_id="film", read_only_source=True, no_start=True, key=b"z" * 32)
+    with pytest.raises(WorkspaceAdoptError, match="supply either key or key_path, not both"):
+        adopt_workspace(paths, _Boundary(), config, source=root, realm_id="film", key=b"z" * 32, key_path=external)
+    with pytest.raises(WorkspaceAdoptError, match="requires an authenticated backup source"):
+        adopt_workspace(paths, _Boundary(), config, source=root, realm_id="film", key_path=external)
+    with pytest.raises(WorkspaceAdoptError, match="requires an authenticated backup source"):
+        adopt_workspace(paths, _Boundary(), config, source=root, realm_id="film", key=b"z" * 32)
+    assert not (paths.realms_dir / "film").exists()
+
+
+def test_whole_workspace_backup_with_external_key_recovers_both_projects(tmp_path, monkeypatch):
+    store, backup, key_path, key, digest, media = _external_key_backup(tmp_path)
+    try:
+        backup_before = _fingerprints(backup)
+        source_before = _fingerprints(store.root)
+        key_path.unlink()
+        retained = tmp_path / "recovery-media" / "retained-operator.key"
+        retained.parent.mkdir(parents=True)
+        retained.write_bytes(key)
+        paths = RuntimePaths.current(data_root=tmp_path / "recovered")
+        config = BootstrapConfig(source_profile=SourceProfile("astrid", str(tmp_path), str(tmp_path)))
+        result = _adopt_from(backup, paths, config, monkeypatch, key_path=retained)
+        destination = paths.realms_dir / "film"
+        assert result["source_kind"] == "backup"
+        assert RealmStore.inspect_realm(destination, deep=True)["ok"]
+        database = destination / "realm.sqlite3"
+        assert _rows(database, "SELECT slug, name FROM projects ORDER BY slug") == [
+            ("prj_a0", "Project A"), ("prj_b", "Project B"),
+        ]
+        (project_a,) = _rows(database, "SELECT id FROM projects WHERE slug='prj_a0'")[0]
+        assert _rows(database, "SELECT actor_id, content, version FROM user_preferences") == [("actor-1", "prefers-dark", 2)]
+        assert _rows(database, "SELECT actor_id, key, content_json, version FROM user_app_state") == [
+            ("actor-1", "theme", '{"mode": "dark"}', 3)
+        ]
+        assert _rows(database, "SELECT actor_id, scope, project_id FROM project_selections") == [("actor-1", "workspace", project_a)]
+        assert (destination / "cas" / "sha256" / digest[:2] / digest[2:]).read_bytes() == media
+        assert _fingerprints(store.root) == source_before
+        assert _fingerprints(backup) == backup_before
+    finally:
+        store.close()
+
+
+def test_cli_workspace_adopt_parses_external_key_path(tmp_path):
+    from astrid_runtime.cli import parser
+
+    key_path = tmp_path / "operator.key"
+    args = parser().parse_args([
+        "workspace", "adopt", "--from", str(tmp_path / "backup"), "--realm-id", "film", "--key-path", str(key_path),
+    ])
+    assert args.command == "workspace" and args.workspace_command == "adopt"
+    assert args.source == tmp_path / "backup"
+    assert args.realm_id == "film"
+    assert args.key_path == key_path
+    assert args.read_only_source is False and args.no_start is False
+    assert parser().parse_args(["workspace", "adopt", "--from", "backup", "--realm-id", "film"]).key_path is None
 
 
 def _rewrite_backup_database(backup, sql, *, walk_back_current=False):
