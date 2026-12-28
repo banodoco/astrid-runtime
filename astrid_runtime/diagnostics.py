@@ -90,6 +90,9 @@ RECEIPT_SUCCESS = ("updated", "already-current", "repaired")
 # The Agent's storage-move journal and its archive once normalised (astrid/installer/installation.py).
 HANDOFF_JOURNAL = "astrid-r1-handoff.json"
 HANDOFF_ARCHIVE = "astrid-r1-handoff.completed.json"
+# The App half's own local-update log (astrid-app scripts/local-update-checkout.mjs), written
+# beside the selected install's records: bounded, redacted and owner-only.
+APP_UPDATE_LOG_NAME = "astrid-app-update.log"
 LOW_DISK_BYTES = 2 * 1024 ** 3
 RESTART_LOOP_COUNT = 5
 _DISK_FULL = re.compile(r"database or disk is full|SQLITE_FULL", re.IGNORECASE)
@@ -240,6 +243,7 @@ def diagnostics_report(
                    None if use_job else platform.log_dir(paths.home) / "install.log")
     launcher_log = (program_root / "logs" / "launcher.log") if program_root else None
     shared_log = platform.log_dir(paths.home) / "runtime.log"
+    app_log = (program_root / APP_UPDATE_LOG_NAME) if program_root else None
     # The in-app update job and the installer's update-transaction.json. A storage
     # move or a plain installer run writes neither, so this is not "the last update".
     legacy = (status.get("result") or "Update status unavailable.") if use_job else (
@@ -339,6 +343,8 @@ def diagnostics_report(
         f"Update log: {tx_log_path or '(not available)'}",
         f"Installer log ({tx_log_path.name if tx_log_path else 'not available'}, last 80 lines):",
         _tail(tx_log_path, paths.home) if tx_log_path else "(not available)",
+        f"App update log ({APP_UPDATE_LOG_NAME}, last 80 lines):",
+        _tail(app_log, paths.home) if app_log else "(not available)",
         f"Program versions on disk: {count} version{'' if count == 1 else 's'}, {size} bytes (versions folder, current version included)",
     ]
     if issues:
