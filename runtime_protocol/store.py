@@ -935,6 +935,44 @@ def task_spec_for_request_hash(spec):
     return public
 
 
+#: Automatic element previews admit their tasks under this key prefix.  It is
+#: the only evidence that distinguishes Runtime-scheduled preview work from a
+#: manual clip render, a lookup, or a film export, and it needs no schema.
+ELEMENT_PREVIEW_KEY_PREFIX = "element-preview:"
+ELEMENT_PREVIEW_QUALITY = "preview"
+ELEMENT_PREVIEW_STAGES = ("check", "copy")
+#: Only these states are superseded work still able to run.
+ELEMENT_PREVIEW_LIVE_STATES = ("queued", "running", "cancel_requested")
+
+
+def element_preview_render_identity(*, clip, context, quality):
+    """Identity of one element preview: what the adapter draws, plus quality.
+
+    ``clip`` is the declaration the renderer draws and ``context`` is the
+    timeline-level render context it draws against, so an edit elsewhere on the
+    timeline leaves this clip's identity — and its preview — unchanged, while a
+    different quality never collides with another.
+    """
+    return "sha256:" + hashlib.sha256(canonical_json({
+        "version": 1, "clip": clip, "context": context, "quality": quality,
+    }).encode("utf-8")).hexdigest()
+
+
+def element_preview_admission_key(render_identity):
+    """The admission key one render identity and quality dedup to."""
+    return ELEMENT_PREVIEW_KEY_PREFIX + render_identity.removeprefix("sha256:")
+
+
+def element_preview_key_parts(admission_key):
+    """Split a preview stage key into its admission key and stage, or None."""
+    if not isinstance(admission_key, str) or not admission_key.startswith(ELEMENT_PREVIEW_KEY_PREFIX):
+        return None
+    head, _, stage = admission_key.rpartition(":")
+    if head == admission_key or stage not in ELEMENT_PREVIEW_STAGES:
+        return None
+    return head, stage
+
+
 def execution_facts_match(required, verified):
     """Return whether verified facts satisfy every task-selected fact."""
     required = normalize_execution_facts(required, field="required_facts")
@@ -4108,6 +4146,47 @@ class RealmStore:
                 raise NotFoundError("task not found")
             run = self.conn.execute("SELECT * FROM runs WHERE id=?", (row["run_id"],)).fetchone()
             return self._task_result(run, row)
+
+    def element_preview_admissions(self, project_id, *, timeline_id=None, clip=None,
+                                   quality=None, states=None):
+        """Runtime-scheduled element previews, read from durable admission evidence.
+
+        A preview is recognized by the admission key Runtime wrote and by the
+        frozen spec it admitted, so a manual clip render, a lookup, or a film
+        export can never appear here. No new schema is introduced.
+        """
+        rows = self.conn.execute(
+            "SELECT t.*, r.idempotency_key AS admission_key FROM tasks AS t "
+            "JOIN runs AS r ON r.id = t.run_id WHERE r.project_id=? ORDER BY t.created_at, t.id",
+            (project_id,),
+        ).fetchall()
+        found = []
+        for row in rows:
+            parts = element_preview_key_parts(row["admission_key"])
+            if parts is None:
+                continue
+            base, stage = parts
+            spec = self._spec(row)
+            inner = spec.get("spec") if isinstance(spec.get("spec"), dict) else {}
+            inputs = inner.get("inputs") if isinstance(inner.get("inputs"), dict) else {}
+            authority = inputs.get("timeline_authority") if isinstance(inputs.get("timeline_authority"), dict) else {}
+            entry = {
+                "task_id": row["id"], "run_id": row["run_id"], "status": row["status"],
+                "capability_id": row["capability"], "stage": stage, "admission_key": base,
+                "clip": inputs.get("clip"), "quality": inputs.get("quality") or "full",
+                "timeline_id": authority.get("timeline_id"), "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+            if timeline_id is not None and entry["timeline_id"] != timeline_id:
+                continue
+            if clip is not None and entry["clip"] != clip:
+                continue
+            if quality is not None and entry["quality"] != quality:
+                continue
+            if states is not None and entry["status"] not in states:
+                continue
+            found.append(entry)
+        return found
 
     def _task_page(self, task_ids):
         """Load one task page with shared specs and latest task events in bulk."""

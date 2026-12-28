@@ -20,6 +20,12 @@ from .store import (
     _normalize_execution_target,
     _normalize_execution_request,
     public_task_spec,
+    ELEMENT_PREVIEW_KEY_PREFIX,
+    ELEMENT_PREVIEW_LIVE_STATES,
+    ELEMENT_PREVIEW_QUALITY,
+    element_preview_admission_key,
+    element_preview_key_parts,
+    element_preview_render_identity,
     command_result,
     expired_command_result,
     IDEMPOTENCY_RESULT_MARKER,
@@ -51,7 +57,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
-from .errors import RuntimeErrorBase, AuthorizationError, ForbiddenError, ConflictError, HeadBusyError, NotFoundError, ValidationError, LeaseError, InvalidRequestError, RealmAdmissionError, RetiredRouteError
+from .errors import RuntimeErrorBase, AuthorizationError, ForbiddenError, ConflictError, HeadBusyError, CapabilityUnavailableError, NotFoundError, ValidationError, LeaseError, InvalidRequestError, RealmAdmissionError, RetiredRouteError
 from .errors import VerificationReceiptMissingError, CandidateNotVerifiedError, VerificationDigestMismatchError
 from .contract_metadata import PROTOCOL, SCHEMA_DIGEST
 from .dirfd import close_pinned as _close_pinned, mkdir_chain_at as _mkdir_chain_at, open_directory_chain as _open_directory_chain, pin_directory as _pin_directory, write_bytes_at as _write_bytes_at
@@ -669,6 +675,11 @@ def _project_element_snapshot_bytes(data, project_id, entry):
         corrupt()
 
 
+CLIP_CHECK_CAPABILITY = "rendering.clip_check"
+CLIP_COPY_CAPABILITY = "rendering.clip_copy"
+CLIP_CAPABILITIES = frozenset({CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY})
+
+
 class RuntimeService:
     """Neutral application service composed by the daemon or an isolated test."""
 
@@ -712,6 +723,8 @@ class RuntimeService:
         self._admission_failure = None
         self._readiness_callback = None
         self._timeline_commit_provider = None
+        self._clip_host = None
+        self._element_preview_host = None
         self._v33_provider_registered = False
         self._timeline_commit_started = False
         self._timeline_commit_store = None
@@ -3532,6 +3545,7 @@ class RuntimeService:
                 if _is_history_failure(outcome):
                     failure.__dict__["_diagnostic_reason"] = "provider_history_guard"
                 raise failure
+            self._schedule_element_previews(project_id, timeline_id, outcome)
             return outcome
         except CommitRejected as exc:
             from .timeline_commit_execution import (
@@ -3590,6 +3604,200 @@ class RuntimeService:
                 idempotency_key=idempotency_key,
             )
             raise CommitUnavailable() from exc
+
+    # --- installed clip host and automatic element previews (Plan 125 EA-2g) ---
+    def register_clip_hosts(self, *, clip=None, preview=None):
+        """Install the trusted clip host the door dispatches through.
+
+        ``clip`` advances an explicit browser request; ``preview`` advances the
+        automatic preview Runtime schedules itself. Both are the installed
+        Astrid SDK under its explicit profile, so a neutral Runtime installs
+        neither and schedules no preview work of its own.
+        """
+        for name, host in (("clip", clip), ("preview", preview)):
+            if host is not None and not callable(host):
+                raise ValidationError(f"{name} clip host must be callable")
+        self._clip_host = clip
+        self._element_preview_host = preview
+        return self
+
+    def _clip_stage_port(self, authority):
+        """The frozen task/media port one trusted clip host advances through.
+
+        Runtime renders nothing here: each host stage is ordinary Runtime task
+        admission, so identity, dedup, cancel and settlement stay in one place.
+        """
+        def show(task_id):
+            return self._task_resource(self.task(task_id))
+
+        def listing(project, **kwargs):
+            page = self.list_project_tasks(project, **kwargs)
+            return page["items"], page.get("next_cursor")
+
+        client = SimpleNamespace(
+            tasks=SimpleNamespace(show=show, list=listing, list_managed_outputs=self.managed_outputs),
+            media=SimpleNamespace(read_bytes=lambda digest: self.object(digest)[1]),
+        )
+        receipt = {"value": None}
+
+        def submit(capability, inputs, stage_key):
+            if capability not in CLIP_CAPABILITIES:
+                raise ValidationError("clip provider selected an unsupported capability")
+            registered = self.store.conn.execute(
+                "SELECT definition_digest FROM capabilities WHERE id=?", (capability,),
+            ).fetchone()
+            if registered is None:
+                raise CapabilityUnavailableError("clip renderer host is unavailable")
+            admitted = self.create_task({
+                "project": authority["project_id"], "capability_id": capability,
+                "capability_digest": registered["definition_digest"],
+                "input_object_ids": authority["input_object_ids"],
+                "idempotency_key": stage_key, "spec": {"inputs": inputs},
+            }, enforce_readiness=True)
+            receipt["value"] = self.committed_receipt("task.create", authority["project_id"], stage_key,
+                                                      project_id=authority["project_id"])
+            return self._task_resource(admitted)
+
+        return client, submit, receipt
+
+    def advance_clip_render(self, *, project_id, revision_id, clip, quality="full",
+                            idempotency_key, lookup_only=False):
+        """Freeze the saved selector, then advance one trusted clip host step.
+
+        The product door and the automatic preview scheduler share this path.
+        The freeze keeps the saved revision the current head across the task
+        admissions the host makes; no render runs inside a commit transaction.
+        """
+        host = self._clip_host
+        if host is None:
+            raise CapabilityUnavailableError("clip rendering requires the installed Astrid host profile")
+        with self.store._mutex, self.store._transaction():
+            self._assert_mutation_admitted()
+            snapshot, authority = self.store.freeze_clip_render_request(
+                {"project": project_id, "revision": revision_id, "clip": clip, "quality": quality})
+            client, submit, receipt = self._clip_stage_port(authority)
+            result = host(client=client, snapshot=snapshot, authority=authority, clip=clip,
+                          submit=submit, idempotency_key=idempotency_key,
+                          lookup_only=lookup_only, quality=quality)
+        return result, receipt["value"]
+
+    @staticmethod
+    def _element_preview_targets(payload):
+        """The renderer-owned element clips one parent revision draws, with identity.
+
+        A native media clip and a browser-drawn live scene carry no elementRef,
+        so nothing schedules a renderer for work that has no adapter. An
+        unrelated edit leaves every other clip's identity unchanged.
+        """
+        config = payload.get("config") if isinstance(payload, dict) else None
+        if not isinstance(config, dict):
+            return []
+        context = {key: value for key, value in config.items() if key != "clips"}
+        context["registry"] = payload.get("registry") or {}
+        targets = []
+        for clip in payload.get("clips") or []:
+            if not isinstance(clip, dict):
+                continue
+            clip_id = clip.get("id")
+            ref = clip.get("elementRef")
+            if not isinstance(clip_id, str) or not clip_id.strip() or not isinstance(ref, Mapping):
+                continue
+            owner = ref.get("packId")
+            if not isinstance(owner, str) or not owner.strip():
+                continue
+            identity = element_preview_render_identity(
+                clip=clip, context=context, quality=ELEMENT_PREVIEW_QUALITY)
+            targets.append((clip_id, element_preview_admission_key(identity)))
+        return targets
+
+    def _retire_superseded_previews(self, project_id, *, timeline_id, clip, admission_key):
+        """Cancel this Runtime's own superseded pending or running preview work.
+
+        Only preview admissions Runtime itself wrote for this clip and quality
+        are candidates, so a manual clip render, a lookup and a film export are
+        never cancelled by an edit.
+        """
+        retired = []
+        for row in self.store.element_preview_admissions(
+                project_id, timeline_id=timeline_id, clip=clip, quality=ELEMENT_PREVIEW_QUALITY,
+                states=ELEMENT_PREVIEW_LIVE_STATES):
+            if row["admission_key"] == admission_key:
+                continue
+            self.cancel_task_canonical(row["task_id"], idempotency_key="preview-retire-" + row["task_id"])
+            retired.append(row["task_id"])
+        return retired
+
+    def _advance_element_preview(self, *, project_id, timeline_id, revision_id, clip, admission_key):
+        """One current preview for this clip: retire what it supersedes, then admit."""
+        host = self._element_preview_host
+        if host is None:
+            raise CapabilityUnavailableError("element previews require the installed Astrid clip host")
+        self._retire_superseded_previews(project_id, timeline_id=timeline_id, clip=clip,
+                                         admission_key=admission_key)
+        with self.store._mutex, self.store._transaction():
+            self._assert_mutation_admitted()
+            snapshot, authority = self.store.freeze_clip_render_request(
+                {"project": project_id, "revision": revision_id, "clip": clip,
+                 "quality": ELEMENT_PREVIEW_QUALITY})
+            client, submit, receipt = self._clip_stage_port(authority)
+            result = host(client=client, snapshot=snapshot, authority=authority, clip=clip,
+                          quality=ELEMENT_PREVIEW_QUALITY, admission_key=admission_key, submit=submit)
+        return result, receipt["value"]
+
+    def _schedule_element_previews(self, project_id, timeline_id, outcome):
+        """Schedule one local preview per affected clip after an accepted commit.
+
+        Only an accepted or merged coordinator outcome reaches here, so a
+        refused or rolled-back commit never enqueues work. A host refusal is a
+        scheduling outcome, never a commit failure: the commit already settled.
+        """
+        data = outcome.get("data") if isinstance(outcome, dict) else None
+        if not isinstance(data, dict) or data.get("status") not in {"accepted", "merged", "rebased"}:
+            return []
+        document = data.get("canonical_document")
+        revision = document.get("parent_revision") if isinstance(document, dict) else None
+        payload = revision.get("payload") if isinstance(revision, dict) else None
+        revision_id = revision.get("revision_id") if isinstance(revision, dict) else None
+        if not isinstance(revision_id, str) or not isinstance(payload, dict):
+            return []
+        scheduled = []
+        for clip, admission_key in self._element_preview_targets(payload):
+            try:
+                scheduled.append(self._advance_element_preview(
+                    project_id=project_id, timeline_id=timeline_id, revision_id=revision_id,
+                    clip=clip, admission_key=admission_key))
+            except RuntimeErrorBase:
+                continue
+        return scheduled
+
+    def _advance_preview_after_settlement(self, task, *, project_id):
+        """Keep Runtime's own preview work moving without a browser poll.
+
+        A settled preview check admits its copy through the same fenced path.
+        A superseded or refused one admits nothing and never disturbs the
+        settlement that just committed.
+        """
+        if self._element_preview_host is None or task["capability"] != CLIP_CHECK_CAPABILITY:
+            return None
+        run = self.store.conn.execute(
+            "SELECT idempotency_key FROM runs WHERE id=?", (task["run_id"],)).fetchone()
+        parts = element_preview_key_parts(run["idempotency_key"] if run else None)
+        if parts is None or parts[1] != "check":
+            return None
+        spec = self.store._spec(task)
+        inner = spec.get("spec") if isinstance(spec.get("spec"), Mapping) else {}
+        inputs = inner.get("inputs") if isinstance(inner.get("inputs"), Mapping) else {}
+        authority = inputs.get("timeline_authority") if isinstance(inputs.get("timeline_authority"), Mapping) else {}
+        clip = inputs.get("clip")
+        timeline_id = authority.get("timeline_id")
+        if not isinstance(clip, str) or not isinstance(timeline_id, str) or not timeline_id:
+            return None
+        try:
+            return self._advance_element_preview(
+                project_id=project_id, timeline_id=timeline_id,
+                revision_id=authority.get("parent_revision_id"), clip=clip, admission_key=parts[0])
+        except RuntimeErrorBase:
+            return None
 
     def _ensure_timeline_commit_baseline(self, commits, project_id, timeline_id, authorize):
         with self.store._mutex:
@@ -9918,6 +10126,7 @@ class RuntimeService:
                     verification_receipt=receipt_writer,
                 )
                 staged["committed"] = True
+                self._advance_preview_after_settlement(task, project_id=project_id)
                 return recorded
             finally:
                 self._discard_staged_outputs(staged)

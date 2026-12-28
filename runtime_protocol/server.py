@@ -13,7 +13,6 @@ import threading
 import time
 import traceback
 import uuid
-from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -571,6 +570,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         if body.get("project_id") != project_id or body.get("timeline_id") != timeline_id:
             raise ConflictError("commit project/timeline identity does not match the route")
         key = self._commit_idempotency_key()
+        # An accepted commit schedules its own local previews through the
+        # installed clip host; a neutral Runtime installs none and schedules
+        # nothing. This neither runs a render nor holds a commit transaction.
+        self._install_clip_hosts()
         commit = getattr(self.runtime, "commit_timeline", None)
         if not callable(commit):
             from .timeline_commit_execution import (
@@ -883,6 +886,22 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         # remains 202 and its body is relayed without a route-added field.
         return self._send(202, result)
 
+    def _install_clip_hosts(self):
+        """Install the installed Astrid clip host under its explicit profile.
+
+        The door and the automatic preview scheduler then share one frozen
+        admission path. Neutral Runtime never imports Agent code, so it
+        advances no clip request and schedules no automatic preview.
+        """
+        daemon = getattr(self.server, "daemon_runtime", None)
+        if getattr(daemon, "authoring_profile", None) != "astrid":
+            return False
+        runtime = self.runtime
+        if runtime._clip_host is None or runtime._element_preview_host is None:
+            from astrid.sdk.invocation import invoke_host_clip_preview, invoke_host_clip_render
+            runtime.register_clip_hosts(clip=invoke_host_clip_render, preview=invoke_host_clip_preview)
+        return True
+
     def _clip_render(self, *, lookup_only=False):
         """One bounded step of the installed SDK's clip request orchestration."""
         if urlsplit(self.path).query:
@@ -891,61 +910,21 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             self._identity(scope)
         body = self._project_mutation_body()
         key = self._idempotency_key()
-        daemon = getattr(self.server, "daemon_runtime", None)
-        if getattr(daemon, "authoring_profile", None) != "astrid":
+        if not self._install_clip_hosts():
             raise CapabilityUnavailableError("clip rendering requires the installed Astrid host profile")
         # Like the selected authoring provider, this fixed import is confined
         # to the explicit Astrid profile. Neutral Runtime never imports Agent.
-        from astrid.sdk.invocation import invoke_host_clip_render
         from astrid.sdk.exceptions import AstridSDKError
 
-        runtime = self.runtime
-        with runtime.store._mutex, runtime.store._transaction():
-            runtime._assert_mutation_admitted()
-            snapshot, authority = runtime.store.freeze_clip_render_request(body)
-
-            def show(task_id):
-                return runtime._task_resource(runtime.task(task_id))
-
-            def listing(project, **kwargs):
-                page = runtime.list_project_tasks(project, **kwargs)
-                return page["items"], page.get("next_cursor")
-
-            client = SimpleNamespace(
-                tasks=SimpleNamespace(show=show, list=listing, list_managed_outputs=runtime.managed_outputs),
-                media=SimpleNamespace(read_bytes=lambda digest: runtime.object(digest)[1]),
+        stage_key = ("clip-lookup-" if lookup_only else "clip-render-") + hashlib.sha256(key.encode()).hexdigest()
+        try:
+            result, receipt = self.runtime.advance_clip_render(
+                project_id=body["project"], revision_id=body["revision"], clip=body["clip"],
+                quality=body.get("quality", "full"), idempotency_key=stage_key, lookup_only=lookup_only,
             )
-            receipt = None
-
-            def submit(capability, inputs, stage_key):
-                nonlocal receipt
-                if capability not in {"rendering.clip_check", "rendering.clip_copy"}:
-                    raise ValidationError("clip provider selected an unsupported capability")
-                registered = runtime.store.conn.execute(
-                    "SELECT definition_digest FROM capabilities WHERE id=?", (capability,),
-                ).fetchone()
-                if registered is None:
-                    raise CapabilityUnavailableError("clip renderer host is unavailable")
-                admitted = runtime.create_task({
-                    "project": authority["project_id"], "capability_id": capability,
-                    "capability_digest": registered["definition_digest"],
-                    "input_object_ids": authority["input_object_ids"],
-                    "idempotency_key": stage_key, "spec": {"inputs": inputs},
-                }, enforce_readiness=True)
-                receipt = runtime.committed_receipt("task.create", authority["project_id"], stage_key,
-                                                    project_id=authority["project_id"])
-                return runtime._task_resource(admitted)
-
-            stage_key = ("clip-lookup-" if lookup_only else "clip-render-") + hashlib.sha256(key.encode()).hexdigest()
-            try:
-                result = invoke_host_clip_render(
-                    client, snapshot=snapshot, authority=authority, clip=body["clip"], submit=submit,
-                    idempotency_key=stage_key, lookup_only=lookup_only,
-                    **({"quality": body["quality"]} if "quality" in body else {}),
-                )
-            except AstridSDKError as exc:
-                raise ValidationError(str(exc)) from exc
-            return self._send(200, {"data": result, "receipt": receipt})
+        except AstridSDKError as exc:
+            raise ValidationError(str(exc)) from exc
+        return self._send(200, {"data": result, "receipt": receipt})
 
     def _route(self):
         path = [unquote(x) for x in urlsplit(self.path).path.split("/") if x]

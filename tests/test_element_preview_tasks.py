@@ -1,0 +1,507 @@
+"""EA-2g: an accepted edit schedules one local preview per element clip.
+
+The host half of the seam is a CPU stand-in: it prepares and admits ordinary
+Runtime tasks exactly as the installed SDK's preview entry does, and it renders
+nothing. What is under test here is Runtime's own half — when a preview is
+scheduled, which clips are skipped, which superseded work is cancelled, and how
+a replay, a restart or a refused host placement behaves.
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import hashlib
+import json
+
+import pytest
+
+from runtime_protocol.errors import LeaseError, RuntimeErrorBase, ValidationError
+from runtime_protocol.service import (
+    CLIP_CHECK_CAPABILITY,
+    CLIP_COPY_CAPABILITY,
+    RuntimeService,
+)
+from runtime_protocol.store import (
+    ELEMENT_PREVIEW_KEY_PREFIX,
+    ELEMENT_PREVIEW_QUALITY,
+    RealmStore,
+    element_preview_admission_key,
+    element_preview_render_identity,
+)
+from runtime_protocol.timeline_commit_port import digest, route_path
+from runtime_protocol.util import canonical_json
+from test_canonical_render_admission import _set_package as scene_set_package
+from test_timeline_commit_port import PreparedProvider
+
+
+def _digest(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _element_clip(clip_id, *, size=1, at=0):
+    return {
+        "id": clip_id, "clipType": "haus.astrid.element", "at": at, "from": 0, "to": 5,
+        "speed": 1, "track": "visual",
+        "elementRef": {"packId": "py_fixture", "kind": "effect", "id": "py-square",
+                       "params": {"size": size}},
+    }
+
+
+def _browser_clip(clip_id, *, at=10):
+    """A browser-drawn clip: no renderer adapter, so nothing is scheduled."""
+    return {"id": clip_id, "clipType": "haus.astrid.computed", "at": at, "from": 0, "to": 3,
+            "speed": 1, "track": "visual", "app": {"opaque": True}}
+
+
+class PreviewHostStandIn:
+    """CPU stand-in for ``astrid.sdk.invocation.invoke_host_clip_preview``.
+
+    It admits the preview check through the Runtime's authenticated task path
+    and, once that check has settled, admits the copy for the identity the
+    check produced — the same two stages the installed host drives.
+    """
+
+    def __init__(self):
+        self.calls = []
+        self.refusal = None
+
+    def __call__(self, *, client, snapshot, authority, clip, quality, admission_key, submit):
+        self.calls.append({"clip": clip, "quality": quality, "admission_key": admission_key})
+        if self.refusal is not None:
+            raise self.refusal
+        assert quality == ELEMENT_PREVIEW_QUALITY
+        inputs = {
+            "clip": clip, "quality": quality, "renderer_pack": "py_fixture",
+            "renderer_pack_digest": _digest(b"py_fixture"),
+            "timeline_authority": copy.deepcopy(dict(authority)),
+            "timeline_snapshot": {"config": copy.deepcopy(snapshot["config"]),
+                                  "registry": copy.deepcopy(snapshot["registry"])},
+        }
+        check = submit(CLIP_CHECK_CAPABILITY, inputs, admission_key + ":check")
+        # An exact retry replays its original admission, so the settled check is
+        # read back from the task rather than inferred from that stale reply.
+        settled = client.tasks.show(check["task_id"])
+        if settled["state"] not in {"completed", "succeeded"}:
+            return {"phase": "check", "task": check, "copy": None, "clip": clip}
+        identity = _checked_identity(client, settled)
+        rendered = submit(CLIP_COPY_CAPABILITY, {**inputs, "expected_identity": identity},
+                          admission_key + ":copy")
+        return {"phase": "copy", "task": rendered, "copy": None, "clip": clip}
+
+
+def _checked_identity(client, settled):
+    """The identity the settled preview check reported for those frozen bytes."""
+    for row in (settled.get("result") or {}).get("outputs") or []:
+        if row.get("output_port") == "clip_identity":
+            return json.loads(client.media.read_bytes(row["digest"]).decode("utf-8"))["identity"]
+    raise AssertionError("the preview check reported no identity")
+
+
+class PreviewWorld:
+    def __init__(self, tmp_path):
+        self.root = tmp_path / "realm"
+        RealmStore.initialize(self.root).close()
+        self.service = RuntimeService(self.root)
+        self.clips = [_element_clip("scene-a"), _element_clip("scene-b"), _browser_clip("computed-a")]
+        self.host = PreviewHostStandIn()
+        self.service.register_clip_hosts(preview=self.host)
+        # The baseline publication needs a provider, so the project's timeline
+        # is created after one is registered — an empty scene schedules nothing.
+        self.provider = PreparedProvider(action=lambda context, port: self.accept(context, port))
+        self.service.register_timeline_commit_provider(self.provider)
+        self.project = self.service.create_project(
+            {"slug": "previews", "name": "Previews"}, idempotency_key="project")["id"]
+        self.service.create_timeline(self.project, "main", idempotency_key="timeline")
+        for capability in (CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY):
+            self.service.register_capability(
+                {"capability_id": capability, "definition_digest": _digest(capability.encode())})
+        self.service.register_executor(
+            {"executor_id": "local-worker",
+             "capabilities": [CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY]},
+            idempotency_key="local-worker")
+        self.scene = self._scene_fixture()
+
+    def _scene_fixture(self):
+        """Real scene package bytes, so the browser-drawn clips stay valid."""
+        html = "<!doctype html><html><body>immutable scene</body></html>"
+        entry = self.service.ingest(self.project, html.encode(), media_type="text/html",
+                                    original_name="scene.html", idempotency_key="entry")["data"]
+        audio = self.service.ingest(self.project, b"ordinary-audio", media_type="audio/wav",
+                                    idempotency_key="audio")["data"]
+        package_body = {
+            "manifest": {"formatVersion": 1, "entry": "scene.html", "duration": 100, "authoredFps": 30},
+            "entry": {"object_id": entry["object_id"], "digest": entry["digest"],
+                      "media_type": "text/html", "size": len(html.encode()), "filename": "scene.html"},
+            "assets": [],
+        }
+        fixture = {"service": self.service, "project": self.project, "html": html,
+                   "entry": entry, "audio": audio, "package_body": package_body}
+        scene_set_package(fixture, package_body)
+        return fixture
+
+    def _live_clip(self, clip_id, *, at, from_, to, speed=1, opaque=None):
+        app = {"liveScene": copy.deepcopy(self.scene["envelope"])}
+        if opaque is not None:
+            app["opaque"] = opaque
+        return {"id": clip_id, "clipType": "haus.astrid.liveScene", "at": at, "from": from_,
+                "to": to, "speed": speed, "track": "visual", "app": app}
+
+    def composition(self):
+        """The accepted parent composition: browser-drawn clips plus the element clips."""
+        return {
+            "config": {"tracks": [{"id": "visual", "kind": "visual"}, {"id": "audio", "kind": "audio"}],
+                       "effects": [], "app": {"sentinel": "canonical"}},
+            "registry": {"assets": {}},
+            "clips": [self._live_clip("scene-a", at=0, from_=55, to=65, speed=2, opaque={"keep": True}),
+                      self._live_clip("scene-b", at=5, from_=65, to=75),
+                      *copy.deepcopy(self.clips)],
+            "occurrences": [],
+        }
+
+    def accept(self, context, port):
+        payload = self.composition()
+        head = port.head()
+        document = port.revision_closure(head["revision_id"])
+        before = copy.deepcopy(document["parent_revision"]["payload"])
+        document["parent_revision"] = {
+            "revision_id": "revision-" + str(context["idempotency_key"]), "payload": payload,
+            "content_digest": digest(payload),
+        }
+        document["dependency_manifest"] = {"shots": [], "internal_timelines": [], "documents": [],
+                                           "media": []}
+        command = copy.deepcopy(context["request"]["commands"][0])
+        record = {
+            "ordinal": 0, "command": command,
+            "writes": [{"ref": "parent", "path": [key],
+                        "before": {"state": "present", "value": before[key]} if key in before else {"state": "absent"},
+                        "after": {"state": "present", "value": value}}
+                       for key, value in payload.items()],
+            "reads": [], "selections": [], "bindings": [], "created": [], "dependencies": [],
+            "derived_writes": [],
+        }
+        candidate = {
+            "expected_head": head, "canonical_document": document, "document_digest": digest(document),
+            "records": {"schema_version": 1, "commands": [record], "undo_of": [], "restored_from": None},
+            "id_map": {}, "semantic_events": [], "provider_version": "preview-fixture",
+            "compiler_version": "preview-fixture",
+        }
+        return port.accept(candidate)
+
+    def request(self):
+        head = self.service.get_project_timeline(self.project, "main")
+        return {
+            "api_version": 1, "project_id": self.project, "timeline_id": "main",
+            "base_revision_id": head["head_revision_id"],
+            "base_publication_id": head["head_publication_id"],
+            "commands": [{"schema_version": 1, "op": "clip.move", "version": "1",
+                          "select": "parent/clip:scene-a", "args": {"on": 1.0}}],
+        }
+
+    def commit(self, key="edit-1", body=None):
+        body = copy.deepcopy(body) if body is not None else self.request()
+        self.sent = (key, body)
+        return self.service.commit_timeline(
+            self.project, "main", body, idempotency_key=key, publisher="editor",
+            invocation_path=route_path(self.project, "main"), authorize=lambda: None)
+
+    def replay(self):
+        """Resend the exact request that was last accepted."""
+        key, body = self.sent
+        return self.commit(key, body)
+
+    def previews(self, **filters):
+        return self.service.store.element_preview_admissions(self.project, **filters)
+
+    def task_count(self):
+        return self.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+
+
+@pytest.fixture
+def world(tmp_path):
+    fixture = PreviewWorld(tmp_path)
+    try:
+        yield fixture
+    finally:
+        fixture.service.close()
+
+
+def _output(port, data, filename, media_type, ordinal=0):
+    return {"name": port, "output_port": port, "filename": filename, "kind": "object",
+            "digest": _digest(data), "media_type": media_type, "size": len(data),
+            "data_base64": base64.b64encode(data).decode("ascii"),
+            "role": "result", "durability": "durable", "ordinal": ordinal}
+
+
+def _identity_output(marker):
+    return [_output("clip_identity",
+                    canonical_json({"identity": marker, "quality": "preview"}).encode(),
+                    "identity.json", "application/json")]
+
+
+def _copy_outputs(marker):
+    return [_output("clip_copy", (marker + "-video").encode(), "clip.webm", "video/webm"),
+            _output("contact_sheet", (marker + "-sheet").encode(), "contact-sheet.png",
+                    "image/png", 1)]
+
+
+def _claim(service, capability, *, worker="local-worker"):
+    claim = service.claim_next({"executor_id": worker, "capability_ids": [capability],
+                                "runtime_epoch": service.health()["runtime_epoch"]})
+    assert claim is not None and claim.get("attempt_id"), claim
+    return claim
+
+
+def _settle(service, attempt, outputs, *, key):
+    return service.settle_attempt(
+        attempt["attempt_id"],
+        {**{field: attempt[field] for field in ("lease_id", "fence", "runtime_epoch")},
+         "outputs": outputs},
+        idempotency_key=key)
+
+
+def _with_clip(world, replacement):
+    world.clips = [replacement, *[clip for clip in world.clips if clip["id"] != replacement["id"]]]
+
+
+def test_accepted_edit_schedules_one_preview_for_each_renderer_owned_clip(world):
+    outcome = world.commit("edit-1")
+    assert outcome["data"]["status"] == "accepted"
+    previews = world.previews()
+    assert {row["clip"] for row in previews} == {"scene-a", "scene-b"}
+    assert {row["stage"] for row in previews} == {"check"}
+    assert {row["quality"] for row in previews} == {"preview"}
+    assert {row["capability_id"] for row in previews} == {CLIP_CHECK_CAPABILITY}
+    assert {row["timeline_id"] for row in previews} == {"main"}
+    assert all(row["admission_key"].startswith(ELEMENT_PREVIEW_KEY_PREFIX) for row in previews)
+    assert all(row["status"] == "queued" for row in previews)
+    # A native media clip and a browser-drawn clip never reach a renderer.
+    assert world.task_count() == 2
+
+
+def test_admission_key_is_the_identity_of_the_frozen_clip_and_quality(world):
+    world.commit("edit-1")
+    head = world.service.get_project_timeline(world.project, "main")
+    row = world.service.store.conn.execute(
+        "SELECT * FROM parent_composition_revisions WHERE id=? AND project_id=?",
+        (head["head_revision_id"], world.project),
+    ).fetchone()
+    payload = json.loads(row["payload_json"])
+    context = {key: value for key, value in payload["config"].items() if key != "clips"}
+    context["registry"] = payload["registry"]
+    expected = {
+        element_preview_admission_key(element_preview_render_identity(
+            clip=clip, context=context, quality=ELEMENT_PREVIEW_QUALITY))
+        for clip in payload["clips"]
+        if isinstance(clip.get("elementRef"), dict) and clip["elementRef"].get("packId")
+    }
+    assert expected
+    assert {row["admission_key"] for row in world.previews()} == expected
+
+
+def test_replay_of_the_same_commit_admits_no_new_preview(world):
+    world.commit("edit-1")
+    admitted = {row["task_id"] for row in world.previews()}
+    assert len(admitted) == 2
+    world.replay()
+    assert {row["task_id"] for row in world.previews()} == admitted
+    assert world.task_count() == 2
+
+
+def test_unrelated_edit_leaves_an_unchanged_clip_preview_alone(world):
+    world.commit("edit-1")
+    admitted = {row["admission_key"]: row["task_id"] for row in world.previews()}
+    world.clips = [*world.clips,
+                   {"id": "sound", "clipType": "media", "at": 1, "from": 0, "to": 4,
+                    "track": "audio", "asset": "beep"}]
+    world.commit("edit-2")
+    assert {row["admission_key"]: row["task_id"] for row in world.previews()} == admitted
+    assert world.task_count() == 2
+
+
+def test_native_only_edit_admits_no_preview(world):
+    world.clips = [_browser_clip("computed-a")]
+    assert world.commit("edit-native")["data"]["status"] == "accepted"
+    assert world.previews() == []
+    assert world.task_count() == 0
+
+
+def test_second_relevant_edit_cancels_the_queued_preview_it_supersedes(world):
+    world.commit("edit-1")
+    first = {row["clip"]: row for row in world.previews()}
+    _with_clip(world, _element_clip("scene-a", size=2))
+    world.commit("edit-2")
+    after = {row["clip"]: row for row in world.previews()}
+    assert after["scene-b"]["task_id"] == first["scene-b"]["task_id"]
+    assert after["scene-b"]["status"] == "queued"
+    superseded = [row for row in world.previews()
+                  if row["clip"] == "scene-a" and row["admission_key"] == first["scene-a"]["admission_key"]]
+    assert [row["status"] for row in superseded] == ["cancelled"]
+    current = [row for row in world.previews()
+               if row["clip"] == "scene-a" and row["status"] == "queued"]
+    assert len(current) == 1
+    assert current[0]["admission_key"] != first["scene-a"]["admission_key"]
+
+
+def test_settled_check_admits_the_copy_without_a_browser_poll(world):
+    world.commit("edit-1")
+    check = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    marker = "a" * 64
+    _settle(world.service, check, _identity_output(marker), key="settle-check")
+    previews = {(row["clip"], row["stage"]): row for row in world.previews()}
+    assert previews[("scene-a", "check")]["status"] == "completed"
+    assert previews[("scene-a", "copy")]["status"] == "queued"
+    task = world.service.store.conn.execute(
+        "SELECT * FROM tasks WHERE id=?", (previews[("scene-a", "copy")]["task_id"],)).fetchone()
+    spec = world.service.store._spec(task)
+    assert spec["spec"]["inputs"]["expected_identity"] == marker
+    assert spec["spec"]["inputs"]["quality"] == ELEMENT_PREVIEW_QUALITY
+    assert world.task_count() == 3
+
+
+def test_second_relevant_edit_cancels_the_claimed_preview_copy(world):
+    world.commit("edit-1")
+    check = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    _settle(world.service, check, _identity_output("b" * 64), key="settle-check")
+    copy_row = next(row for row in world.previews() if row["stage"] == "copy")
+    running = _claim(world.service, CLIP_COPY_CAPABILITY)
+    assert running["task_id"] == copy_row["task_id"]
+    _with_clip(world, _element_clip("scene-a", size=3))
+    world.commit("edit-2")
+    states = {row["task_id"]: row["status"] for row in world.previews()}
+    assert states[copy_row["task_id"]] in {"cancel_requested", "cancelled"}
+    assert states[check["task_id"]] == "completed"
+    assert [row for row in world.previews()
+            if row["clip"] == "scene-a" and row["stage"] == "check" and row["status"] == "queued"]
+
+
+def test_late_result_of_a_superseded_preview_cannot_settle(world):
+    world.commit("edit-1")
+    check = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    _settle(world.service, check, _identity_output("c" * 64), key="settle-check")
+    copy_row = next(row for row in world.previews() if row["stage"] == "copy")
+    late = _claim(world.service, CLIP_COPY_CAPABILITY)
+    _with_clip(world, _element_clip("scene-a", size=4))
+    world.commit("edit-2")
+    with pytest.raises(LeaseError):
+        _settle(world.service, late, _copy_outputs("late"), key="late-settle")
+    # The superseded preview produced nothing, and the current one is queued.
+    assert world.service.store.conn.execute(
+        "SELECT COUNT(*) FROM managed_output_associations WHERE task_id=?", (copy_row["task_id"],)).fetchone()[0] == 0
+    assert [row for row in world.previews()
+            if row["clip"] == "scene-a" and row["stage"] == "check" and row["status"] == "queued"]
+
+
+def test_failed_preview_keeps_the_earlier_successful_copy(world):
+    world.commit("edit-1")
+    check = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    _settle(world.service, check, _identity_output("d" * 64), key="settle-check")
+    first_copy = next(row for row in world.previews() if row["stage"] == "copy")
+    first = _claim(world.service, CLIP_COPY_CAPABILITY)
+    _settle(world.service, first, _copy_outputs("first"), key="settle-first")
+    published = world.service.store.conn.execute(
+        "SELECT COUNT(*) FROM managed_output_associations WHERE task_id=?", (first_copy["task_id"],)).fetchone()[0]
+    assert published >= 2
+    # A relevant edit redraws the clip; that later preview fails.
+    _with_clip(world, _element_clip("scene-a", size=5))
+    world.commit("edit-2")
+    later_check = [row for row in world.previews()
+                   if row["clip"] == "scene-a" and row["stage"] == "check" and row["status"] == "queued"]
+    assert later_check
+    # Settle whatever preview checks are outstanding until the redraw is admitted.
+    for _ in range(4):
+        if any(row["clip"] == "scene-a" and row["stage"] == "copy" and row["status"] == "queued"
+               for row in world.previews()):
+            break
+        pending = _claim(world.service, CLIP_CHECK_CAPABILITY)
+        _settle(world.service, pending, _identity_output("e" * 64),
+                key="settle-check-" + pending["attempt_id"])
+    later_copy = next(row for row in world.previews()
+                      if row["clip"] == "scene-a" and row["stage"] == "copy" and row["status"] == "queued")
+    failing = _claim(world.service, CLIP_COPY_CAPABILITY)
+    assert failing["task_id"] == later_copy["task_id"]
+    world.service.fail_attempt(failing["attempt_id"], {
+        **{field: failing[field] for field in ("lease_id", "fence", "runtime_epoch")},
+        "error": {"code": "executor_failed", "message": "cpu stand-in failure"}},
+        idempotency_key="fail-later-copy")
+    # The earlier good copy is untouched and the failed one published nothing.
+    assert world.service.store.conn.execute(
+        "SELECT COUNT(*) FROM managed_output_associations WHERE task_id=?", (first_copy["task_id"],)).fetchone()[0] == published
+    assert world.service.store.conn.execute(
+        "SELECT COUNT(*) FROM managed_output_associations WHERE task_id=?", (later_copy["task_id"],)).fetchone()[0] == 0
+
+
+def test_restart_replays_the_same_preview_admissions(world):
+    world.commit("edit-1")
+    admitted = {row["admission_key"]: row["task_id"] for row in world.previews()}
+    assert len(admitted) == 2
+    world.service.close()
+    restarted = RuntimeService(world.root)
+    world.service = restarted
+    restarted.register_clip_hosts(preview=world.host)
+    restarted.register_timeline_commit_provider(PreparedProvider(action=world.accept))
+    world.replay()
+    assert {row["admission_key"]: row["task_id"]
+            for row in restarted.store.element_preview_admissions(world.project)} == admitted
+    assert restarted.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 2
+
+
+def test_a_manual_clip_render_and_a_film_export_are_never_cancelled(world):
+    world.commit("edit-1")
+    manual = world.service.create_task({
+        "project": world.project, "capability_id": CLIP_COPY_CAPABILITY,
+        "capability_digest": _digest(CLIP_COPY_CAPABILITY.encode()), "input_object_ids": [],
+        "idempotency_key": "clip-render-" + "f" * 64,
+        "spec": {"inputs": {"clip": "scene-a", "quality": "preview"}},
+    }, enforce_readiness=True)
+    export = world.service.create_task({
+        "project": world.project, "capability_id": "rendering.render",
+        "capability_digest": _digest(b"rendering.render"), "input_object_ids": [],
+        "idempotency_key": "film-export-" + "e" * 64, "spec": {"inputs": {"quality": "full"}},
+    })
+    manual_id, export_id = manual["task"]["id"], export["task"]["id"]
+    # Neither is a preview admission: only the keys Runtime wrote are.
+    assert {row["task_id"] for row in world.previews()}.isdisjoint({manual_id, export_id})
+    _with_clip(world, _element_clip("scene-a", size=6))
+    world.commit("edit-2")
+    states = {row["id"]: row["status"]
+              for row in world.service.store.conn.execute("SELECT id, status FROM tasks")}
+    assert states[manual_id] == "queued"
+    assert states[export_id] == "queued"
+
+
+def test_a_refused_commit_enqueues_no_preview_work(world):
+    def refusing(context, port):
+        port.shot_closure("undeclared", "revision")
+        raise AssertionError("the port must refuse the undeclared pin")
+
+    world.provider.action = refusing
+    with pytest.raises(RuntimeErrorBase) as error:
+        world.commit("refused-1")
+    assert error.value.details["reason"] == "dependency_unavailable"
+    assert world.previews() == []
+    assert world.task_count() == 0
+    # The refused edit left the head alone, so the next accepted edit schedules.
+    world.provider.action = lambda context, port: world.accept(context, port)
+    world.commit("edit-1")
+    assert {row["clip"] for row in world.previews()} == {"scene-a", "scene-b"}
+
+
+def test_untrusted_or_non_local_placement_refuses_without_scheduling(world):
+    world.host.refusal = ValidationError(
+        "clip renderer owner 'py_fixture' is not an admitted source pack")
+    outcome = world.commit("edit-1")
+    assert outcome["data"]["status"] == "accepted"
+    assert world.previews() == []
+    assert world.task_count() == 0
+    # A later, admissible edit still schedules: one refusal is not a poisoned host.
+    world.host.refusal = None
+    world.commit("edit-2")
+    assert {row["clip"] for row in world.previews()} == {"scene-a", "scene-b"}
+
+
+def test_neutral_runtime_schedules_nothing(world):
+    world.service.register_clip_hosts(preview=None)
+    assert world.commit("edit-1")["data"]["status"] == "accepted"
+    assert world.previews() == []
+    assert world.task_count() == 0
