@@ -364,3 +364,32 @@ def test_requires_every_review_field(missing):
 def test_review_is_bounded(change):
     with pytest.raises(update.InvalidRequestError):
         update._pack_management_payload({**COMMIT, "review": {**REVIEW, **change}})
+
+
+def test_versioned_interpreter_uses_installed_helper_and_never_falls_back(tmp_path):
+    import venv
+
+    folder = tmp_path / "versions" / "r19"
+    prefix = folder / "py"
+    venv.EnvBuilder(with_pip=False).create(prefix)
+    python = prefix / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    site = Path(subprocess.check_output(
+        [str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True).strip())
+    agent = folder / "agent"
+    runtime = folder / "runtime"
+    runtime.mkdir()
+    module = Path("astrid/installer/pack_management.py")
+    checkout = agent / module
+    checkout.parent.mkdir(parents=True)
+    checkout.write_text(HELPER_SOURCE)
+    request = {"version": 1, "action": "view"}
+    # A source helper alone cannot authenticate a managed release.
+    with pytest.raises(update.PackManagementRefusal):
+        update._run_pack_management_helper(python, agent, runtime, request)
+    installed = site / module
+    installed.parent.mkdir(parents=True)
+    installed.write_text(HELPER_SOURCE)
+    reply = update._run_pack_management_helper(python, agent, runtime, request)
+    assert reply["view"]["packs"] == [{"id": "steerable_motion"}]
+    assert _invocations(site) == ["view"]
+    assert _invocations(agent) == []

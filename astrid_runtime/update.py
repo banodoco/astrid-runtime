@@ -716,12 +716,24 @@ def _pack_management_payload(body):
 def _run_pack_management_helper(python, agent, runtime, payload):
     """Run one pack-management action in the selected installation's Python.
 
-    The same managed-helper pattern as the installer update helper: the
-    selected interpreter imports the entry from the selected checkouts and
-    reads the fixed payload on stdin.
+    A staged install runs its installed package. Prepending the checkout
+    shadows site-packages and prevents Agent from authenticating its own
+    version-owned release manifest. Never fall back to source in that case.
     """
-    script = ("import sys; sys.path[:0]=sys.argv[1:3]; "
-              f"from {PACK_MANAGEMENT_HELPER} import main; main()")
+    prefix = Path(python).parent.parent
+    if prefix.name == "py" and prefix.parent.parent.name == "versions":
+        script = (
+            "import sys; from pathlib import Path; "
+            "prefix = Path(sys.prefix); "
+            "prefix == Path(sys.executable).parent.parent or sys.exit(1); "
+            f"import {PACK_MANAGEMENT_HELPER} as helper; "
+            "Path(helper.__file__).resolve().is_relative_to(prefix) or sys.exit(1); "
+            "helper.main()"
+        )
+    else:
+        # Legacy checkout-only installations have no version-owned Python package.
+        script = ("import sys; sys.path[:0]=sys.argv[1:3]; "
+                  f"from {PACK_MANAGEMENT_HELPER} import main; main()")
     env = {key: value for key, value in os.environ.items()
            if key not in {"ASTRID_INSTALL_MANIFEST_URL", "PYTHONPATH", "PYTHONHOME"}}
     try:
