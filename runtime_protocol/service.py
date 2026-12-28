@@ -6813,10 +6813,11 @@ class RuntimeService:
         return {"version": 1, "revision": revision, "packs": packs}
 
     def _project_pack_elements(self, project_id):
-        """The project's admitted elements that name compiled bytes, plus the admissions that do not, re-read now.
+        """The project's admitted elements that name servable compiled bytes, plus the rest, re-read now.
 
-        Returns (entries, legacy). `legacy` lists `{packId, kind, id}` for each admission recorded before
-        compiled bytes existed: it cannot be served, and the editor tells the user to re-admit it.
+        Returns (entries, legacy). `legacy` lists `{packId, kind, id}` for each admission the Runtime
+        cannot serve: one recorded before compiled bytes existed, or a compiled admission whose
+        portable snapshot was dropped. The editor tells the user to re-admit it.
 
         The project-pack Documents are the only authority. Copy the admitted
         metadata under the store mutex, without reading any snapshot bytes.
@@ -6851,7 +6852,7 @@ class RuntimeService:
                 if counts[ref] != 1:
                     continue
                 compiled = admission.get("compiled")
-                if compiled is None:
+                if compiled is None or "snapshot_object" not in admission:
                     legacy.append({"packId": owner, "kind": admission["kind"], "id": admission["id"]})
                     continue
                 entries.append({"packId": owner, "descriptor": admission["descriptor"],
