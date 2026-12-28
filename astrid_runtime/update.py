@@ -121,7 +121,7 @@ _PACK_MANAGEMENT_SELECTION_ACTIONS = frozenset({"preview", "commit"})
 _PACK_MANAGEMENT_FIELDS = {
     "view": frozenset({"version", "action"}),
     "preview": frozenset({"version", "action", "revision", "selected", "declined"}),
-    "commit": frozenset({"version", "action", "revision", "selected", "declined", "identities", "attempt_id"}),
+    "commit": frozenset({"version", "action", "revision", "selected", "declined", "identities", "review", "attempt_id"}),
     "cancel": frozenset({"version", "action", "attempt_id"}),
 }
 _PACK_MANAGEMENT_ATTEMPT_ID = re.compile(r"[0-9a-f]{32}")
@@ -662,6 +662,26 @@ def _pack_management_identities(value):
     return dict(value)
 
 
+def _pack_management_review(value):
+    """Pass the bounded staged decision through intact. The Agent re-stages it."""
+    fields = {"commit", "release", "source", "decision", "roots", "staged", "removed", "dependents"}
+    if not isinstance(value, dict) or set(value) != fields:
+        raise InvalidRequestError("pack management requires the complete staged review")
+    for field in ("commit", "release", "source", "decision"):
+        pattern = r"[a-f0-9]{40}" if field == "commit" else r"[a-f0-9]{64}"
+        if not isinstance(value[field], str) or not re.fullmatch(pattern, value[field]):
+            raise InvalidRequestError(f"pack management review has invalid {field}")
+    review = dict(value)
+    for field in ("roots", "removed", "dependents"):
+        review[field] = _pack_management_ids(value[field], field)
+    review["staged"] = _pack_management_identities(value["staged"])
+    if any(not re.fullmatch(r"[a-f0-9]{64}", digest) for digest in review["staged"].values()):
+        raise InvalidRequestError("pack management review has an invalid staged digest")
+    if not review["roots"] or not set(review["roots"]).issubset(review["staged"]):
+        raise InvalidRequestError("pack management review is missing a staged root")
+    return review
+
+
 def _pack_management_payload(body):
     """Validate the fixed pack-management v1 request envelope."""
     if not isinstance(body, dict):
@@ -683,6 +703,7 @@ def _pack_management_payload(body):
         payload["declined"] = _pack_management_ids(body.get("declined"), "declined")
     if action == "commit":
         payload["identities"] = _pack_management_identities(body.get("identities"))
+        payload["review"] = _pack_management_review(body.get("review"))
     if action == "commit" or action == "cancel":
         # The Agent helper's own contract: 32 lowercase hex, forwarded unchanged.
         attempt_id = body.get("attempt_id")

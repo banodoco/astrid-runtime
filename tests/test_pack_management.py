@@ -32,6 +32,16 @@ from tests.door_helpers import DoorWorld, HOSTED, PRODUCT_ACTOR, create_realm, w
 RELEASE = 4
 ATTEMPT = "a" * 32
 PATH = "/api/runtime/v1/packs/management"
+REVIEW = {
+    "commit": "f" * 40, "release": "1" * 64, "source": "2" * 64, "decision": "3" * 64,
+    "roots": ["host"], "staged": {"host": "a" * 64, "nkd": "b" * 64},
+    "removed": ["ramp", "retired"], "dependents": ["other"],
+}
+COMMIT = {
+    "version": 1, "action": "commit", "revision": 2, "selected": ["nkd"], "declined": ["ramp"],
+    "identities": {"nkd": "b" * 64, "ramp": "c" * 64}, "attempt_id": ATTEMPT, "review": REVIEW,
+}
+
 
 # The managed helper entry the Runtime dispatches to, written into the selected
 # installation's Agent checkout. It records every invocation so a test can prove
@@ -52,7 +62,7 @@ def main():
     elif action == "preview":
         result = {"version": 1, "preview": {"add": request["selected"], "remove": request["declined"]}}
     else:
-        result = {"version": 1, "receipt": {"attempt_id": request["attempt_id"], "revision": request["revision"]}}
+        result = {"version": 1, "receipt": {"attempt_id": request["attempt_id"], "revision": request["revision"], "review": request["review"]}}
     sys.stdout.write(json.dumps(result))
 
 
@@ -231,11 +241,9 @@ def test_view_preview_and_commit_dispatch_to_the_installation(tmp_path, monkeypa
         assert preview.status == 200, preview.body
         assert preview.json()["preview"] == {"add": ["nkd"], "remove": ["ramp"]}
 
-        commit = _post(world, {"version": 1, "action": "commit", "revision": 2,
-                               "selected": ["nkd"], "declined": ["ramp"],
-                               "identities": {"nkd": "sha256:" + "b" * 64}, "attempt_id": ATTEMPT})
+        commit = _post(world, COMMIT)
         assert commit.status == 200, commit.body
-        assert commit.json()["receipt"] == {"attempt_id": ATTEMPT, "revision": 2}
+        assert commit.json()["receipt"] == {"attempt_id": ATTEMPT, "revision": 2, "review": REVIEW}
         assert _invocations(agent) == ["view", "preview", "commit"]
     finally:
         world.stop()
@@ -266,7 +274,10 @@ def test_cancel_is_local_and_writes_nothing(tmp_path, monkeypatch):
     {"version": 1, "action": "commit", "revision": 0, "selected": [], "declined": [],
      "identities": {"nkd": 4}, "attempt_id": ATTEMPT},
     {"version": 1, "action": "commit", "revision": 0, "selected": [], "declined": [],
-     "identities": {}, "attempt_id": "not-an-attempt"},
+     "identities": {}, "attempt_id": "not-an-attempt", "review": REVIEW},
+    {k: v for k, v in COMMIT.items() if k != "review"},
+    {**COMMIT, "review": {**REVIEW, "command": "ignored"}},
+    {**COMMIT, "review": {**REVIEW, "staged": {"host": "malformed"}}},
     {"version": 1, "action": "cancel"},
     {"version": True, "action": "view"},
     {"version": 1.0, "action": "view"},
@@ -337,3 +348,19 @@ def test_inventory_leases_and_installer_update_are_unchanged(tmp_path, monkeypat
         assert update_post.status in (202, 409), update_post.body
     finally:
         world.stop()
+
+
+@pytest.mark.parametrize("missing", sorted(REVIEW))
+def test_requires_every_review_field(missing):
+    with pytest.raises(update.InvalidRequestError):
+        update._pack_management_payload({**COMMIT, "review": {k: v for k, v in REVIEW.items() if k != missing}})
+
+
+@pytest.mark.parametrize("change", [
+    {"commit": "a" * 41}, {"decision": None}, {"source": "opaque"}, {"release": "X" * 64},
+    {"roots": []}, {"roots": ["unseen"]}, {"staged": {}}, {"removed": ["bad/path"]},
+    {"removed": ["x", "x"]}, {"dependents": [str(i) for i in range(65)]},
+])
+def test_review_is_bounded(change):
+    with pytest.raises(update.InvalidRequestError):
+        update._pack_management_payload({**COMMIT, "review": {**REVIEW, **change}})
