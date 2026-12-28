@@ -1362,6 +1362,10 @@ def _inverse_stage_inherited(source_step, source_commands, source_records, publi
     return list(reversed(partitions))
 
 
+_SHARED_COPY_SOURCE_OPS = ("occurrence.swap-media", "occurrence.place-shared",
+                           "placement.move", "clip.move")
+
+
 def _inverse_stage_shared_source(entry, step, commands):
     """Recover a retained shared input from its accepted copy effects and pins."""
     bindings = [binding for ordinal in step["command_ordinals"]
@@ -1369,10 +1373,11 @@ def _inverse_stage_shared_source(entry, step, commands):
                 if binding.get("key") == "commit.materialization"]
     if not any(len(binding.get("owners", [])) > 1 for binding in bindings):
         return None
-    if len(commands) != 1 or commands[0]["command"]["op"] != "occurrence.swap-media":
+    if len(commands) != 1 or commands[0]["command"]["op"] not in _SHARED_COPY_SOURCE_OPS:
         return None
-    # This representation has one copy boundary. Other stage shapes retain the
-    # ordinary turnover checks; a shared owner list alone grants no projection.
+    # This representation has one copy boundary, recorded by a shared media
+    # swap or a shared placement/move. Other stage shapes retain the ordinary
+    # turnover checks; a shared owner list alone grants no projection.
     require(len(commands) == 1 and step["command_ordinals"] == [0]
             and len(entry["records"]["steps"]) == 1 and len(bindings) == 2
             and not commands[0].get("derived_writes"),
