@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import json
 import subprocess
+import sys
 
 import pytest
 
@@ -469,3 +470,133 @@ def test_an_install_another_tool_updates_echoes_posts_reason_even_when_recovery_
     assert status["state"] == "recovery-needed"
     assert status["reason"] == get_reason
     assert "remediation" not in status
+
+
+# Plan 30 LA-5. The dev:local launcher (astrid-app scripts/dev-local-workspace.mjs runtimeCommand)
+# starts the Runtime with its own `astrid-runtime up/restart` command. A source Runtime it started
+# must be offered `npm run update`, never the hosted Update now, so GET names the launcher while
+# POST keeps refusing by identity with source.
+LAUNCHER = ["astrid-runtime", "up", "--profile", "astrid", "--data-root", "/data",
+            "--source-manifest", "/manifest.json", "--hosted-origin", "https://astrid.haus", "--json"]
+TERMINAL = ["astrid-runtime", "up", "--profile", "astrid", "--json"]
+
+
+def _source_runtime(tmp_path, monkeypatch):
+    """A source Runtime the launcher started: real _selection, identity forced to source."""
+    monkeypatch.setattr(update, "_parent_command_line", lambda: LAUNCHER)
+    admission, root = _real_install(tmp_path, monkeypatch, None)
+    monkeypatch.setattr(update, "normalize_startup_identity",
+                        lambda _value: {"release": 0, "managed_by": "source"})
+    return admission, root
+
+
+@pytest.mark.parametrize("argv, expected", [
+    (["astrid-runtime", "up", "--profile", "astrid", "--data-root", "/data",
+      "--hosted-origin", "https://astrid.haus", "--json"], True),
+    (["astrid-runtime", "restart", "--profile", "astrid", "--data-root", "/data",
+      "--source-manifest", "/manifest.json", "--hosted-origin", "https://astrid.haus", "--json"], True),
+    (["astrid-runtime", "up", "--profile", "astrid", "--json"], False),
+    (["astrid-runtime", "run", "--profile", "astrid", "--data-root", "/data",
+      "--hosted-origin", "off", "--json"], False),
+    (["astrid-runtime", "up", "--profile", "pinokio", "--data-root", "/data",
+      "--hosted-origin", "https://astrid.haus", "--json"], False),
+    (None, False),
+    ([], False),
+], ids=["up", "restart-with-manifest", "terminal-up", "service-manager-run", "other-profile", "none", "empty"])
+def test_the_launchers_start_command_alone_names_a_local_launcher(argv, expected):
+    """Only dev:local's runtimeCommand (up/restart with its own flags) reads as the launcher (Plan 30 LA-5)."""
+    assert update._launcher_command(argv) is expected
+
+
+@pytest.mark.parametrize("journal", [False, True], ids=["settled", "pending-journal"])
+def test_a_source_runtime_the_launcher_started_reports_local_launcher_while_post_keeps_source(
+        tmp_path, monkeypatch, journal):
+    """GET names the launcher that owns this source Runtime; POST still refuses it with source (Plan 30 LA-5)."""
+    admission, root = _source_runtime(tmp_path, monkeypatch)
+    if journal:
+        (root / "update-transaction.json").write_text(json.dumps({"step": "switched"}), encoding="utf-8")
+    status = admission.status()
+    assert status["state"] == ("recovery-needed" if journal else "none")
+    assert status["available"] is False
+    assert status["reason"] == "local-launcher"
+    assert "remediation" not in status
+    assert _post_answer(admission) == ("source", None)
+
+
+def _launcher_reader(first, later):
+    calls = []
+
+    def read():
+        calls.append(1)
+        return first if len(calls) == 1 else later()
+
+    return read, calls
+
+
+def _parent_gone():
+    raise OSError("the launcher's up CLI has exited")
+
+
+@pytest.mark.parametrize("first, later, expected", [
+    (LAUNCHER, _parent_gone, "local-launcher"),
+    (TERMINAL, lambda: LAUNCHER, "source"),
+], ids=["launcher-first-then-gone", "terminal-first-then-launcher"])
+def test_launcher_evidence_is_read_when_the_daemon_starts_never_on_a_poll(
+        tmp_path, monkeypatch, first, later, expected):
+    """The launcher's up CLI exits once the owner is ready, so its command line is read once, at start."""
+    read, calls = _launcher_reader(first, later)
+    monkeypatch.setattr(update, "_parent_command_line", read)
+    admission, _root = _real_install(tmp_path, monkeypatch, None)
+    monkeypatch.setattr(update, "normalize_startup_identity",
+                        lambda _value: {"release": 0, "managed_by": "source"})
+    assert admission.status()["reason"] == expected
+    assert admission.status()["reason"] == expected
+    assert len(calls) == 1
+
+
+def test_launcher_evidence_never_rewrites_a_pinokio_runtime(tmp_path, monkeypatch):
+    """A Pinokio Runtime the launcher started still reports managed-elsewhere/POST pinokio (Plan 30 LA-5)."""
+    # A control: it holds before the reason exists too, so the reader is optional here.
+    monkeypatch.setattr(update, "_parent_command_line", lambda: LAUNCHER, raising=False)
+    admission, _root = _real_install(tmp_path, monkeypatch, None)
+    monkeypatch.setattr(update, "normalize_startup_identity",
+                        lambda _value: {"release": 0, "managed_by": "pinokio"})
+    assert admission.status()["reason"] == "managed-elsewhere"
+    assert _post_answer(admission) == ("pinokio", None)
+
+
+def test_launcher_evidence_never_rewrites_an_installed_runtime(tmp_path, monkeypatch):
+    """An installed release the launcher started still reports available with reason none (Plan 30 LA-5)."""
+    monkeypatch.setattr(update, "_parent_command_line", lambda: LAUNCHER, raising=False)
+    admission, _root = _real_install(tmp_path, monkeypatch, None)
+    status = admission.status()
+    assert (status["available"], status["reason"]) == (True, "none")
+
+
+def test_local_launcher_is_a_status_reason_only_and_survives_recovery_needed(tmp_path):
+    """local-launcher is a GET-only reason: POST never says it, and recovery keeps it (Plan 30 LA-5)."""
+    assert "local-launcher" in update._REPORTED_REASONS
+    assert "local-launcher" not in update._STATUS_REASONS
+    home = _pending_journal_install(tmp_path)
+    status = update.read_update_status(home, available=False, reason="local-launcher")
+    assert (status["state"], status["reason"], status.get("remediation")) == ("recovery-needed", "local-launcher", None)
+    empty = tmp_path / "empty-home"
+    empty.mkdir()
+    status = update.read_update_status(empty, available=False, reason="local-launcher")
+    assert (status["state"], status["reason"], status.get("remediation")) == ("none", "local-launcher", None)
+
+
+def test_the_parent_command_line_is_the_process_that_started_this_one():
+    """_parent_command_line reads the process that started it, whatever process runs pytest (Plan 30 LA-5)."""
+    if sys.platform == "win32":
+        pytest.skip("Windows publishes no parent command line this can read")
+    # A parent of this test's own starts the child that reads it. Its last arguments are the
+    # comparison, so an xdist worker or any pytest invocation gives the same answer.
+    child = "import json; from astrid_runtime import update; print(json.dumps(update._parent_command_line()))"
+    parent = ("import subprocess, sys; result = subprocess.run([sys.executable, '-c', sys.argv[1]],"
+              "cwd=sys.argv[2], capture_output=True, text=True, check=True); sys.stdout.write(result.stdout)")
+    marker = ["la5-parent", "--json"]
+    result = subprocess.run([sys.executable, "-c", parent, child, str(Path(__file__).resolve().parents[1]), *marker],
+                            capture_output=True, text=True, check=True, timeout=60)
+    command = json.loads(result.stdout)
+    assert command[-len(marker):] == marker
