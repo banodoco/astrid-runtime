@@ -342,17 +342,22 @@ def test_real_pinned_helper_replies_validate(tmp_path, monkeypatch, astrid_impor
         ("reconcile", {"action": "reconcile", "root": str(tmp_path / "missing")}),
         ("launch", {"action": "launch", "root": str(tmp_path / "missing"), "operation_id": "a" * 32}),
     ]:
-        with pytest.raises(update.UpdateRefusal) as error:
-            admission._helper(sys.executable, agent_root, runtime_root, payload)
-        _returncode, stdout = calls[-1]
         try:
-            value = json.loads(stdout)
-        except (TypeError, json.JSONDecodeError):
-            value = None
-        if isinstance(value, dict):
-            assert protocol.validate_reply(action, value, failed=True) == protocol.REFUSED
-            reason = value["reason"]
-            expected = reason if reason in update._STATUS_REASONS else _generic_failure(action)
+            reply = admission._helper(sys.executable, agent_root, runtime_root, payload)
+        except update.UpdateRefusal as refusal:
+            _returncode, stdout = calls[-1]
+            try:
+                value = json.loads(stdout)
+            except (TypeError, json.JSONDecodeError):
+                value = None
+            if isinstance(value, dict):
+                assert protocol.validate_reply(action, value, failed=True) == protocol.REFUSED
+                reason = value["reason"]
+                expected = reason if reason in update._STATUS_REASONS else _generic_failure(action)
+            else:
+                expected = _generic_failure(action)
+            assert refusal.details["reason"] == expected
         else:
-            expected = _generic_failure(action)
-        assert error.value.details["reason"] == expected
+            # Only launch must refuse a missing root; reconcile may answer prepare-new at exit 0.
+            assert action == "reconcile"
+            assert protocol.validate_reply(action, reply) == protocol.RESULT
