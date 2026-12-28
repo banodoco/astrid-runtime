@@ -20,11 +20,16 @@ from .store import (
     _normalize_execution_target,
     _normalize_execution_request,
     public_task_spec,
+    CLIP_CHECK_CAPABILITY,
+    CLIP_COPY_CAPABILITY,
     ELEMENT_PREVIEW_KEY_PREFIX,
+    ELEMENT_PREVIEW_STAGE_CAPABILITIES,
+    ELEMENT_PREVIEW_SPEC_KEY,
     ELEMENT_PREVIEW_LIVE_STATES,
     ELEMENT_PREVIEW_QUALITY,
     element_preview_admission_key,
     element_preview_key_parts,
+    element_preview_owned,
     element_preview_render_identity,
     command_result,
     expired_command_result,
@@ -675,8 +680,6 @@ def _project_element_snapshot_bytes(data, project_id, entry):
         corrupt()
 
 
-CLIP_CHECK_CAPABILITY = "rendering.clip_check"
-CLIP_COPY_CAPABILITY = "rendering.clip_copy"
 CLIP_CAPABILITIES = frozenset({CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY})
 
 
@@ -3621,11 +3624,15 @@ class RuntimeService:
         self._element_preview_host = preview
         return self
 
-    def _clip_stage_port(self, authority):
+    def _clip_stage_port(self, authority, *, preview=False):
         """The frozen task/media port one trusted clip host advances through.
 
         Runtime renders nothing here: each host stage is ordinary Runtime task
         admission, so identity, dedup, cancel and settlement stay in one place.
+
+        Only the automatic preview scheduler (``preview=True``) may admit the
+        reserved element-preview stage keys, and each carries the Runtime-owned
+        marker that proves it; an explicit clip render never can.
         """
         def show(task_id):
             return self._task_resource(self.task(task_id))
@@ -3643,6 +3650,10 @@ class RuntimeService:
         def submit(capability, inputs, stage_key):
             if capability not in CLIP_CAPABILITIES:
                 raise ValidationError("clip provider selected an unsupported capability")
+            parts = element_preview_key_parts(stage_key)
+            if preview != (parts is not None):
+                raise ValidationError("clip provider selected a key outside its admission")
+            stage = parts[1] if parts else None
             registered = self.store.conn.execute(
                 "SELECT definition_digest FROM capabilities WHERE id=?", (capability,),
             ).fetchone()
@@ -3653,7 +3664,7 @@ class RuntimeService:
                 "capability_digest": registered["definition_digest"],
                 "input_object_ids": authority["input_object_ids"],
                 "idempotency_key": stage_key, "spec": {"inputs": inputs},
-            }, enforce_readiness=True)
+            }, enforce_readiness=True, _element_preview_stage=stage)
             receipt["value"] = self.committed_receipt("task.create", authority["project_id"], stage_key,
                                                       project_id=authority["project_id"])
             return self._task_resource(admitted)
@@ -3720,9 +3731,10 @@ class RuntimeService:
         clip; a clip the saved head no longer draws to a renderer has none, and
         every live preview for it is superseded.
 
-        Only preview admissions Runtime itself wrote for this clip and quality
-        are candidates, so a manual clip render, a lookup and a film export are
-        never cancelled by an edit.
+        Only preview admissions proven automatic (Runtime's own stage key,
+        capability and spec marker) for this clip and quality are candidates, so
+        a manual clip render, a lookup, a film export and any caller task that
+        merely carries a preview-shaped key are never cancelled by an edit.
         """
         head = self.store.conn.execute(
             "SELECT revision_id FROM parent_composition_heads WHERE project_id=? AND timeline_id=?",
@@ -3733,7 +3745,7 @@ class RuntimeService:
         retired = []
         for row in self.store.element_preview_admissions(
                 project_id, timeline_id=timeline_id, clip=clip, quality=ELEMENT_PREVIEW_QUALITY,
-                states=ELEMENT_PREVIEW_LIVE_STATES):
+                states=ELEMENT_PREVIEW_LIVE_STATES, automatic=True):
             if row["admission_key"] == admission_key:
                 continue
             self.cancel_task_canonical(row["task_id"], idempotency_key="preview-retire-" + row["task_id"])
@@ -3757,7 +3769,7 @@ class RuntimeService:
             snapshot, authority = self.store.freeze_clip_render_request(
                 {"project": project_id, "revision": revision_id, "clip": clip,
                  "quality": ELEMENT_PREVIEW_QUALITY})
-            client, submit, receipt = self._clip_stage_port(authority)
+            client, submit, receipt = self._clip_stage_port(authority, preview=True)
             result = host(client=client, snapshot=snapshot, authority=authority, clip=clip,
                           quality=ELEMENT_PREVIEW_QUALITY, admission_key=admission_key, submit=submit)
         return result, receipt["value"]
@@ -3795,7 +3807,7 @@ class RuntimeService:
         drawn = {clip for clip, _ in targets}
         stranded = {row["clip"] for row in self.store.element_preview_admissions(
             project_id, timeline_id=timeline_id, quality=ELEMENT_PREVIEW_QUALITY,
-            states=ELEMENT_PREVIEW_LIVE_STATES)} - drawn
+            states=ELEMENT_PREVIEW_LIVE_STATES, automatic=True)} - drawn
         for clip in sorted(clip for clip in stranded if isinstance(clip, str) and clip):
             self._retire_superseded_previews(
                 project_id, timeline_id=timeline_id, revision_id=revision_id, clip=clip,
@@ -3814,9 +3826,9 @@ class RuntimeService:
         run = self.store.conn.execute(
             "SELECT idempotency_key FROM runs WHERE id=?", (task["run_id"],)).fetchone()
         parts = element_preview_key_parts(run["idempotency_key"] if run else None)
-        if parts is None or parts[1] != "check":
-            return None
         spec = self.store._spec(task)
+        if parts is None or parts[1] != "check" or not element_preview_owned(task["capability"], parts, spec):
+            return None
         inner = spec.get("spec") if isinstance(spec.get("spec"), Mapping) else {}
         inputs = inner.get("inputs") if isinstance(inner.get("inputs"), Mapping) else {}
         authority = inputs.get("timeline_authority") if isinstance(inputs.get("timeline_authority"), Mapping) else {}
@@ -7666,7 +7678,7 @@ class RuntimeService:
             raise AuthorizationError("discovery grant selected project/run/task/attempt association does not match")
 
     @_verified_mutation
-    def create_task(self, body, *, enforce_readiness=False, _host_owned=False, _delegated_lineage=None, _delegated_stage=None, _delegated_inputs=None, _verified_publication_source=None, _recoverable_outputs=None):
+    def create_task(self, body, *, enforce_readiness=False, _host_owned=False, _delegated_lineage=None, _delegated_stage=None, _delegated_inputs=None, _verified_publication_source=None, _recoverable_outputs=None, _element_preview_stage=None):
         if "capability" in body or "expected_effect" in body:
             raise ValidationError("legacy task body aliases are not supported")
         capability = body.get("capability_id")
@@ -7729,6 +7741,12 @@ class RuntimeService:
             task_spec["delegated_inputs"] = list(_delegated_inputs or [])
         if _verified_publication_source is not None:
             task_spec["verified_publication_source"] = dict(_verified_publication_source)
+        if _element_preview_stage is not None:
+            parts = element_preview_key_parts(body.get("idempotency_key"))
+            if (parts is None or parts[1] != _element_preview_stage
+                    or ELEMENT_PREVIEW_STAGE_CAPABILITIES[parts[1]] != capability):
+                raise ValidationError("element preview admission must match its stage key and capability")
+            task_spec[ELEMENT_PREVIEW_SPEC_KEY] = {"stage": _element_preview_stage}
         if "generation_intent" in body:
             if not isinstance(body["generation_intent"], dict):
                 raise ValidationError("generation_intent must be an object")

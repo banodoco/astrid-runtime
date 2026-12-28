@@ -940,7 +940,18 @@ def task_spec_for_request_hash(spec):
 #: manual clip render, a lookup, or a film export, and it needs no schema.
 ELEMENT_PREVIEW_KEY_PREFIX = "element-preview:"
 ELEMENT_PREVIEW_QUALITY = "preview"
-ELEMENT_PREVIEW_STAGES = ("check", "copy")
+CLIP_CHECK_CAPABILITY = "rendering.clip_check"
+CLIP_COPY_CAPABILITY = "rendering.clip_copy"
+#: The one capability each automatic preview stage may be admitted under.
+ELEMENT_PREVIEW_STAGE_CAPABILITIES = {
+    "check": CLIP_CHECK_CAPABILITY, "copy": CLIP_COPY_CAPABILITY,
+}
+ELEMENT_PREVIEW_STAGES = tuple(ELEMENT_PREVIEW_STAGE_CAPABILITIES)
+#: Runtime's own preview admission writes this frozen-spec marker; a caller's
+#: spec is nested under ``spec`` and can never reach it.
+ELEMENT_PREVIEW_SPEC_KEY = "element_preview"
+_ELEMENT_PREVIEW_KEY = re.compile(
+    "^" + re.escape(ELEMENT_PREVIEW_KEY_PREFIX) + "[0-9a-f]{64}:(" + "|".join(ELEMENT_PREVIEW_STAGES) + ")$")
 #: Only these states are superseded work still able to run.
 ELEMENT_PREVIEW_LIVE_STATES = ("queued", "running", "cancel_requested")
 
@@ -964,13 +975,33 @@ def element_preview_admission_key(render_identity):
 
 
 def element_preview_key_parts(admission_key):
-    """Split a preview stage key into its admission key and stage, or None."""
-    if not isinstance(admission_key, str) or not admission_key.startswith(ELEMENT_PREVIEW_KEY_PREFIX):
+    """Split a preview stage key into its admission key and stage, or None.
+
+    Only the exact shape Runtime writes qualifies: the reserved prefix, one
+    sha256 render identity and a known stage.
+    """
+    if not isinstance(admission_key, str) or _ELEMENT_PREVIEW_KEY.match(admission_key) is None:
         return None
     head, _, stage = admission_key.rpartition(":")
-    if head == admission_key or stage not in ELEMENT_PREVIEW_STAGES:
-        return None
     return head, stage
+
+
+def element_preview_owned(capability, parts, spec):
+    """Whether a task is proven automatic preview work Runtime scheduled itself.
+
+    The stage key alone is caller-reachable through ordinary admission. Proof
+    needs the capability that stage runs under, the spec marker only Runtime's
+    preview port writes, and the clip and timeline the scheduler froze.
+    """
+    if parts is None or ELEMENT_PREVIEW_STAGE_CAPABILITIES.get(parts[1]) != capability:
+        return False
+    if not isinstance(spec, dict) or spec.get(ELEMENT_PREVIEW_SPEC_KEY) != {"stage": parts[1]}:
+        return False
+    inner = spec.get("spec") if isinstance(spec.get("spec"), dict) else {}
+    inputs = inner.get("inputs") if isinstance(inner.get("inputs"), dict) else {}
+    authority = inputs.get("timeline_authority") if isinstance(inputs.get("timeline_authority"), dict) else {}
+    return all(isinstance(value, str) and value.strip()
+               for value in (inputs.get("clip"), authority.get("timeline_id")))
 
 
 def execution_facts_match(required, verified):
@@ -4148,12 +4179,15 @@ class RealmStore:
             return self._task_result(run, row)
 
     def element_preview_admissions(self, project_id, *, timeline_id=None, clip=None,
-                                   quality=None, states=None):
-        """Runtime-scheduled element previews, read from durable admission evidence.
+                                   quality=None, states=None, automatic=None):
+        """Element-preview-shaped admissions, read from durable admission evidence.
 
-        A preview is recognized by the admission key Runtime wrote and by the
-        frozen spec it admitted, so a manual clip render, a lookup, or a film
-        export can never appear here. No new schema is introduced.
+        Each entry reports whether it is ``automatic``: proven preview work
+        Runtime scheduled itself, by its stage key, the capability that stage
+        runs under, and the frozen-spec marker only the preview port writes.
+        A caller can admit a task with a preview-shaped key, so only
+        ``automatic=True`` is a candidate for retirement or advancement. No
+        new schema is introduced.
         """
         rows = self.conn.execute(
             "SELECT t.*, r.idempotency_key AS admission_key FROM tasks AS t "
@@ -4176,7 +4210,10 @@ class RealmStore:
                 "clip": inputs.get("clip"), "quality": inputs.get("quality") or "full",
                 "timeline_id": authority.get("timeline_id"), "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
+                "automatic": element_preview_owned(row["capability"], parts, spec),
             }
+            if automatic is not None and entry["automatic"] != automatic:
+                continue
             if timeline_id is not None and entry["timeline_id"] != timeline_id:
                 continue
             if clip is not None and entry["clip"] != clip:
