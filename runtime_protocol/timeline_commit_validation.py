@@ -42,8 +42,12 @@ _record_memo_lock = Lock()
 # digest (SCHEMA_DIGEST d21fd2df... -> 3b296494...); the timeline-commit
 # bundle closure is unchanged (_REVIEWED_BUNDLE still matches), so the
 # review is re-pinned to the new SCHEMA_DIGEST rather than dropping the memo.
+# Plan 91 (AG-A9) changed only timeline-config.schema.json (TimelineOutput.fps
+# and AssetEntry.fps widened). The four reviewed targets' $ref closure lives in
+# edit-command.json and timeline-commit.json, which are byte-identical, so the
+# review carries over and only _REVIEWED_BUNDLE is re-pinned.
 _REVIEWED_CONTRACT = "sha256:3b29649468d8f7efb220b45bf43798e0cfe39caa1f6eacd458a20fda3981a5f2"
-_REVIEWED_BUNDLE = "ce5490aedf1b2932f01219c0e317468ecf397cd9c1f715152faa62d3fa0694f2"
+_REVIEWED_BUNDLE = "76a3cdc2c715952b4760eb4d46ff1a85784ce0216ab92f367d4a0a85d118de58"
 _SCHEMA_URI = "https://astrid.haus/workspace/v1/schemas/"
 _REVIEWED_TARGETS = (
     ("edit-command.json", "JSON"),
