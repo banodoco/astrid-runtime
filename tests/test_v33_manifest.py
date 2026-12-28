@@ -12,6 +12,9 @@ def database(family):
     connection = sqlite3.connect(":memory:")
     connection.executescript(CANONICAL_SCHEMA_SQL)
     base = family.removesuffix("-nullable")
+    # Historical observations retain their exact pinned inventories.
+    if base != "U33":
+        connection.execute("DROP TABLE project_document_owners")
     version = int(base[1:] if base.startswith("C") else {"H31": 31, "M32": 32, "TL32": 32, "U33": 33}[base])
     if base not in ("M32", "U33"):
         connection.execute("DROP INDEX idx_generations_gen")
@@ -141,6 +144,8 @@ def test_legacy_rejects_newer_migration_identity():
 def test_canonical_component_matrix(version, app_state, timeline_bundle, generation_index):
     """Only the approved complete A/T/G combinations may classify."""
     connection = database("U33")
+    if version != 33:
+        connection.execute("DROP TABLE project_document_owners")
     if not app_state:
         connection.execute("DROP TABLE user_app_state")
     if not timeline_bundle:

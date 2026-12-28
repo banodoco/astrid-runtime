@@ -54,7 +54,14 @@ DEFAULT_DOOR_PORT = 17340
 DEFAULT_HOSTED_ORIGIN = "https://astrid.haus"
 
 LEGACY_PRODUCT_SCOPES = ("handshake", "objects:read", "objects:write", "projects:read", "projects:write", "tasks:read", "tasks:write")
-PRODUCT_SCOPES = tuple(sorted((*LEGACY_PRODUCT_SCOPES, "installer:update")))
+# Installer updates and pack management are separate product capabilities.
+# Pack management is never implied by asset inventory or by installer updates,
+# and a credential from any earlier generation keeps working at the door.
+INSTALLER_PRODUCT_SCOPES = tuple(sorted((*LEGACY_PRODUCT_SCOPES, "installer:update")))
+PACK_MANAGEMENT_SCOPE = "packs:manage"
+PACK_MANAGEMENT_CAPABILITY = "pack.management.v1"
+PRODUCT_SCOPES = tuple(sorted((*INSTALLER_PRODUCT_SCOPES, PACK_MANAGEMENT_SCOPE)))
+ACCEPTED_PRODUCT_SCOPES = (PRODUCT_SCOPES, INSTALLER_PRODUCT_SCOPES, LEGACY_PRODUCT_SCOPES)
 # The daemon owner and the shared Worker are never the product, whatever their scopes.
 NON_PRODUCT_ACTORS = frozenset({"owner", "astrid-pack-host"})
 
@@ -192,11 +199,13 @@ WORKSPACE_ROUTES = (
     _entry("GET", "/v1/diagnostics"),
     _entry("POST", "/v1/update"),
     _entry("GET", "/v1/update/status"),
+    # Pack management v1: one dedicated operation beside the installer update routes.
+    _entry("POST", "/v1/packs/management"),
     _entry("POST", "/v1/handshake"),
     _entry("GET", "/v1/realm"),
     _entry("GET,PUT", "/v1/app-state/user/:"),
     _entry("GET,POST", "/v1/projects"),
-    _entry("PUT", "/v1/projects/selection"),
+    _entry("GET,PUT,DELETE", "/v1/projects/selection"),
     _entry("GET,PATCH", "/v1/projects/:"),
     _entry("GET,POST", "/v1/projects/:/timelines"),
     _entry("POST", "/v1/projects/:/timelines/import"),
@@ -224,6 +233,8 @@ WORKSPACE_ROUTES = (
     _entry("GET", "/v1/projects/:/media-imports/:"),
     _entry("GET,HEAD", "/v1/objects/:"),
     _entry("POST", "/v1/tasks"),
+    _entry("POST", "/v1/clip-renders"),
+    _entry("POST", "/v1/clip-renders/lookup"),
     _entry("GET", "/v1/tasks/:"),
     _entry("POST", "/v1/tasks/:/cancel"),
     _entry("POST", "/v1/tasks/:/retry"),
@@ -444,6 +455,10 @@ class _CountingWriter:
             self.count += len(data)
         return written
 
+    def set_timeout(self, timeout):
+        setter = getattr(self.raw, "set_timeout", None)
+        return setter(timeout) if setter is not None else None
+
     def flush(self):
         return self.raw.flush()
 
@@ -632,6 +647,19 @@ class DoorHandler(RuntimeHandler):
             raise AuthorizationError("installer:update scope required; reconnect with astrid-runtime up")
         return identity
 
+    def _require_pack_management_context(self):
+        # Pack management is a change operation: the door context is the same as
+        # the installer update routes, and the credential must carry the
+        # dedicated pack-management scope. A credential from an earlier Runtime
+        # generation reaches the door but is read-only here.
+        if (self._door_route is None or self._door_token is None
+                or self._door_origin != self.server.door.origin):
+            raise AuthorizationError("trusted door context required")
+        identity = self._identity(PACK_MANAGEMENT_SCOPE)
+        if PACK_MANAGEMENT_SCOPE not in identity.get("scopes", []):
+            raise AuthorizationError(f"{PACK_MANAGEMENT_SCOPE} scope required; reconnect with astrid-runtime up")
+        return identity
+
     def _preflight(self):
         # The requested route, method and headers are all judged before the 204. An ACP route
         # passes with no chat registered, so the request itself reads `acp_unavailable`.
@@ -681,7 +709,7 @@ class DoorHandler(RuntimeHandler):
         except AuthorizationError:
             unavailable("auth_rejected")
         if (identity.get("actor") != actor or actor in NON_PRODUCT_ACTORS
-                or tuple(sorted(identity.get("scopes", []))) not in (PRODUCT_SCOPES, LEGACY_PRODUCT_SCOPES)):
+                or tuple(sorted(identity.get("scopes", []))) not in ACCEPTED_PRODUCT_SCOPES):
             raise _Refusal(503, "runtime_identity_mismatch")
         return token
 

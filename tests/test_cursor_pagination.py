@@ -60,6 +60,7 @@ def test_events_sql_page_matches_previous_page_bytes(tmp_path: Path) -> None:
             rows, scope=f"events:{aggregate_id or '*'}", cursor=cursor, limit=limit,
             key_fn=lambda row: (str(row["id"]),),
             resource_fn=lambda row: {"event_id": str(row["id"]), "sequence": int(row["id"]), "cursor": str(row["id"]), "event_type": row["kind"], "aggregate_type": "task" if row["task_id"] else "run", "aggregate_id": row["task_id"] or row["run_id"], "payload": json.loads(row["payload_json"]), "occurred_at": row["created_at"]},
+            skip_after=lambda key, after: int(key[0]) <= int(after[0]),
         )
 
     for aggregate_id in (None, first_task["run"]["id"], first_task["task"]["id"], second_task["task"]["id"]):
@@ -146,6 +147,31 @@ def test_cursor_scope_and_shape_are_typed_400_errors(tmp_path: Path) -> None:
         service.events_page(cursor=page["next_cursor"], limit=1)
     assert wrong_scope.value.status == 400
     service.close()
+
+
+def test_events_default_paging_crosses_digit_boundary(tmp_path: Path) -> None:
+    RealmStore.initialize(tmp_path).close()
+    service = RuntimeService(tmp_path)
+    project = service.create_project({"name": "Boundary", "slug": "boundary"}, idempotency_key="boundary-project")
+    task = service.create_task({"capability_id": "render.basic", "project": project["id"], "spec": {}})
+    run_id, task_id = task["run"]["id"], task["task"]["id"]
+    with service.store._transaction():
+        service.store.conn.execute("DELETE FROM events WHERE run_id=?", (run_id,))
+        for event_id in range(50, 111):
+            service.store.conn.execute(
+                "INSERT INTO events(id, run_id, task_id, kind, payload_json, previous_hash, event_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (event_id, run_id, task_id, "task.progress", json.dumps({"index": event_id}), "", f"{event_id:064x}", "2026-01-01T00:00:00Z"),
+            )
+    seen = []
+    cursor = None
+    while True:
+        page = service.events_page(run_id, cursor=cursor)
+        seen.extend(item["sequence"] for item in page["items"])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    service.close()
+    assert seen == list(range(50, 111))
 
 
 def test_generated_python_page_requires_next_cursor() -> None:

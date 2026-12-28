@@ -11,7 +11,7 @@ import pytest
 from tests.runtime_credentials import provision_executor_token
 
 from astrid_runtime_client import ApiError, WorkspaceClient
-from http_helpers import legacy_call
+from http_helpers import client_receiving_authority, legacy_call
 from runtime_protocol.daemon import RuntimeDaemon
 from runtime_protocol.errors import RetiredRouteError
 from runtime_protocol.service import RuntimeService
@@ -136,7 +136,7 @@ def test_task_receipt_binds_committed_admission_event_and_canonical_sequence(tmp
             input_object_ids=[], project_id=project.project_id,
             idempotency_key="receipt-task", spec={},
         )
-        events, _cursor = client.list_run_events(task.run_id)
+        events, _cursor = client.list_run_events(task.run_id, expected_authority=client_receiving_authority(client))
         admitted = next(event for event in events if event.event_type == "task.admitted")
         assert task.receipt["event_ids"] == [admitted.event_id]
         assert task.receipt["receipt_id"].startswith("txn-")
@@ -220,7 +220,7 @@ def test_generated_python_client_exercises_versioned_domains_on_real_daemon(tmp_
         client = WorkspaceClient(daemon.endpoint, daemon.token)
         session = client.handshake("domain-client", "0.1.0", ["projects:read", "projects:write"])
         assert session.actor_id == "owner"
-        projects, cursor = client.list_projects()
+        projects, cursor = client.list_projects(expected_authority=client_receiving_authority(client))
         assert cursor is None and projects == []
         project = client.create_project("Domain Project", idempotency_key="domain-project")
 
@@ -246,7 +246,7 @@ def test_generated_python_client_exercises_versioned_domains_on_real_daemon(tmp_
         task = client.admit_task(capability_id="render.basic", capability_digest=_digest("render.basic"), input_object_ids=[], idempotency_key="domain-task")
         run = client.get_run(task.run_id)
         assert task.task_id in run["task_ids"]
-        events, _cursor = client.list_run_events(task.run_id)
+        events, _cursor = client.list_run_events(task.run_id, expected_authority=client_receiving_authority(client))
         assert events[0].event_type == "task.admitted" and events[0].sequence < events[-1].sequence + 1
         client.cancel_task(task.task_id, idempotency_key="domain-cancel")
 
@@ -258,7 +258,7 @@ def test_generated_python_client_exercises_versioned_domains_on_real_daemon(tmp_
         assert attempt is not None
         failed = worker.fail_attempt(attempt["attempt_id"], lease_id=attempt["lease_id"], fence=attempt["fence"], error={"code": "worker_error"}, runtime_epoch=epoch, idempotency_key="failed-domain-settle")
         assert failed.task_id == failed_task.task_id and failed.state == "failed"
-        events, _cursor = client.list_run_events(failed_task.run_id)
+        events, _cursor = client.list_run_events(failed_task.run_id, expected_authority=client_receiving_authority(client))
         assert events[-1].event_type == "task.failed"
     finally:
         daemon.stop()
@@ -488,7 +488,7 @@ def test_generated_domains_preserve_project_media_and_task_listing(tmp_path):
 
         client.register_capability("render.basic", _digest("render.basic"), idempotency_key="listed-capability")
         task = client.admit_task(capability_id="render.basic", capability_digest=_digest("render.basic"), input_object_ids=[], idempotency_key="listed-task", project_id=project.project_id, spec={"prompt": "listed"})
-        tasks, _ = client.list_project_tasks(project.project_id)
+        tasks, _ = client.list_project_tasks(project.project_id, expected_authority=client_receiving_authority(client))
         runs, _ = client.list_project_runs(project.project_id)
         assert [item.task_id for item in tasks] == [task.task_id] and runs[0]["id"] == task.run_id
     finally:

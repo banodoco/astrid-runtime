@@ -73,6 +73,8 @@ def test_success_and_replay_keep_receipt_and_emit_bounded_stage_timings(realm, c
     for payload in payloads:
         assert set(payload["timings_ms"]) == {
             "handler", "service_admission", "initial_replay_lookup", "provider_commit",
+            "base_load", "runtime_checks", "store_write",
+            "delta_gate", "compile_evaluate", "document_build", "reader_check", "records",
             "port_store_accept", "close", "durable_reconciliation", "wire_response", "total",
         }
         assert all(type(value) is int and 0 <= value <= 24 * 60 * 60 * 1000

@@ -26,11 +26,16 @@ from urllib.parse import unquote
 from . import platform
 from . import cancellation
 from .errors import CapabilityUnavailableError, ConflictError, IntegrityDeadlineExceeded, InvalidRequestError, LeaseError, NotFoundError, OwnerBusyError, RealmAdmissionError, ValidationError
-from .canonical_schema import CANONICAL_FORMAT_ID, CANONICAL_SCHEMA_SQL
+from .canonical_schema import (CANONICAL_FORMAT_ID, CANONICAL_SCHEMA_SQL,
+                               REQUIREMENTS_OPERATION_FORMAT_ID,
+                               REQUIREMENTS_OPERATION_SCHEMA_SQL,
+                               REQUIREMENTS_OPERATION_SCHEMA_VERSION,
+                               REQUIREMENTS_OPERATION_TABLES)
 from .cas import ContentAddressedStore
 from .dirfd import remove_tree_at, open_directory_chain
 from .snapshot_refs import check_working_copy_base, parent_revision_row, prepare_snapshot, publish_snapshot, rewrite_spec_snapshots, source_kind_of, validate_capture_scope, working_copy_binding
 from .sqlite_uri import sqlite_file_uri
+from .startup_timing import current_timing
 from .storage import free_disk_floor_bytes
 from .util import canonical_json, new_id, now
 from .visual_seam import (
@@ -45,6 +50,139 @@ from .idempotency import command_result, compact_result, expired_result, EXPIRED
 
 class _AdmissionSnapshotMoved(OSError):
     """A detached verification copy must be retried, not treated as corruption."""
+
+
+REALM_SNAPSHOT_TEMP_PREFIXES = (
+    "astrid-runtime-realm-preflight-",
+    "astrid-upgrade-observation-",
+)
+# Short age floor only: it covers the gap between mkdtemp and taking the
+# in-use lock below. Whether a copy is still in use is decided by that
+# lock, never by age alone -- a long deep inspection holds its copy for
+# far longer than any directory mtime stays fresh.
+REALM_SNAPSHOT_STALE_SECONDS = 5 * 60
+# Upper bound for a temporary output's per-output retention_seconds (ten
+# years). Mirrored as `maximum` in contract/schemas/worker.json.
+MAX_OUTPUT_RETENTION_SECONDS = 10 * 365 * 24 * 60 * 60
+# Named by the storage refusal: the Agent command that lists failed/cancelled
+# attempt scratch and removes it only with --yes (banodoco/astrid-dev#1475).
+FAILED_ATTEMPT_RECLAIM_COMMAND = "astrid dev reclaim-attempts"
+REALM_SNAPSHOT_LOCK_NAME = ".in-use"
+
+
+def _probe_snapshot_lock(entry: Path) -> tuple[bool, int | None]:
+    """Probe a snapshot copy's in-use lock without releasing it early.
+
+    Returns ``(must_skip, descriptor)``. A missing lock file means a
+    legacy copy left by code that held no lock, so it is sweepable
+    with no descriptor. A lock file that cannot be opened safely (for
+    example a symlink, opened with O_NOFOLLOW) or whose lock is held
+    by a live holder means the directory must be skipped. When the
+    lock is free the returned descriptor holds it; the caller keeps
+    it through removal so no holder can take the lock mid-delete,
+    then unlocks and closes it. The OS releases the lock when a
+    holder process dies, so leftovers from killed inspections stay
+    sweepable.
+    """
+    try:
+        descriptor = os.open(
+            entry / REALM_SNAPSHOT_LOCK_NAME,
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+        )
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return True, None
+    transferred = False
+    try:
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                return True, None
+        except OSError:
+            return True, None
+        try:
+            platform.lock_file(descriptor, blocking=False)
+        except (BlockingIOError, OSError):
+            return True, None
+        transferred = True
+        return False, descriptor
+    finally:
+        if not transferred:
+            os.close(descriptor)
+
+
+def _remove_stale_realm_snapshot_dirs() -> None:
+    """Sweep temp realm copies left behind by killed inspections.
+
+    A preflight or observation killed mid-inspection cannot run its
+    TemporaryDirectory cleanup, so each full realm copy would leak in the
+    system temp dir forever. Only directories carrying one of our two
+    prefixes, past the short age floor, and not holding the in-use lock
+    are removed; fresher ones may still be between creation and locking.
+    Best-effort: racing another sweep or a live cleanup is fine, and
+    nothing outside the two prefixes is touched.
+    """
+    try:
+        base = Path(tempfile.gettempdir())
+        cutoff = time.time() - REALM_SNAPSHOT_STALE_SECONDS
+        for prefix in REALM_SNAPSHOT_TEMP_PREFIXES:
+            for entry in base.glob(prefix + "*"):
+                try:
+                    if entry.is_symlink() or not entry.is_dir():
+                        continue
+                    if entry.stat().st_mtime >= cutoff:
+                        continue
+                    must_skip, descriptor = _probe_snapshot_lock(entry)
+                    if must_skip:
+                        continue
+                    try:
+                        shutil.rmtree(entry, ignore_errors=True)
+                    finally:
+                        if descriptor is not None:
+                            try:
+                                platform.unlock_file(descriptor)
+                            except OSError:
+                                pass
+                            finally:
+                                os.close(descriptor)
+                            if entry.exists():
+                                shutil.rmtree(entry, ignore_errors=True)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+
+@contextmanager
+def _realm_snapshot_directory(prefix: str):
+    """Yield a locked temp dir for a detached realm copy.
+
+    Stale leftovers are swept first. An exclusive lock on ``.in-use``
+    inside the directory is held for the copy's whole lifetime, so a
+    concurrent sweep skips this directory however long the inspection
+    runs; the lock is
+    released before the directory is removed.
+    """
+    _remove_stale_realm_snapshot_dirs()
+    with tempfile.TemporaryDirectory(prefix=prefix) as temporary:
+        descriptor = os.open(
+            Path(temporary) / REALM_SNAPSHOT_LOCK_NAME,
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        locked = False
+        try:
+            platform.lock_file(descriptor)
+            locked = True
+            yield Path(temporary)
+        finally:
+            try:
+                if locked:
+                    platform.unlock_file(descriptor)
+            finally:
+                os.close(descriptor)
 
 
 SCHEMA_VERSION = 33
@@ -517,6 +655,7 @@ REQUIRED_SCHEMA_COLUMNS = {
     "user_app_state": frozenset({"actor_id", "key", "content_json", "version", "created_at", "updated_at"}),
     "user_preferences": frozenset("actor_id id content version created_at updated_at".split()),
     "project_documents": frozenset("id project_id kind content_json version created_at updated_at".split()),
+    "project_document_owners": frozenset("document_id project_id realm_id actor_id".split()),
     "project_objects": frozenset("project_id digest relation created_at".split()),
     "project_references": frozenset("id project_id kind name description metadata_json version created_at updated_at archived_at".split()),
     "project_selections": frozenset("actor_id scope project_id updated_at".split()),
@@ -1103,6 +1242,9 @@ class RealmStore:
         self._admission_active = False
         self._last_idempotency_prune = time.monotonic()
         self._idempotency_prune_clocks = {None: self._last_idempotency_prune}
+        timing = current_timing()
+        timing.begin("realm_admission")
+        timing.begin("admission_lock")
         try:
             # Serialize the complete admission transition without creating a
             # persistent marker in the realm. This closes the gap between
@@ -1132,9 +1274,14 @@ class RealmStore:
             from .v33_lifecycle import check_startup
             check_startup(self.root)
             owner_marker_present = self.lock_path.exists() or self.lock_path.is_symlink()
+            timing.end("admission_lock")
             if acquire_owner and owner_marker_present:
+                timing.begin("owner_lock")
                 self._acquire_owner()
+                timing.end("owner_lock")
+            timing.begin("realm_inspection")
             self.admission_report = self.inspect_realm(self.root, timeout_seconds=admission_timeout, allow_active_marker=False)
+            timing.end("realm_inspection")
             from .history_verification import DeferredHistoryVerification, may_defer_history
             deferred = (allow_deferred_history and acquire_owner and _admission_fd is None
                         and may_defer_history(self.admission_report, self.root))
@@ -1150,8 +1297,13 @@ class RealmStore:
                     f"realm failed startup admission: {reason}. {recovery}", details=self.admission_report,
                 )
             if acquire_owner and not owner_marker_present:
+                timing.begin("owner_lock")
                 self._acquire_owner()
+                timing.end("owner_lock")
+            timing.begin("open_connection")
             self._open(fresh=False)
+            timing.end("open_connection")
+            timing.begin("history_guards")
             from .history_guards import (
                 HISTORY_GUARD_RECOVERY, HistoryGuardManifestError, history_guard_manifest, install_history_guards,
             )
@@ -1177,16 +1329,22 @@ class RealmStore:
                     details={"issues": ["history_guards"], "checks": {"history_guards": {"ok": False, "reason": str(exc)}},
                              "recovery_action": HISTORY_GUARD_RECOVERY, "next_action": HISTORY_GUARD_RECOVERY},
                 ) from exc
+            timing.end("history_guards")
             if deferred:
+                timing.begin("deferred_history")
                 # Keep the existing guard installation above under both owner
                 # fences. Only the verified late-history timeout may reach here.
                 self._history_verification = DeferredHistoryVerification(self)
                 self.conn.execute("PRAGMA query_only=ON")
+                timing.end("deferred_history")
             if acquire_owner:
+                timing.begin("admission_state")
                 self._begin_admission_session()
+                timing.end("admission_state")
             self._release_admission_lock()
             if _start_history_verification:
                 self.start_history_verification()
+            timing.end("realm_admission")
         except Exception:
             self.close(orderly=False)
             raise
@@ -1417,6 +1575,7 @@ class RealmStore:
         therefore diagnoses and stops; it never attempts automatic salvage.
         """
         cancellation.check()
+        _remove_stale_realm_snapshot_dirs()
         root = Path(root).expanduser().resolve()
         db_path = root / "realm.sqlite3"
         if timeout_seconds <= 0:
@@ -1430,6 +1589,8 @@ class RealmStore:
                     "unreadable", "realm.sqlite3 is missing while SQLite sidecars exist"
                 )
             return {"status": "ok", "state": "uninitialized", "ok": True, "issues": [], "checks": {}}
+        timing = current_timing()
+        timing.begin("snapshot_copy")
         try:
             identities = {}
             background_identities = {}
@@ -1453,7 +1614,7 @@ class RealmStore:
                     else (*identities[path], metadata.st_ctime_ns)
                 )
                 components.append(path)
-            with tempfile.TemporaryDirectory(prefix="astrid-runtime-realm-preflight-") as temporary:
+            with _realm_snapshot_directory("astrid-runtime-realm-preflight-") as temporary:
                 snapshot_root = Path(temporary)
                 for source in components:
                     try:
@@ -1484,6 +1645,8 @@ class RealmStore:
                             return cls._integrity_not_checked(timeout_seconds, "SQLite snapshot moved during inspection; retry.")
                     elif actual != expected:
                         raise OSError(f"realm SQLite component changed during inspection: {path.name}")
+                timing.count("database_bytes", identities[db_path][2])
+                timing.end("snapshot_copy")
                 connection = sqlite3.connect(snapshot_root / "realm.sqlite3", timeout=max(0.001, deadline - time.monotonic()))
                 connection.row_factory = sqlite3.Row
                 inspector = object.__new__(cls)
@@ -1501,12 +1664,14 @@ class RealmStore:
                     connection.execute("PRAGMA query_only=ON")
                     if _history_progress is not None:
                         inspector._history_progress = _history_progress
+                    timing.begin("integrity_report")
                     report = inspector.integrity_report(
                         catalog_path=catalog_path,
                         timeout_seconds=max(0.001, deadline - time.monotonic()),
                         deep=deep,
                         admission_state=admission_state,
                     )
+                    timing.end("integrity_report")
                     if _history_progress is not None and report.get("ok"):
                         from .history_verification import history_boundary
                         # The immutable, query-only image just verified owns
@@ -2041,6 +2206,13 @@ class RealmStore:
                     )
                 return result
 
+    def clear_project_selection(self, actor_id: str):
+        """Clear both selection scopes so no older user selection resurfaces."""
+        if not actor_id:
+            raise ValidationError("actor_id is required")
+        with self._mutex, self._transaction():
+            self.conn.execute("DELETE FROM project_selections WHERE actor_id=?", (actor_id,))
+
     def current_project(self, actor_id: str):
         """Return the actor's effective selection (workspace precedes user)."""
         if not actor_id:
@@ -2358,6 +2530,33 @@ class RealmStore:
                 if asset_id not in source_asset_ids or asset_id in output_asset_ids
             }
         return projected_config, projected_registry
+
+    def freeze_clip_render_request(self, request):
+        """Resolve the browser's closed selector under the admission write fence.
+
+        The saved revision must still be the current head. Only Runtime may
+        construct the snapshot/authority passed to the trusted clip provider.
+        The HTTP route keeps this transaction through ordinary task admission.
+        """
+        required = {"project", "revision", "clip"}
+        if (not isinstance(request, dict) or not required <= set(request)
+                or set(request) - (required | {"quality"})
+                or any(not isinstance(request[field], str) or not request[field].strip() for field in required)):
+            raise ValidationError("clip render requires exactly project, revision and clip, with optional quality")
+        if request.get("quality", "full") not in ("full", "preview"):
+            raise ValidationError("clip render quality must be full or preview")
+        project_id = self._project(request["project"])["id"]
+        revision = self.conn.execute(
+            "SELECT timeline_id FROM parent_composition_revisions WHERE id=? AND project_id=?",
+            (request["revision"], project_id),
+        ).fetchone()
+        if revision is None:
+            raise NotFoundError("clip render revision is not in the selected project")
+        frozen, _, snapshot = self._freeze_managed_render_inputs(project_id, {"params": {
+            "timeline_ref": revision["timeline_id"],
+            "canonical_head_revision_id": request["revision"],
+        }}, [])
+        return snapshot, frozen["inputs"]["timeline_authority"]
 
     def _freeze_managed_render_inputs(self, project_id, spec, supplied_input_object_ids, replay_authority=None):
         """Freeze a managed ``rendering.render`` timeline at admission.
@@ -3404,13 +3603,26 @@ class RealmStore:
                         waiting_reason = "capability_unavailable"
                 storage_preflight = self.storage_preflight(capability, storage_estimate=storage_estimate)
                 if not storage_preflight["ok"]:
-                    raise ConflictError(
+                    message = (
                         f"task admission refused: needs {storage_preflight['required_bytes'] / 1e9:.2f} GB "
                         f"plus {storage_preflight['floor_bytes'] / 1e9:.2f} GB free-space reserve; "
                         f"{storage_preflight['available_bytes'] / 1e9:.2f} GB free. "
-                        "Free disk space and try again.",
-                        details=storage_preflight,
+                        "Free disk space and try again."
                     )
+                    # The Agent command that lists, and with --yes removes,
+                    # scratch kept by failed or cancelled attempts. The Runtime
+                    # does not inspect or delete that scratch itself.
+                    details = dict(storage_preflight)
+                    if self.conn.execute(
+                        "SELECT 1 FROM tasks WHERE status IN ('failed','cancelled') LIMIT 1"
+                    ).fetchone():
+                        details["reclaim_command"] = FAILED_ATTEMPT_RECLAIM_COMMAND
+                        message += (
+                            " Earlier failed or cancelled tasks may have left attempt scratch: "
+                            f"`{FAILED_ATTEMPT_RECLAIM_COMMAND}` lists it and "
+                            f"`{FAILED_ATTEMPT_RECLAIM_COMMAND} --yes` removes it."
+                        )
+                    raise ConflictError(message, details=details)
                 if predecessors:
                     self._validate_continuation_predecessors(predecessors, project_id)
                     waiting_reason = "waiting_for_dependencies"
@@ -3888,11 +4100,14 @@ class RealmStore:
         return result
 
     def get_task(self, task_id):
-        row = self.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-        if not row:
-            raise NotFoundError("task not found")
-        run = self.conn.execute("SELECT * FROM runs WHERE id=?", (row["run_id"],)).fetchone()
-        return self._task_result(run, row)
+        # The reaper shares this connection. Hold its reentrant mutex through
+        # the full read so other threads cannot see a partial settlement.
+        with self._mutex:
+            row = self.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not row:
+                raise NotFoundError("task not found")
+            run = self.conn.execute("SELECT * FROM runs WHERE id=?", (row["run_id"],)).fetchone()
+            return self._task_result(run, row)
 
     def _task_page(self, task_ids):
         """Load one task page with shared specs and latest task events in bulk."""
@@ -4272,20 +4487,63 @@ class RealmStore:
                 overdue.append(row)
         return overdue
 
+    def _due_temporary_output_rows(self):
+        """Temporary outputs whose retention deadline has passed and are unprotected."""
+        current = datetime.now(timezone.utc)
+        rows = self.conn.execute(
+            "SELECT association_id, version, expires_at, pinned_at, lease_id, lease_expires_at "
+            "FROM managed_output_lifecycle WHERE state='temporary' AND expires_at IS NOT NULL"
+        ).fetchall()
+        due = []
+        for row in rows:
+            if row["pinned_at"]:
+                continue
+            if row["lease_id"] and row["lease_expires_at"]:
+                try:
+                    if datetime.fromisoformat(str(row["lease_expires_at"]).replace("Z", "+00:00")) > current:
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            try:
+                expires = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                continue
+            if expires <= current:
+                due.append(row)
+        return due
+
+    def _sweep_expired_temporary_outputs(self):
+        """Expire due temporary outputs, mirroring the manual expire operation.
+
+        Pinned or actively leased outputs stay temporary; the CAS object is
+        retained and reclaim remains a separate lifecycle transition.
+        """
+        timestamp = now()
+        for row in self._due_temporary_output_rows():
+            self.conn.execute(
+                "UPDATE managed_output_lifecycle SET state='expired', version=version+1, updated_at=? "
+                "WHERE association_id=? AND version=? AND state='temporary'",
+                (timestamp, row["association_id"], int(row["version"])),
+            )
+
     def reap_overdue_leases(self):
         """Apply the claim path's lifetime checks outside a claim.
 
         Reads and the server's poll hook share the claim path's reaper.
         Ordinary expiry revokes worker authority, but is not stop evidence.
+        The same reaper sweeps temporary outputs past their retention.
         """
         with self._mutex:
             verification = self.history_verification_status()
             if verification is not None and verification["state"] != "complete":
                 # Task reads must remain reads while the integrity gate is held.
                 return
-            if self.conn.in_transaction or not self._overdue_lease_rows():
+            if self.conn.in_transaction:
+                return
+            if not self._overdue_lease_rows() and not self._due_temporary_output_rows():
                 return
             with self._transaction():
+                self._sweep_expired_temporary_outputs()
                 self._reap_expired_leases()
 
     def _reap_expired_leases(self):
@@ -6182,6 +6440,31 @@ class RealmStore:
                 generation_id = None
             role = output.get("role") or "output"
             durability = output.get("durability", "durable")
+            retention_seconds = output.get("retention_seconds")
+            output_expires_at = None
+            if retention_seconds is not None:
+                if durability != "temporary":
+                    raise ValidationError("only temporary outputs can carry retention_seconds", details={"field": "retention_seconds"})
+                if (
+                    isinstance(retention_seconds, bool)
+                    or not isinstance(retention_seconds, int)
+                    or retention_seconds <= 0
+                    or retention_seconds > MAX_OUTPUT_RETENTION_SECONDS
+                ):
+                    raise ValidationError(
+                        f"output retention_seconds must be a positive integer no greater than {MAX_OUTPUT_RETENTION_SECONDS}",
+                        details={"field": "retention_seconds", "maximum": MAX_OUTPUT_RETENTION_SECONDS},
+                    )
+                try:
+                    output_expires_at = (
+                        datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+                        + timedelta(seconds=retention_seconds)
+                    ).isoformat(timespec="milliseconds")
+                except OverflowError as error:
+                    raise ValidationError(
+                        "output retention_seconds puts the retention deadline out of range",
+                        details={"field": "retention_seconds", "maximum": MAX_OUTPUT_RETENTION_SECONDS},
+                    ) from error
             if role == "log" and output_port == "logs" and durability == "durable" and group_key == "default":
                 # Default job-log selectors repeat on every owner retry. Scope
                 # new associations to the fenced attempt without changing the
@@ -6295,8 +6578,8 @@ class RealmStore:
             association_id = existing["association_id"]
             lifecycle_state = "temporary" if durability == "temporary" else "available"
             self.conn.execute(
-                "INSERT OR IGNORE INTO managed_output_lifecycle(association_id, state, version, expires_at, pinned_at, lease_id, lease_owner, lease_expires_at, updated_at, created_at) VALUES (?, ?, 1, NULL, NULL, NULL, NULL, NULL, ?, ?)",
-                (association_id, lifecycle_state, timestamp, timestamp),
+                "INSERT OR IGNORE INTO managed_output_lifecycle(association_id, state, version, expires_at, pinned_at, lease_id, lease_owner, lease_expires_at, updated_at, created_at) VALUES (?, ?, 1, ?, NULL, NULL, NULL, NULL, ?, ?)",
+                (association_id, lifecycle_state, output_expires_at, timestamp, timestamp),
             )
             row = self.conn.execute(
                 self._managed_output_select() +
@@ -6581,7 +6864,7 @@ class RealmStore:
                 raise LeaseError("attempt fence is stale", details={"expected": task["lease_fence"], "actual": fence})
             try:
                 if task["lease_expires_at"] and datetime.fromisoformat(task["lease_expires_at"]) <= datetime.now(timezone.utc):
-                    raise LeaseError("attempt lease has expired")
+                    raise LeaseError("attempt lease has expired", details={"lease_expires_at": task["lease_expires_at"]})
             except ValueError as exc:
                 raise LeaseError("attempt lease deadline is invalid") from exc
             deadline = self._task_lease_deadline(task, int(lease_seconds)).isoformat(timespec="milliseconds")
@@ -6905,7 +7188,7 @@ class RealmStore:
                         or runtime_epoch != self._current_runtime_epoch()):
                     raise LeaseError("cancellation attempt lease is stale or already settled")
                 if task["lease_expires_at"] and datetime.fromisoformat(task["lease_expires_at"]) <= datetime.now(timezone.utc):
-                    raise LeaseError("attempt lease has expired")
+                    raise LeaseError("attempt lease has expired", details={"lease_expires_at": task["lease_expires_at"]})
             if (task["status"] in ("completed", "failed", "cancelled")
                     or (task["status"] == "cancel_requested" and attempt_id is None)):
                 value = self.get_task(task_id)
@@ -7197,6 +7480,36 @@ class RealmStore:
             return verification.doctor()
         return self.integrity_report(catalog_path=catalog_path, timeout_seconds=self.admission_timeout, deep=deep)
 
+    def snapshot_doctor(self, *, catalog_path=None):
+        """``doctor()``'s full check of one committed snapshot, beside live work instead of under the mutex.
+
+        Work that commits meanwhile cannot make this view look damaged: the
+        snapshot does not move, object rows are never deleted, and a CAS file
+        is published before the row that names it commits.
+        """
+        verification = getattr(self, "_history_verification", None)
+        if verification is not None and verification.status["state"] != "complete":
+            return verification.doctor()
+        from .timeline_commit_store import TimelineCommitStore
+        as_of = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+        with self._read_snapshot(owner_only=False) as connection:
+            inspector = object.__new__(type(self))
+            inspector.root = self.root
+            inspector.db_path = self.db_path
+            inspector.cas_root = self.cas_root
+            inspector.conn = connection
+            inspector._mutex = threading.RLock()
+            inspector.verified_cas = _SnapshotObjectIdentities(self.verified_cas)
+            # Without this the accepted-history scan would compare the live
+            # files beside the snapshot and call every new commit a change.
+            inspector._snapshot_version = TimelineCommitStore(inspector, validate_prepared=None)._store_version()
+            report = inspector.integrity_report(catalog_path=catalog_path, timeout_seconds=self.admission_timeout)
+            report["damage_seen"] = not report["ok"] and any(getattr(inspector, "_found_so_far", ()))
+            if report["ok"]:
+                # The realm goes on changing. Say which moment this is about.
+                report["as_of"] = as_of
+            return report
+
     def integrity_report(self, *, catalog_path=None, timeout_seconds: float = REALM_ADMISSION_TIMEOUT_SECONDS, deep=True, admission_state=None):
         """Return a bounded report even when SQLite metadata is malformed."""
         if timeout_seconds <= 0:
@@ -7233,22 +7546,35 @@ class RealmStore:
                 self.conn.set_progress_handler(None, 0)
 
     def _integrity_report(self, *, catalog_path=None, deadline=None, deep=True, admission_state=None):
+        # What each check has found so far, empty when it found nothing. If time
+        # runs out, this still tells a damaged realm from one that looked fine.
+        found = self._found_so_far = []
+        timing = current_timing()
+        timing.begin("sqlite_quick_check")
         try:
             quick_rows = [str(row[0]) for row in self.conn.execute("PRAGMA quick_check").fetchall()]
             quick = "ok" if quick_rows == ["ok"] else quick_rows
         except sqlite3.DatabaseError as exc:
             cancellation.check()
             if deadline is not None and time.monotonic() >= deadline:
+                found.append(getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT)
                 raise IntegrityDeadlineExceeded("realm inspection timed out") from exc
             quick = f"error: {exc}"
+        found.append(quick != "ok")
+        timing.end("sqlite_quick_check")
+        timing.begin("foreign_key_check")
         try:
             fk_rows = self.conn.execute("PRAGMA foreign_key_check").fetchall()
         except sqlite3.DatabaseError as exc:
             cancellation.check()
             if deadline is not None and time.monotonic() >= deadline:
+                found.append(getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT)
                 raise IntegrityDeadlineExceeded("realm inspection timed out") from exc
             fk_rows = [("error", str(exc))]
         fk = [tuple(row) for row in fk_rows]
+        found.append(fk)
+        timing.end("foreign_key_check")
+        timing.begin("schema")
         actual_tables = {row[0] for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         missing_tables = sorted(REQUIRED_SCHEMA_TABLES - actual_tables)
         missing_columns = {}
@@ -7298,6 +7624,7 @@ class RealmStore:
                 guard_check = {"ok": False, "version": 1, "reason": str(exc)}
             except ValidationError:
                 schema_ok = False
+        found.append(not schema_ok)
         realm_identity = {"ok": False, "realm_id": None, "row_count": None, "reason": "realm_table_missing"}
         if "realm" in actual_tables:
             realm_rows = self.conn.execute("SELECT id FROM realm LIMIT 2").fetchall()
@@ -7322,12 +7649,17 @@ class RealmStore:
             and isinstance(previous_verification.get("deep_verified_at"), str)
             and bool(previous_verification["deep_verified_at"])
         )
+        found.append(not realm_identity["ok"])
         run_deep = deep or not trusted_previous or quick != "ok" or bool(fk) or not schema_ok or not realm_identity["ok"]
+        timing.end("schema")
+        timing.begin("cas_objects")
         objects = self.conn.execute("SELECT digest, size FROM objects").fetchall() if "objects" in actual_tables else []
+        timing.count("objects", len(objects))
         reachable = {str(row[0]) for row in objects}
         missing = []
         corrupt = []
         cas_read_errors = []
+        found += [missing, corrupt, cas_read_errors]
         for object_row in objects if run_deep else ():
             digest = str(object_row["digest"])
             try:
@@ -7350,6 +7682,8 @@ class RealmStore:
                     "expected_size": int(object_row["size"]),
                     "actual_size": actual_size,
                 })
+        timing.end("cas_objects")
+        timing.begin("cas_orphans")
         try:
             orphaned = self._cas_orphans(reachable, deadline=deadline) if run_deep else []
         except IntegrityDeadlineExceeded:
@@ -7358,8 +7692,11 @@ class RealmStore:
             cancellation.check()
             orphaned = []
             cas_read_errors.append({"reason": "orphan_scan_timeout", "message": str(exc)})
+        timing.end("cas_orphans")
+        timing.begin("event_chain")
         cas_ok = not missing and not corrupt and not cas_read_errors
         event_errors = []
+        found.append(event_errors)
         if run_deep and {"runs", "events"}.issubset(actual_tables):
             for run in self.conn.execute("SELECT id FROM runs"):
                 previous = ""
@@ -7370,6 +7707,8 @@ class RealmStore:
                     if expected != event["event_hash"]:
                         event_errors.append({"run_id": run[0], "event_id": event["id"], "reason": "hash_mismatch"})
                     previous = event["event_hash"]
+        timing.end("event_chain")
+        timing.begin("timeline_event_chain")
         publication_events = {}
         timeline_chain_valid = {}
         if "timeline_events" in actual_tables:
@@ -7397,8 +7736,11 @@ class RealmStore:
                             "payload": payload,
                             "chain_valid": timeline_chain_valid[timeline_id],
                         })
+        timing.end("timeline_event_chain")
+        timing.begin("relational_rows")
         relational_errors = []
         revision_errors = []
+        found += [relational_errors, revision_errors]
         if run_deep and "task_specs" in actual_tables:
             for spec_row in self.conn.execute("SELECT digest, body_json FROM task_specs"):
                 if hashlib.sha256(spec_row["body_json"].encode("utf-8")).hexdigest() != spec_row["digest"]:
@@ -7416,6 +7758,8 @@ class RealmStore:
                         for row in bad
                     )
 
+        timing.end("relational_rows")
+        timing.begin("revision_closure")
         def revision_issue(table, identity, reason, **details):
             item = {"table": table, "identity": identity, "reason": reason}
             item.update(details)
@@ -7789,6 +8133,8 @@ class RealmStore:
                 duplicate_dependencies = len(actual) != len(actual_set)
                 if missing_dependencies or invalid_extra or duplicate_dependencies or [int(row["ordinal"]) for row in actual_rows] != list(range(len(actual_rows))):
                     revision_issue("composition_revision_dependencies", parent_id, "dependency_graph_mismatch", expected=expected, actual=actual, actual_ordinals=[int(row["ordinal"]) for row in actual_rows])
+        timing.end("revision_closure")
+        timing.begin("managed_outputs")
         if realm_identity["ok"] and {"realm", "realm_lifecycle"}.issubset(actual_tables):
             lifecycle_rows = self.conn.execute(
                 "SELECT realm_id, state FROM realm_lifecycle"
@@ -7827,6 +8173,8 @@ class RealmStore:
                 {"association_id": row["association_id"], "reason": "lifecycle_orphan"}
                 for row in orphan_lifecycle
             )
+        timing.end("managed_outputs")
+        timing.begin("catalog")
         sqlite_ok = quick == "ok"
         catalog_check = {"status": "not_configured", "ok": True, "issues": []}
         activation_check = {"status": "not_configured", "ok": True, "issues": []}
@@ -7847,12 +8195,16 @@ class RealmStore:
                 "SELECT 1 FROM parent_composition_heads WHERE revision_id IS NOT NULL "
                 "AND publication_id IS NULL LIMIT 1"
             ).fetchone() is not None
+        timing.end("catalog")
+        timing.begin("timeline_history")
         if {"timeline_commit_history", "timeline_document_input_contents", "timeline_document_input_links"}.issubset(actual_tables):
             from .timeline_commit_store import TimelineCommitStore
             history_errors = []
             try:
                 history_progress = getattr(self, "_history_progress", None)
-                TimelineCommitStore(self, validate_prepared=None).integrity_errors(
+                TimelineCommitStore(
+                    self, validate_prepared=None, snapshot_version=getattr(self, "_snapshot_version", None),
+                ).integrity_errors(
                     deadline=deadline, errors=history_errors,
                     **({"progress": history_progress} if history_progress is not None else {}),
                 )
@@ -7871,6 +8223,7 @@ class RealmStore:
                     raise
                 history_incomplete = True
             revision_errors.extend(history_errors)
+        timing.end("timeline_history")
         healthy = not history_incomplete and sqlite_ok and not fk and schema_ok and identity_ok and cas_ok and not event_errors and not relational_errors and not revision_errors and catalog_check["ok"] and activation_check["ok"]
         issues = []
         if not sqlite_ok: issues.append("sqlite_integrity")
@@ -8178,3 +8531,851 @@ class TimelineReadSnapshot:
     _managed_output_value = RealmStore._managed_output_value
     _managed_output_select = staticmethod(RealmStore._managed_output_select)
     _generation_publish_output_key = staticmethod(RealmStore._generation_publish_output_key)
+
+
+# ---------------------------------------------------------------------------
+# Reserved typed requirements-operation store (S35-4j, Plan 90 RS1.5 §11).
+#
+# This owns the immutable admission envelope, the append-only event chain and
+# the operation/conflict index for `astrid.requirements-admission` operations.
+# It is deliberately unwired: no daemon, service, backup, HTTP route or CLI
+# command reads it, and no existing grant, selection or app-state function
+# changes.  It is also deliberately *not* part of the realm format: the realm
+# is a pinned, fingerprinted v33 inventory, so the typed rows live in one
+# dedicated, owner-provisioned database.
+#
+# Currentness is not proved by this file.  The retained witness in
+# `requirements_custody` is the separate filesystem anchor, and the two stores
+# never share one atomic transaction.  The ordered protocol is:
+#
+#   W-prepare  the pending transition and its reservation are durably recorded
+#              in the retained witness before any typed row is written;
+#   DB-commit  one SQLite transaction inserts or advances the typed record,
+#              its event and its conflict keys;
+#   W-finalize the exact prepared transition is committed in the witness, and
+#              success is returned only once both stores agree.
+#
+# Every entry point refuses admission while the witness holds a pending
+# transition it did not make itself, or disagrees with the typed rows, and no
+# path lowers a sequence, repairs a torn record or falls back to an empty one.
+# ---------------------------------------------------------------------------
+REQUIREMENTS_OPERATION_DB_NAME = "operations.sqlite3"
+REQUIREMENTS_OPERATION_LOCK_NAME = "operations.lock"
+REQUIREMENTS_OPERATION_ADMISSION_DOMAIN = "astrid.requirements-admission.draft1"
+REQUIREMENTS_OPERATION_EVENT_DOMAIN = "astrid.requirements-event.draft1"
+REQUIREMENTS_OPERATION_LIMITS = {
+    "envelope_bytes": 2_097_152,
+    "plan_bytes": 1_048_576,
+    "event_bytes": 65_536,
+    "journal_bytes": 8_388_608,
+    "events": 8_192,
+    "actions": 256,
+    "attempts_per_action": 16,
+    "depth": 32,
+    "members": 4_096,
+    "string_bytes": 4_096,
+    "identifier_bytes": 256,
+    "counter": (1 << 53) - 1,
+}
+REQUIREMENTS_OPERATION_BINDING_FIELDS = ("home_id", "home_epoch", "realm_id", "issuer_policy")
+REQUIREMENTS_OPERATION_HEADER_FIELDS = frozenset({
+    "schema", "operation_id", "request_id", "issuer_id", "issuer_policy_version",
+    "producer_adapter_identity", "home_id", "home_epoch", "realm_id", "actor_id",
+    "original_plan", "original_digest", "source_capture", "selected_target_binding",
+    "expected_entry_binding", "authority_basis", "required_grant_bindings",
+    "action_mapping", "lookup_binding",
+})
+REQUIREMENTS_OPERATION_LOOKUP_FIELDS = (
+    "home_id", "home_epoch", "realm_id", "actor_id", "original_digest",
+    "source_capture", "selected_target_binding", "expected_entry_binding",
+)
+REQUIREMENTS_OPERATION_ACTION_FIELDS = frozenset({
+    "action_ref", "original_index", "requirement_id", "kind", "descriptor", "dependencies",
+})
+REQUIREMENTS_OPERATION_EVENT_KINDS = frozenset({
+    "admitted", "action_started", "action_verified", "action_failed",
+    "action_indeterminate", "restart_required", "restart_observed",
+    "recovery_observed", "publication_prepared", "publication_observed",
+})
+REQUIREMENTS_OPERATION_ACTION_KINDS = frozenset({
+    "action_started", "action_verified", "action_failed", "action_indeterminate",
+    "restart_required", "restart_observed", "recovery_observed",
+})
+REQUIREMENTS_OPERATION_TRANSITIONS = {
+    "admitted": frozenset({"action_started", "action_indeterminate",
+                           "restart_required", "publication_prepared"}),
+    "action_started": frozenset({"action_verified", "action_failed", "action_indeterminate"}),
+    "action_failed": frozenset({"action_started", "recovery_observed"}),
+    "action_indeterminate": frozenset({"recovery_observed"}),
+    "action_verified": frozenset({"action_started", "restart_required", "publication_prepared"}),
+    "restart_required": frozenset({"restart_observed"}),
+    "restart_observed": frozenset({"action_started", "publication_prepared"}),
+    "recovery_observed": frozenset({"action_started", "restart_required", "publication_prepared"}),
+    "publication_prepared": frozenset({"publication_observed"}),
+    "publication_observed": frozenset(),
+}
+_REQUIREMENTS_SHA256_HEX = frozenset("0123456789abcdef")
+
+
+def _requirements_canonical(value, *, field):
+    """Canonical bytes for one operation record: ASCII escaping, finite numbers."""
+    try:
+        text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                          allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"requirements operation {field} is not canonical JSON") from exc
+    return text.encode("utf-8")
+
+
+def _requirements_text(value, field, *, limit=None):
+    if not isinstance(value, str) or not value:
+        raise ValidationError(f"requirements operation {field} must be a non-empty string")
+    limit = REQUIREMENTS_OPERATION_LIMITS["identifier_bytes"] if limit is None else limit
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeError as exc:
+        raise ValidationError(f"requirements operation {field} is not valid UTF-8") from exc
+    if len(encoded) > limit or "\ufeff" in value or any(ord(character) < 32 for character in value):
+        raise ValidationError(f"requirements operation {field} is out of bounds")
+    return value
+
+
+def _requirements_sha256(value, field):
+    value = _requirements_text(value, field, limit=64)
+    if len(value) != 64 or not set(value) <= _REQUIREMENTS_SHA256_HEX:
+        raise ValidationError(f"requirements operation {field} must be a lowercase SHA-256")
+    return value
+
+
+def _requirements_operation_id(value):
+    value = _requirements_text(value, "operation id", limit=32)
+    if len(value) != 32 or not set(value) <= _REQUIREMENTS_SHA256_HEX:
+        raise ValidationError("requirements operation id must be 32 lowercase hexadecimal characters")
+    return value
+
+
+def _requirements_counter(value, field, *, minimum=0):
+    if type(value) is not int or value < minimum or value > REQUIREMENTS_OPERATION_LIMITS["counter"]:
+        raise ValidationError(f"requirements operation {field} must be a bounded JSON-safe integer")
+    return value
+
+
+def _requirements_measure(value, *, depth=1):
+    """Depth, container and decoded-string bounds for one operation record."""
+    limits = REQUIREMENTS_OPERATION_LIMITS
+    if depth > limits["depth"]:
+        raise ValidationError("requirements operation document is nested deeper than the profile allows")
+    if isinstance(value, dict):
+        if len(value) > limits["members"]:
+            raise ValidationError("requirements operation object has too many members")
+        for key, member in value.items():
+            _requirements_text(key, "member name", limit=limits["string_bytes"])
+            _requirements_measure(member, depth=depth + 1)
+    elif isinstance(value, (list, tuple)):
+        if len(value) > limits["members"]:
+            raise ValidationError("requirements operation array has too many members")
+        for member in value:
+            _requirements_measure(member, depth=depth + 1)
+    elif isinstance(value, str):
+        if len(value.encode("utf-8", "surrogatepass")) > limits["string_bytes"]:
+            raise ValidationError("requirements operation string is out of bounds")
+    elif value is None or isinstance(value, bool):
+        return
+    elif isinstance(value, int):
+        _requirements_counter(value, "number", minimum=-limits["counter"])
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValidationError("requirements operation number is not finite")
+    else:
+        raise ValidationError("requirements operation document contains an unsupported value")
+
+
+def _requirements_document(value, field, *, limit):
+    encoded = _requirements_canonical(value, field=field)
+    if len(encoded) > limit:
+        raise ValidationError(f"requirements operation {field} exceeds its byte bound")
+    return encoded
+
+
+def _requirements_binding(binding):
+    if not isinstance(binding, dict) or set(binding) != set(REQUIREMENTS_OPERATION_BINDING_FIELDS):
+        raise ValidationError("requirements operation binding is invalid")
+    home_epoch = binding["home_epoch"]
+    if type(home_epoch) is not int or home_epoch < 0:
+        raise ValidationError("requirements operation home epoch is invalid")
+    return {"home_id": _requirements_text(binding["home_id"], "home id"),
+            "home_epoch": home_epoch,
+            "realm_id": _requirements_text(binding["realm_id"], "realm id"),
+            "issuer_policy": _requirements_text(binding["issuer_policy"], "issuer policy")}
+
+
+def requirements_operation_action_refs(header):
+    """The frozen original action identities, in their immutable declared order."""
+    return [action["action_ref"] for action in header["action_mapping"]]
+
+
+def requirements_operation_lookup_binding(header):
+    """The full canonical lookup tuple (§11.3): home, actor, D0 and every binding."""
+    return {field: header[field] for field in REQUIREMENTS_OPERATION_LOOKUP_FIELDS}
+
+
+def requirements_operation_validate_header(header):
+    """Validate and return one closed, bounded `astrid.requirements-admission.draft1`."""
+    if not isinstance(header, dict) or set(header) != REQUIREMENTS_OPERATION_HEADER_FIELDS:
+        raise ValidationError("requirements admission header is not the closed draft1 record")
+    if header["schema"] != REQUIREMENTS_OPERATION_ADMISSION_DOMAIN:
+        raise ValidationError("requirements admission header version is unsupported")
+    normalized = dict(header)
+    normalized["operation_id"] = _requirements_operation_id(header["operation_id"])
+    for field in ("request_id", "issuer_id", "issuer_policy_version",
+                  "producer_adapter_identity", "home_id", "realm_id", "actor_id"):
+        normalized[field] = _requirements_text(header[field], field)
+    normalized["home_epoch"] = _requirements_counter(header["home_epoch"], "home epoch")
+    normalized["original_digest"] = _requirements_sha256(header["original_digest"], "original digest")
+    for field in ("original_plan", "source_capture", "selected_target_binding",
+                  "expected_entry_binding", "authority_basis", "lookup_binding"):
+        if not isinstance(header[field], dict):
+            raise ValidationError(f"requirements admission header {field} must be an object")
+    for field in ("required_grant_bindings", "action_mapping"):
+        if not isinstance(header[field], list):
+            raise ValidationError(f"requirements admission header {field} must be an array")
+    if len(header["action_mapping"]) > REQUIREMENTS_OPERATION_LIMITS["actions"]:
+        raise ValidationError("requirements admission header declares too many actions")
+    refs = []
+    indexes = set()
+    for action in header["action_mapping"]:
+        if not isinstance(action, dict) or set(action) != REQUIREMENTS_OPERATION_ACTION_FIELDS:
+            raise ValidationError("requirements admission action is not the closed draft1 record")
+        ref = _requirements_text(action["action_ref"], "action reference")
+        _requirements_counter(action["original_index"], "original action index")
+        _requirements_text(action["requirement_id"], "requirement id")
+        _requirements_text(action["kind"], "action kind", limit=64)
+        if not isinstance(action["descriptor"], dict) or not isinstance(action["dependencies"], list):
+            raise ValidationError("requirements admission action descriptor is invalid")
+        if ref in refs or action["original_index"] in indexes:
+            raise ValidationError("requirements admission action mapping is not one-to-one")
+        refs.append(ref)
+        indexes.add(action["original_index"])
+    for action in header["action_mapping"]:
+        for dependency in action["dependencies"]:
+            dependency = _requirements_text(dependency, "action dependency")
+            if dependency not in refs or dependency == action["action_ref"]:
+                raise ValidationError("requirements admission action dependency is not a declared action")
+    if header["lookup_binding"] != requirements_operation_lookup_binding(header):
+        raise ValidationError("requirements admission lookup binding does not match the header")
+    _requirements_measure(normalized)
+    _requirements_document(normalized["original_plan"], "original plan",
+                           limit=REQUIREMENTS_OPERATION_LIMITS["plan_bytes"])
+    _requirements_document(normalized, "admission envelope",
+                           limit=REQUIREMENTS_OPERATION_LIMITS["envelope_bytes"])
+    return normalized
+
+
+def requirements_operation_header_sha256(header):
+    encoded = _requirements_canonical(header, field="admission header")
+    return hashlib.sha256(REQUIREMENTS_OPERATION_ADMISSION_DOMAIN.encode("utf-8") + b"\0"
+                          + encoded).hexdigest()
+
+
+def requirements_operation_lookup_sha256(header):
+    encoded = _requirements_canonical(requirements_operation_lookup_binding(header),
+                                      field="lookup binding")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def requirements_operation_conflict_keys(header):
+    """Stable conflict keys: the full lookup, the request, installation and entry."""
+    installation = hashlib.sha256(_requirements_canonical(
+        header["selected_target_binding"], field="installation binding")).hexdigest()
+    entry = hashlib.sha256(_requirements_canonical(
+        header["expected_entry_binding"], field="entry binding")).hexdigest()
+    return (("lookup", requirements_operation_lookup_sha256(header)),
+            ("request", header["request_id"]),
+            ("installation", installation),
+            ("entry", entry))
+
+
+def requirements_operation_event_body(record, *, sequence, previous_event_sha256, kind,
+                                      action_ref, attempt, phase, publication_ref,
+                                      input_identity_ref, target_binding_ref, writer_ref,
+                                      evidence_ref, known_effects, error_code, retry_disposition):
+    """One closed, bounded `astrid.requirements-event.draft1` body."""
+    return {
+        "schema": REQUIREMENTS_OPERATION_EVENT_DOMAIN,
+        "operation_id": record["operation_id"],
+        "home_id": record["home_id"],
+        "home_epoch": record["home_epoch"],
+        "realm_id": record["realm_id"],
+        "actor_id": record["actor_id"],
+        "header_sha256": record["header_sha256"],
+        "original_digest": record["original_digest"],
+        "sequence": sequence,
+        "previous_event_sha256": previous_event_sha256,
+        "kind": kind,
+        "action_ref": action_ref,
+        "attempt": attempt,
+        "phase": phase,
+        "publication_ref": publication_ref,
+        "input_identity_ref": input_identity_ref,
+        "target_binding_ref": target_binding_ref,
+        "writer_ref": writer_ref,
+        "evidence_ref": evidence_ref,
+        "known_effects": known_effects,
+        "error_code": error_code,
+        "retry_disposition": retry_disposition,
+    }
+
+
+def requirements_operation_event_sha256(body):
+    encoded = _requirements_canonical(body, field="event")
+    return hashlib.sha256(REQUIREMENTS_OPERATION_EVENT_DOMAIN.encode("utf-8") + b"\0"
+                          + encoded).hexdigest()
+
+
+def _requirements_event_body_checked(body):
+    _requirements_measure(body)
+    _requirements_document(body, "event", limit=REQUIREMENTS_OPERATION_LIMITS["event_bytes"])
+    for field in ("input_identity_ref", "target_binding_ref", "writer_ref", "evidence_ref",
+                  "error_code", "retry_disposition", "publication_ref"):
+        if body[field] is not None:
+            _requirements_text(body[field], field)
+    if body["known_effects"] is not None and not isinstance(body["known_effects"], dict):
+        raise ValidationError("requirements event known effects must be an object")
+    return body
+
+
+class RequirementsOperationStore:
+    """The one typed writer for a requirements-operation store (§11.3-11.6).
+
+    See the module comment above for the two-store protocol.  Nothing here
+    claims that the retained witness and these rows share a transaction: a
+    crash between them leaves the witness pending, and every later call refuses
+    until the exact prepared transition is committed or recovered.
+    """
+
+    def __init__(self, root, *, support_root, binding, required_key_id=None):
+        from . import requirements_custody as custody
+
+        self._custody = custody
+        self.root = Path(root)
+        self.support_root = Path(support_root)
+        self.binding = _requirements_binding(binding)
+        if self.root.is_symlink() or not self.root.is_dir():
+            raise ConflictError("requirements operation root is not an ordinary directory")
+        self.db_path = self.root / REQUIREMENTS_OPERATION_DB_NAME
+        self.lock_path = self.root / REQUIREMENTS_OPERATION_LOCK_NAME
+        if self.db_path.is_symlink() or not self.db_path.is_file():
+            raise ConflictError("requirements operation store is missing")
+        if self.lock_path.is_symlink() or not self.lock_path.is_file():
+            raise ConflictError("requirements operation lock is missing")
+        self.required_key_id = required_key_id
+        self._mutex = threading.RLock()
+        self._verify_meta()
+        self.key_id = self._custody_state()["key_id"]
+
+    # -- provisioning ------------------------------------------------------
+
+    @classmethod
+    def initialize(cls, root, *, support_root, binding):
+        """Create one fresh typed store beside an already enrolled witness."""
+        from . import requirements_custody as custody
+
+        root = Path(root)
+        binding = _requirements_binding(binding)
+        if root.is_symlink() or not root.is_dir():
+            raise ConflictError("requirements operation root must be an existing ordinary directory")
+        state = custody.read_witness(support_root, binding)
+        db_path = root / REQUIREMENTS_OPERATION_DB_NAME
+        lock_path = root / REQUIREMENTS_OPERATION_LOCK_NAME
+        if (db_path.exists() or db_path.is_symlink()
+                or lock_path.exists() or lock_path.is_symlink()):
+            raise ConflictError("requirements operation store is already provisioned")
+        try:
+            for path in (db_path, lock_path):
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            connection = sqlite3.connect(str(db_path))
+            try:
+                connection.execute("PRAGMA foreign_keys=ON")
+                connection.executescript(REQUIREMENTS_OPERATION_SCHEMA_SQL)
+                connection.execute(
+                    "INSERT INTO requirements_operation_meta(id, format_id, version, home_id, "
+                    "home_epoch, realm_id, issuer_policy, created_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?)",
+                    (REQUIREMENTS_OPERATION_FORMAT_ID, REQUIREMENTS_OPERATION_SCHEMA_VERSION,
+                     binding["home_id"], binding["home_epoch"], binding["realm_id"],
+                     binding["issuer_policy"], now()),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            fd = os.open(db_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            platform.fsync_directory(root)
+        except ConflictError:
+            raise
+        except (OSError, ValueError, TypeError, sqlite3.DatabaseError) as exc:
+            raise ConflictError("requirements operation store cannot be provisioned safely") from exc
+        store = cls(root, support_root=support_root, binding=binding)
+        return {**store.binding, "key_id": state["key_id"], "format_id": store.format_id,
+                "version": REQUIREMENTS_OPERATION_SCHEMA_VERSION, "store": store}
+
+    # -- readers -----------------------------------------------------------
+
+    def read(self, operation_id):
+        """One admitted operation with its complete event chain, cross-checked."""
+        operation_id = _requirements_operation_id(operation_id)
+        row = self._row(operation_id)
+        if row is None:
+            raise ConflictError("requirements operation is not admitted")
+        state = self._custody_state()
+        self._assert_agrees(row, state)
+        return {"record": row, "events": self._events(operation_id),
+                "witness_sequence": state["sequence"], "pending": state["pending"]}
+
+    def currentness(self):
+        """The current custody view, refused unless both stores agree exactly."""
+        state = self._custody_state()
+        with self._connection() as connection:
+            rows = [dict(row) for row in connection.execute(
+                "SELECT * FROM requirements_operations ORDER BY operation_id").fetchall()]
+        observed = {row["operation_id"]: [row["header_sha256"], row["witness_sequence"],
+                                          row["head_event_sha256"], row["phase"], row["state"]]
+                    for row in rows}
+        retained = {operation_id: [record["header_sha256"], record["committed_sequence"],
+                                   record["committed_event_sha256"], record["committed_phase"],
+                                   record["state"]]
+                    for operation_id, record in state["operations"].items()}
+        if observed != retained:
+            raise ConflictError("requirements operation custody disagrees with the retained witness")
+        return {"home_id": self.binding["home_id"], "home_epoch": self.binding["home_epoch"],
+                "realm_id": self.binding["realm_id"], "issuer_policy": self.binding["issuer_policy"],
+                "key_id": state["key_id"], "witness_sequence": state["sequence"],
+                "pending": state["pending"], "operations": observed}
+
+    # -- the two-store write protocol --------------------------------------
+
+    def admit(self, header, *, phase="admitted", publication_ref=None,
+              input_identity_ref=None, target_binding_ref=None, writer_ref=None,
+              evidence_ref=None, known_effects=None, error_code=None, retry_disposition=None):
+        """Issue one immutable admission, or resolve an exact retained replay."""
+        header = requirements_operation_validate_header(header)
+        self._assert_binding(header)
+        record = self._record(header)
+        envelope = _requirements_canonical(header, field="admission envelope")
+        conflicts = requirements_operation_conflict_keys(header)
+        body = _requirements_event_body_checked(requirements_operation_event_body(
+            record, sequence=0, previous_event_sha256=None, kind="admitted", action_ref=None,
+            attempt=1, phase=_requirements_text(phase, "phase", limit=64),
+            publication_ref=publication_ref, input_identity_ref=input_identity_ref,
+            target_binding_ref=target_binding_ref, writer_ref=writer_ref,
+            evidence_ref=evidence_ref, known_effects=known_effects, error_code=error_code,
+            retry_disposition=retry_disposition))
+        transition = self._transition(body, phase=body["phase"],
+                                      publication_ref=publication_ref, terminal=False)
+        with self._serializer():
+            state = self._custody_state()
+            committed = self._row(record["operation_id"])
+            if committed is not None:
+                if committed["envelope_json"] != envelope.decode("utf-8"):
+                    raise ConflictError("requirements operation identity conflicts with the retained record")
+                if state["pending"]:
+                    # W-prepare and DB-commit both survived and only W-finalize was lost:
+                    # finish that exact retained transition, never issue a second admission.
+                    retained = state["operations"].get(record["operation_id"])
+                    if retained is None or retained["prepared"] is None:
+                        raise ConflictError("requirements operation custody has a pending transition")
+                    self._assert_retained_prepared(retained, transition)
+                    return self._witness_finalize(
+                        record, transition, row=committed,
+                        prepared_sequence=retained["prepared"]["sequence"])
+                self._assert_agrees(committed, state)
+                return self._receipt(committed, replay=True)
+            retained = state["operations"].get(record["operation_id"])
+            if retained is not None and retained["committed_phase"] != "reserved":
+                raise ConflictError("requirements operation is retained but missing from the typed store")
+            if state["pending"] and state["pending"] != [record["operation_id"]]:
+                raise ConflictError("requirements operation custody has a pending transition")
+            prepared = self._witness_prepare(record, transition, retained=retained, state=state)
+            row = self._commit_admission(record, envelope, body, prepared, conflicts)
+            return self._witness_finalize(record, transition, row=row,
+                                          prepared_sequence=prepared["sequence"])
+
+    def append_event(self, operation_id, *, kind, phase=None, action_ref=None, attempt=1,
+                     publication_ref=None, input_identity_ref=None, target_binding_ref=None,
+                     writer_ref=None, evidence_ref=None, known_effects=None, error_code=None,
+                     retry_disposition=None):
+        """Append one verified next event through the same three phases."""
+        operation_id = _requirements_operation_id(operation_id)
+        if kind not in REQUIREMENTS_OPERATION_EVENT_KINDS or kind == "admitted":
+            raise ValidationError("requirements event kind is not an appendable transition")
+        phase = _requirements_text(kind if phase is None else phase, "phase", limit=64)
+        with self._serializer():
+            state = self._custody_state()
+            row = self._row(operation_id)
+            if row is None:
+                if state["pending"] and state["pending"] != [operation_id]:
+                    raise ConflictError("requirements operation custody has a pending transition")
+                retained = state["operations"].get(operation_id)
+                if retained is None or retained["committed_phase"] == "reserved":
+                    raise ConflictError("requirements operation is not admitted")
+                raise ConflictError(
+                    "requirements operation is retained but missing from the typed store")
+            self._assert_agrees(row, state)
+            if row["state"] == "terminal":
+                raise ConflictError("requirements operation is already terminal")
+            header = json.loads(row["envelope_json"])
+            refs = requirements_operation_action_refs(header)
+            if kind in REQUIREMENTS_OPERATION_ACTION_KINDS:
+                action_ref = _requirements_text(action_ref, "action reference")
+                if action_ref not in refs:
+                    raise ConflictError("requirements event names an action outside the admission")
+            elif action_ref is not None:
+                raise ConflictError("requirements event kind does not bind an action")
+            attempt = _requirements_counter(attempt, "attempt", minimum=1)
+            replayed = self._existing_event(row["operation_id"], kind=kind, action_ref=action_ref,
+                                            attempt=attempt)
+            if replayed is not None:
+                if requirements_operation_event_sha256(replayed) != requirements_operation_event_sha256(
+                        _requirements_event_body_checked(requirements_operation_event_body(
+                            row, sequence=replayed["sequence"],
+                            previous_event_sha256=replayed["previous_event_sha256"], kind=kind,
+                            action_ref=action_ref, attempt=attempt, phase=phase,
+                            publication_ref=publication_ref, input_identity_ref=input_identity_ref,
+                            target_binding_ref=target_binding_ref, writer_ref=writer_ref,
+                            evidence_ref=evidence_ref, known_effects=known_effects,
+                            error_code=error_code, retry_disposition=retry_disposition))):
+                    raise ConflictError("requirements event conflicts with the committed event")
+                return self._receipt(row, replay=True)
+            if (kind not in REQUIREMENTS_OPERATION_ACTION_KINDS
+                    and self._existing_event(row["operation_id"], kind=kind, action_ref=None,
+                                             attempt=attempt) is not None):
+                raise ConflictError("requirements event transition is already committed")
+            if kind not in REQUIREMENTS_OPERATION_TRANSITIONS[row["phase"]]:
+                raise ConflictError("requirements event is not a legal successor of the committed phase")
+            attempt = self._attempt(row, action_ref=action_ref, attempt=attempt)
+            terminal = kind == "publication_observed"
+            body = _requirements_event_body_checked(requirements_operation_event_body(
+                row, sequence=row["journal_sequence"] + 1,
+                previous_event_sha256=row["head_event_sha256"], kind=kind, action_ref=action_ref,
+                attempt=attempt, phase=phase, publication_ref=publication_ref,
+                input_identity_ref=input_identity_ref, target_binding_ref=target_binding_ref,
+                writer_ref=writer_ref, evidence_ref=evidence_ref, known_effects=known_effects,
+                error_code=error_code, retry_disposition=retry_disposition))
+            transition = self._transition(body, phase=phase, publication_ref=publication_ref,
+                                          terminal=terminal)
+            self._assert_journal_room(row["operation_id"], body)
+            prepared = self._witness_prepare(row, transition, retained=state["operations"].get(
+                row["operation_id"]), state=state)
+            committed = self._commit_event(row, body, prepared, terminal=terminal)
+            return self._witness_finalize(row, transition, row=committed,
+                                          prepared_sequence=prepared["sequence"])
+
+    def _witness_prepare(self, record, transition, *, retained, state):
+        if state["pending"] and state["pending"] != [record["operation_id"]]:
+            raise ConflictError("requirements operation custody has a pending transition")
+        if retained is None:
+            reservation = self._custody.reserve_operation(
+                self.support_root, self.binding, operation_id=record["operation_id"],
+                header_sha256=record["header_sha256"], lookup_sha256=record["lookup_sha256"],
+                request_id=record["request_id"], resource_key=record["resource_key"],
+                required_key_id=self.required_key_id)
+            sequence = reservation["sequence"]
+        elif retained["state"] == "terminal":
+            raise ConflictError("requirements operation is terminal in the retained witness")
+        else:
+            if (retained["header_sha256"] != record["header_sha256"]
+                    or retained["lookup_sha256"] != record["lookup_sha256"]
+                    or retained["request_id"] != record["request_id"]
+                    or retained["resource_key"] != record["resource_key"]):
+                raise ConflictError("requirements operation reservation does not match the retained witness")
+            sequence = retained["committed_sequence"]
+            self._assert_retained_prepared(retained, transition)
+        prepared = self._custody.prepare_transition(
+            self.support_root, self.binding, operation_id=record["operation_id"],
+            transition=transition, expected_sequence=sequence, required_key_id=self.required_key_id)
+        return {"sequence": prepared["sequence"], "transition": transition}
+
+    def _witness_finalize(self, record, transition, *, row, prepared_sequence):
+        committed = self._custody.finalize_transition(
+            self.support_root, self.binding, operation_id=record["operation_id"],
+            transition=transition, expected_sequence=prepared_sequence,
+            required_key_id=self.required_key_id)
+        if (committed["sequence"] != row["witness_sequence"]
+                or committed["event_sha256"] != row["head_event_sha256"]
+                or committed["phase"] != row["phase"]
+                or committed["state"] != row["state"]):
+            raise ConflictError("requirements operation custody does not match the committed record")
+        return self._receipt(row, replay=False)
+
+    @staticmethod
+    def _assert_retained_prepared(retained, transition):
+        """A retained successor, when present, must be exactly the one being committed."""
+        prepared = retained["prepared"]
+        if prepared is None:
+            return
+        saved = prepared["transition"]
+        for field in ("event_sha256", "phase", "publication_ref", "terminal"):
+            if saved[field] != transition[field]:
+                raise ConflictError("requirements operation has a different prepared transition")
+
+    def _commit_admission(self, record, envelope, body, prepared, conflicts):
+        event_sha256 = prepared["transition"]["event_sha256"]
+        stamp = now()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                clash = connection.execute(
+                    "SELECT operation_id FROM requirements_operations WHERE operation_id=? "
+                    "OR request_id=? OR lookup_sha256=?",
+                    (record["operation_id"], record["request_id"], record["lookup_sha256"])).fetchone()
+                if clash is not None:
+                    raise ConflictError("requirements operation is already admitted")
+                for kind, key in conflicts:
+                    claimed = connection.execute(
+                        "SELECT operation_id FROM requirements_operation_conflicts "
+                        "WHERE kind=? AND key=? AND resolved_at IS NULL", (kind, key)).fetchone()
+                    if claimed is not None:
+                        raise ConflictError(f"requirements operation {kind} is already reserved")
+                connection.execute(
+                    "INSERT INTO requirements_operations(operation_id, request_id, lookup_sha256, "
+                    "header_sha256, original_digest, envelope_json, envelope_bytes, home_id, home_epoch, "
+                    "realm_id, actor_id, issuer_id, resource_key, witness_sequence, journal_sequence, "
+                    "head_event_sha256, phase, publication_ref, state, admitted_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (record["operation_id"], record["request_id"], record["lookup_sha256"],
+                     record["header_sha256"], record["original_digest"], envelope.decode("utf-8"),
+                     len(envelope), record["home_id"], record["home_epoch"], record["realm_id"],
+                     record["actor_id"], record["issuer_id"], record["resource_key"],
+                     prepared["sequence"], 0, event_sha256, body["phase"], body["publication_ref"],
+                     "active", stamp, stamp))
+                self._insert_event(connection, record["operation_id"], body, event_sha256, stamp)
+                for kind, key in conflicts:
+                    connection.execute(
+                        "INSERT INTO requirements_operation_conflicts(kind, key, operation_id, "
+                        "resolved_at, created_at) VALUES (?, ?, ?, NULL, ?)",
+                        (kind, key, record["operation_id"], stamp))
+                self._insert_transition(connection, record["operation_id"], prepared, 0, stamp)
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+        row = self._row(record["operation_id"])
+        if row is None:
+            raise ConflictError("requirements operation commit did not persist")
+        return row
+
+    def _commit_event(self, previous, body, prepared, *, terminal):
+        event_sha256 = prepared["transition"]["event_sha256"]
+        stamp = now()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                updated = connection.execute(
+                    "UPDATE requirements_operations SET journal_sequence=?, head_event_sha256=?, "
+                    "phase=?, publication_ref=?, state=?, witness_sequence=?, updated_at=? "
+                    "WHERE operation_id=? AND journal_sequence=? AND head_event_sha256=?",
+                    (body["sequence"], event_sha256, body["phase"], body["publication_ref"],
+                     "terminal" if terminal else "active", prepared["sequence"],
+                     stamp, previous["operation_id"], previous["journal_sequence"],
+                     previous["head_event_sha256"]))
+                if updated.rowcount != 1:
+                    raise ConflictError("requirements operation advanced under a stale predecessor")
+                self._insert_event(connection, previous["operation_id"], body, event_sha256, stamp)
+                if terminal:
+                    connection.execute(
+                        "UPDATE requirements_operation_conflicts SET resolved_at=? "
+                        "WHERE operation_id=? AND kind IN ('installation', 'entry') "
+                        "AND resolved_at IS NULL", (stamp, previous["operation_id"]))
+                self._insert_transition(connection, previous["operation_id"], prepared,
+                                        body["sequence"], stamp)
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+        row = self._row(previous["operation_id"])
+        if row is None:
+            raise ConflictError("requirements operation commit did not persist")
+        return row
+
+    # -- internals ---------------------------------------------------------
+
+    @property
+    def format_id(self):
+        return REQUIREMENTS_OPERATION_FORMAT_ID
+
+    def _record(self, header):
+        return {"operation_id": header["operation_id"], "request_id": header["request_id"],
+                "lookup_sha256": requirements_operation_lookup_sha256(header),
+                "header_sha256": requirements_operation_header_sha256(header),
+                "original_digest": header["original_digest"], "home_id": header["home_id"],
+                "home_epoch": header["home_epoch"], "realm_id": header["realm_id"],
+                "actor_id": header["actor_id"], "issuer_id": header["issuer_id"],
+                "resource_key": dict(requirements_operation_conflict_keys(header))["installation"]}
+
+    def _transition(self, body, *, phase, publication_ref, terminal):
+        event_sha256 = requirements_operation_event_sha256(body)
+        transition = {"event_sha256": event_sha256, "phase": phase,
+                      "publication_ref": publication_ref, "terminal": bool(terminal)}
+        return transition
+
+    def _attempt(self, row, *, action_ref, attempt):
+        attempt = _requirements_counter(attempt, "attempt", minimum=1)
+        if attempt > REQUIREMENTS_OPERATION_LIMITS["attempts_per_action"]:
+            raise ValidationError("requirements action attempt exceeds the profile bound")
+        if action_ref is None:
+            return attempt
+        with self._connection() as connection:
+            highest = connection.execute(
+                "SELECT MAX(attempt) FROM requirements_operation_events "
+                "WHERE operation_id=? AND action_ref=?", (row["operation_id"], action_ref)).fetchone()[0]
+        if highest is not None and not 0 <= attempt - highest <= 1:
+            raise ConflictError("requirements action attempt is not monotone")
+        return attempt
+
+    def _existing_event(self, operation_id, *, kind, action_ref, attempt):
+        """The committed event with this action/attempt identity, if one exists."""
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM requirements_operation_events WHERE operation_id=? AND kind=? "
+                "AND attempt=? AND action_ref IS ?",
+                (operation_id, kind, attempt, action_ref)).fetchall()
+        if not rows:
+            return None
+        return json.loads(rows[0]["body_json"])
+
+    def _assert_journal_room(self, operation_id, body):
+        with self._connection() as connection:
+            used, count = connection.execute(
+                "SELECT COALESCE(SUM(event_bytes), 0), COUNT(*) FROM requirements_operation_events "
+                "WHERE operation_id=?", (operation_id,)).fetchone()
+        size = len(_requirements_canonical(body, field="event")) + 1
+        if (count + 1 > REQUIREMENTS_OPERATION_LIMITS["events"]
+                or used + size > REQUIREMENTS_OPERATION_LIMITS["journal_bytes"]):
+            raise ConflictError("requirements operation journal is at its bound")
+
+    def _insert_event(self, connection, operation_id, body, event_sha256, stamp):
+        connection.execute(
+            "INSERT INTO requirements_operation_events(operation_id, sequence, event_sha256, "
+            "previous_event_sha256, kind, attempt, action_ref, body_json, event_bytes, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (operation_id, body["sequence"], event_sha256, body["previous_event_sha256"],
+             body["kind"], body["attempt"], body["action_ref"],
+             _requirements_canonical(body, field="event").decode("utf-8"),
+             len(_requirements_canonical(body, field="event")), stamp))
+
+    def _insert_transition(self, connection, operation_id, prepared, journal_sequence, stamp):
+        transition = prepared["transition"]
+        transition_sha256 = hashlib.sha256(canonical_json(transition).encode("utf-8")).hexdigest()
+        receipt = {"operation_id": operation_id, "event_sha256": transition["event_sha256"],
+                   "phase": transition["phase"], "publication_ref": transition["publication_ref"],
+                   "terminal": transition["terminal"], "journal_sequence": journal_sequence,
+                   "witness_sequence": prepared["sequence"]}
+        connection.execute(
+            "INSERT INTO requirements_operation_transitions(operation_id, transition_sha256, "
+            "witness_sequence, journal_sequence, phase, receipt_json, created_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (operation_id, transition_sha256, prepared["sequence"], journal_sequence,
+             transition["phase"], _requirements_canonical(receipt, field="receipt").decode("utf-8"),
+             stamp))
+
+    def _assert_binding(self, header):
+        for field in ("home_id", "home_epoch", "realm_id"):
+            if header[field] != self.binding[field]:
+                raise ConflictError("requirements operation belongs to a different home")
+        if header["issuer_policy_version"] != self.binding["issuer_policy"]:
+            raise ConflictError("requirements operation issuer policy is not the enrolled policy")
+
+    def _assert_agrees(self, row, state):
+        record = state["operations"].get(row["operation_id"])
+        if record is None:
+            raise ConflictError("requirements operation is missing from the retained witness")
+        if (record["header_sha256"] != row["header_sha256"]
+                or record["committed_sequence"] != row["witness_sequence"]
+                or record["committed_event_sha256"] != row["head_event_sha256"]
+                or record["committed_phase"] != row["phase"]
+                or record["state"] != row["state"]
+                or record["lookup_sha256"] != row["lookup_sha256"]
+                or record["request_id"] != row["request_id"]
+                or record["resource_key"] != row["resource_key"]):
+            raise ConflictError("requirements operation custody disagrees with the retained witness")
+
+    def _receipt(self, row, *, replay):
+        return {"operation_id": row["operation_id"], "state": row["state"],
+                "witness_sequence": row["witness_sequence"],
+                "journal_sequence": row["journal_sequence"],
+                "event_sha256": row["head_event_sha256"], "phase": row["phase"],
+                "publication_ref": row["publication_ref"], "replay": replay}
+
+    def _custody_state(self):
+        return self._custody.read_witness(self.support_root, self.binding,
+                                          required_key_id=self.required_key_id)
+
+    @contextmanager
+    def _serializer(self):
+        """The distinct short-home serializer: never holds a database transaction open."""
+        with self._mutex, platform.file_lock(self.lock_path):
+            yield
+
+    @contextmanager
+    def _connection(self):
+        connection = sqlite3.connect(str(self.db_path))
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA busy_timeout=10000")
+        try:
+            yield connection
+        finally:
+            connection.close()
+
+    def _row(self, operation_id):
+        with self._connection() as connection:
+            row = connection.execute("SELECT * FROM requirements_operations WHERE operation_id=?",
+                                     (operation_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def _events(self, operation_id):
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM requirements_operation_events WHERE operation_id=? ORDER BY sequence",
+                (operation_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def _verify_meta(self):
+        with self._connection() as connection:
+            tables = {row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if set(REQUIREMENTS_OPERATION_TABLES) - tables:
+                raise ConflictError("requirements operation store format is incomplete")
+            for table, columns in REQUIREMENTS_OPERATION_TABLES.items():
+                actual = {row[1] for row in connection.execute(f'PRAGMA table_info("{table}")')}
+                if columns - actual:
+                    raise ConflictError("requirements operation store format is incomplete")
+            rows = connection.execute(
+                "SELECT format_id, version, home_id, home_epoch, realm_id, issuer_policy "
+                "FROM requirements_operation_meta WHERE id=1").fetchall()
+        if len(rows) != 1:
+            raise ConflictError("requirements operation store identity is invalid")
+        identity = tuple(rows[0])
+        if identity[:2] != (REQUIREMENTS_OPERATION_FORMAT_ID,
+                            REQUIREMENTS_OPERATION_SCHEMA_VERSION):
+            raise ConflictError("requirements operation store version is unsupported")
+        if identity[2:] != tuple(self.binding[field]
+                                 for field in REQUIREMENTS_OPERATION_BINDING_FIELDS):
+            raise ConflictError("requirements operation store belongs to a different home")
+
+    def close(self):
+        """No long-lived connection is retained; present for symmetry."""
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()

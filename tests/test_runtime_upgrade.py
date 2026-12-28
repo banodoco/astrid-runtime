@@ -13,6 +13,7 @@ import pytest
 
 from runtime_protocol import platform, upgrade
 from runtime_protocol.errors import OwnerBusyError, RealmAdmissionError, ValidationError
+from runtime_protocol.history_guards import prepare_history_guard_rollback
 from runtime_protocol.store import SCHEMA_VERSION, RealmStore
 from runtime_protocol.upgrade import (
     inspect_canonical_schema,
@@ -47,6 +48,7 @@ def _walk_back_to_v27(connection):
         connection.execute(f"ALTER TABLE {table} DROP COLUMN spec_digest")
     connection.execute("DROP TABLE task_specs")
     connection.execute("UPDATE runtime_schema SET version=27 WHERE id=1")
+    connection.execute("DROP TABLE project_document_owners")
     connection.commit()
 
 
@@ -311,6 +313,9 @@ def _canonical_fixture(root, version):
         if version == 24:
             for column in ("thumbnail_object_id", "thumbnail_source_object_id", "thumbnail_recipe_version", "viewed_at"):
                 connection.execute(f"ALTER TABLE generation_variants DROP COLUMN {column}")
+        if version < 33:
+            # Historical manifest targets predate the v33 owner relation.
+            connection.execute("DROP TABLE IF EXISTS project_document_owners")
         connection.execute("UPDATE runtime_schema SET version=? WHERE id=1", (version,))
         connection.commit()
     finally:
@@ -400,6 +405,50 @@ def test_unknown_canonical_layout_is_rejected_without_mutation(tmp_path, mutatio
     assert database.read_bytes() == before
     assert not (root / ".runtime-owner.lock").exists()
 
+
+# astrid-runtime PR #203 head 319f9492 (the R18 predecessor) pinned this U33 fingerprint: the v33
+# inventory before project_document_owners existed. It equals the fresh inventory minus that one
+# table, so it is also what a damaged fresh realm looks like. It is not a predecessor.
+R18_U33_FINGERPRINT = "6ed4d1f145aa5fd8d9691b8b7d072f4e176ad857d4dda586f72b4a64c0e09ff3"
+
+
+def _unpinned_canonical_digest(connection):
+    """canonical_manifest's digest of an inventory it refuses to classify."""
+    from runtime_protocol.history_guards import TIMELINE_HISTORY_TRIGGER_SQL, history_guard_manifest
+    from runtime_protocol.v33_manifest import _FORMAT, _objects
+
+    ignored = tuple(TIMELINE_HISTORY_TRIGGER_SQL) if history_guard_manifest(connection)["version"] == 1 else ()
+    data = {"format_id": _FORMAT, "version": 33, "objects": _objects(connection, ignored_guards=ignored)}
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+@pytest.mark.parametrize("guards", ["installed", "absent"])
+def test_r18_u33_layout_is_refused_as_neither_predecessor_nor_fresh(tmp_path, guards):
+    root = tmp_path / f"r18-u33-{guards}"
+    realm_id = _canonical_fixture(root, SCHEMA_VERSION)
+    if guards == "absent":
+        prepare_history_guard_rollback(root, confirmation=f"REMOVE HISTORY GUARDS {realm_id}")
+    connection = sqlite3.connect(root / "realm.sqlite3")
+    try:
+        connection.execute("DROP TABLE project_document_owners")
+        connection.commit()
+        assert _unpinned_canonical_digest(connection) == R18_U33_FINGERPRINT
+    finally:
+        connection.close()
+    database = root / "realm.sqlite3"
+    before = database.read_bytes()
+    # Read-only preflight, upgrade and startup admission all refuse before any lock or mutation;
+    # in particular the missing owner relation is never repaired into the fresh layout.
+    with pytest.raises(ValidationError, match="unsupported canonical v33 manifest"):
+        inspect_canonical_schema(root, expected_realm_id=realm_id)
+    with pytest.raises(ValidationError, match="unsupported canonical v33 manifest"):
+        migrate_canonical_to_current(root, confirmation=f"MIGRATE CANONICAL {realm_id}", expected_realm_id=realm_id)
+    with pytest.raises(RealmAdmissionError, match="realm failed startup admission: schema") as caught:
+        RealmStore(root)
+    assert caught.value.details["checks"]["schema"]["missing_tables"] == ["project_document_owners"]
+    assert database.read_bytes() == before
+    assert not (root / ".v33-activation.json").exists()
+    assert not (tmp_path / ".v33-recovery").exists()
 
 @pytest.mark.parametrize("source_version", [24, 25, 26])
 def test_historical_canonical_version_rejects_preferences_table(tmp_path, source_version):

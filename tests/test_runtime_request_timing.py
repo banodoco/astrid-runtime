@@ -12,7 +12,7 @@ from runtime_protocol.server import RuntimeHandler
 def test_dispatch_logs_request_over_one_second_as_bounded_json(monkeypatch, caplog):
     # A deterministic monotonic clock makes the slow-request boundary cheap to
     # exercise without sleeping or changing the response path.
-    ticks = iter((0, 10, 20, 1_000_000_020))
+    ticks = iter((0, 10, 20, 5_000_020, 1_000_000_020))
     monkeypatch.setattr(runtime_server.time, "monotonic_ns", lambda: next(ticks))
 
     class Handler(RuntimeHandler):
@@ -39,6 +39,7 @@ def test_dispatch_logs_request_over_one_second_as_bounded_json(monkeypatch, capl
         "path": "/v1/projects/example",
         "request_id_sha256": hashlib.sha256(b"request-for-test").hexdigest(),
         "store_lock_wait_ms": 0,
+        "store_lock_held_ms": 5,
         "total_ms": 1000,
     }
     assert len(encoded.encode("utf-8")) < 2048

@@ -1362,6 +1362,10 @@ def _inverse_stage_inherited(source_step, source_commands, source_records, publi
     return list(reversed(partitions))
 
 
+_SHARED_COPY_SOURCE_OPS = ("occurrence.swap-media", "occurrence.place-shared",
+                           "placement.move", "clip.move")
+
+
 def _inverse_stage_shared_source(entry, step, commands):
     """Recover a retained shared input from its accepted copy effects and pins."""
     bindings = [binding for ordinal in step["command_ordinals"]
@@ -1369,10 +1373,11 @@ def _inverse_stage_shared_source(entry, step, commands):
                 if binding.get("key") == "commit.materialization"]
     if not any(len(binding.get("owners", [])) > 1 for binding in bindings):
         return None
-    if len(commands) != 1 or commands[0]["command"]["op"] != "occurrence.swap-media":
+    if len(commands) != 1 or commands[0]["command"]["op"] not in _SHARED_COPY_SOURCE_OPS:
         return None
-    # This representation has one copy boundary. Other stage shapes retain the
-    # ordinary turnover checks; a shared owner list alone grants no projection.
+    # This representation has one copy boundary, recorded by a shared media
+    # swap or a shared placement/move. Other stage shapes retain the ordinary
+    # turnover checks; a shared owner list alone grants no projection.
     require(len(commands) == 1 and step["command_ordinals"] == [0]
             and len(entry["records"]["steps"]) == 1 and len(bindings) == 2
             and not commands[0].get("derived_writes"),
@@ -2994,8 +2999,45 @@ def _capture_head(head):
             "sequential execution head is malformed")
 
 
-def _capture_records(records, expected, request):
-    """Bind provider records to the prepared candidate without flattening bindings."""
+_CAPTURE_HEAD_ANCHOR = "<evaluated-head>"
+
+
+def _capture_head_identity(document):
+    """The ``(revision_id, content_digest)`` of a closure document's own head."""
+    head = document["parent_revision"]
+    return (head["revision_id"], head["content_digest"])
+
+
+def _capture_head_anchored(value, head):
+    """Normalize the evaluated-head anchor a command dependency pin can carry.
+
+    ``scalar.images`` pins the parent image of the execution's own evaluated head:
+    ``{"parent": {"revision_id": ..., "content_digest": ...}}``.  The original
+    execution runs at the request base while the landing execution runs at the moved
+    head, so that pin legitimately differs between the two sides of one authenticated
+    rebase even though the command identity is unchanged.  Each side's pins are still
+    authenticated against its own boundary by ``validate``; binding the declared
+    dependency identity to the prepared candidate must not also flatten the
+    head-relative anchor.  ``head`` is the ``(revision_id, content_digest)`` the pins
+    are normalized against.
+    """
+    if isinstance(value, list):
+        return [_capture_head_anchored(item, head) for item in value]
+    if isinstance(value, dict):
+        if set(value) == {"revision_id", "content_digest"} \
+                and (value["revision_id"], value["content_digest"]) == head:
+            return {"revision_id": _CAPTURE_HEAD_ANCHOR, "content_digest": _CAPTURE_HEAD_ANCHOR}
+        return {key: _capture_head_anchored(item, head) for key, item in value.items()}
+    return value
+
+
+def _capture_records(records, expected, request, side_head, prepared_head):
+    """Bind provider records to the prepared candidate without flattening bindings.
+
+    Only a dependency pin anchored to a side's own evaluated head may differ between
+    the original and landing executions (see ``_capture_head_anchored``); every other
+    record field still matches the prepared candidate exactly.
+    """
     validate_commit_value(records, "Recorder")
     require(isinstance(records, dict) and isinstance(expected, dict)
             and set(records) == set(expected), "sequential execution records are malformed")
@@ -3039,8 +3081,13 @@ def _capture_records(records, expected, request):
             require(type(write["cause"]) is int and 0 <= write["cause"] < len(records["commands"]),
                     "sequential derived write cause is invalid")
         for key in set(record) - {"bindings"}:
-            require(value_equal(record[key], prepared_record[key]),
-                    "sequential command metadata differs from the prepared candidate")
+            if key == "dependencies":
+                require(value_equal(_capture_head_anchored(record[key], side_head),
+                                    _capture_head_anchored(prepared_record[key], prepared_head)),
+                        "sequential command metadata differs from the prepared candidate")
+            else:
+                require(value_equal(record[key], prepared_record[key]),
+                        "sequential command metadata differs from the prepared candidate")
     expected_steps = cast(list, expected.get("steps"))
     require(isinstance(expected_steps, list) and len(records["steps"]) == len(expected_steps),
             "sequential execution step records are incomplete")
@@ -3121,7 +3168,8 @@ def validate_sequential_capture(request, prepared, capture, source, base, contin
                 and isinstance(execution["records"], dict),
                 "sequential execution head or records differ from the authenticated invocation")
         records = execution["records"]
-        _capture_records(records, prepared["records"], request)
+        _capture_records(records, prepared["records"], request, _capture_head_identity(initial),
+                         _capture_head_identity(source))
         commands = execution["commands"]
         require(len(commands) == len(records["commands"]),
                 "sequential execution command boundaries are incomplete")

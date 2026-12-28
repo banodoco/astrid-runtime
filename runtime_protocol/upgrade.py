@@ -35,6 +35,7 @@ from .cas import ContentAddressedStore
 from .catalog import _safe_path
 from .errors import ConflictError, OwnerBusyError, RealmAdmissionError, ValidationError
 from .store import (REQUIRED_SCHEMA_COLUMNS, REQUIRED_SCHEMA_TABLES, SCHEMA_VERSION, RealmStore,
+                    _realm_snapshot_directory, _remove_stale_realm_snapshot_dirs,
                     realm_admission_fence,
                     IDEMPOTENCY_RESULT_MARKER_PREFIX, IDEMPOTENCY_RESULT_WINDOW_SECONDS,
                     EXPIRABLE_RESULT_SQL, expired_command_result, expired_publication_result,
@@ -56,6 +57,7 @@ LEGACY_TABLES = frozenset(
 )
 NEW_TABLES = frozenset({
     "runtime_schema", "managed_output_associations", "managed_output_lifecycle", "user_preferences", "user_app_state", "task_specs",
+    "project_document_owners",
     "internal_timeline_revisions", "shot_revisions", "parent_composition_revisions",
     "shot_revision_heads", "parent_composition_heads", "composition_revision_occurrences",
     "composition_revision_dependencies",
@@ -353,6 +355,11 @@ def _canonical_shape_for(version: int, *, family: str | None = None) -> tuple[se
         raise ValidationError(f"canonical schema version {version} is not supported")
     tables = set(REQUIRED_SCHEMA_TABLES)
     columns = {table: set(values) for table, values in REQUIRED_SCHEMA_COLUMNS.items()}
+    if version < SCHEMA_VERSION:
+        # The project_document_owners relation is the v33 ownership addition;
+        # every historical target (C24-C32, H31, M32, TL32) predates it.
+        tables.discard("project_document_owners")
+        columns.pop("project_document_owners", None)
     if version == 32 and family not in {"M32", "TL32"}:
         raise ValidationError("v32 shape requires the classified M32 or TL32 family")
     if version < APP_STATE_TARGET_SCHEMA_VERSION or family == "H31":
@@ -399,6 +406,7 @@ def _canonical_schema_identity(connection: sqlite3.Connection, *, expected_realm
 def inspect_realm_schema(root: str | Path, *, expected_realm_id: str | None = None) -> dict[str, object]:
     """Classify a detached, WAL-aware copy without opening the source in SQLite."""
     from .v33_manifest import canonical_manifest, legacy_manifest
+    _remove_stale_realm_snapshot_dirs()
     root = _safe_realm_root(root)
     if not root.is_dir() or root.is_symlink():
         raise RealmAdmissionError("realm root is missing or invalid")
@@ -415,7 +423,7 @@ def inspect_realm_schema(root: str | Path, *, expected_realm_id: str | None = No
             raise ValidationError(f"SQLite component is not a regular file: {path.name}")
         return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     before = {path: identity(path) for path in paths}
-    with tempfile.TemporaryDirectory(prefix="astrid-upgrade-observation-") as tmp:
+    with _realm_snapshot_directory("astrid-upgrade-observation-") as tmp:
         for path in paths:
             if before[path] is not None:
                 shutil.copyfile(path, Path(tmp) / path.name)
@@ -852,6 +860,19 @@ def _apply_v32_to_v33(connection: sqlite3.Connection, family: str) -> dict[str, 
         connection.execute(GENERATION_TAG_INDEX_SQL)
     else:
         raise ValidationError("unsupported v32 migration family")
+    if "project_document_owners" not in _tables(connection):
+        # The v33 owner relation, verbatim from canonical_schema.py.
+        connection.execute(
+            """
+            CREATE TABLE project_document_owners (
+                document_id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL,
+                realm_id TEXT NOT NULL REFERENCES realm(id),
+                actor_id TEXT NOT NULL CHECK (length(actor_id) > 0),
+                FOREIGN KEY(project_id, document_id) REFERENCES project_documents(project_id, id) ON DELETE CASCADE
+            )
+            """
+        )
     connection.execute("UPDATE runtime_schema SET version=33 WHERE id=1")
     return {"source_schema_version": 32, "target_schema_version": 33, "source_family": family}
 
@@ -1026,6 +1047,15 @@ def migrate_canonical_to_current(
             "changed": False,
         }
     started = time.monotonic()
+    return _migrate_canonical_chain(
+        root, timeout_seconds=timeout_seconds, identity=identity, realm_id=realm_id,
+        source_version=source_version, pending=pending, started=started, lifecycle=lifecycle,
+    )
+
+
+def _migrate_canonical_chain(
+    root, *, timeout_seconds, identity, realm_id, source_version, pending, started, lifecycle,
+):
     with _owner_fence(root), lifecycle.sqlite_observation(root) as original_sqlite:
         connection = sqlite3.connect(root / "realm.sqlite3", timeout=float(timeout_seconds))
         connection.row_factory = sqlite3.Row
@@ -1343,6 +1373,15 @@ def upgrade_realm(
     if confirmation != f"UPGRADE {identity['realm_id']}":
         raise ValidationError(f"upgrade requires confirmation exactly 'UPGRADE {identity['realm_id']}'")
     from . import v33_lifecycle as lifecycle
+    return _upgrade_legacy_realm(
+        root, archive_parent=archive_parent, retain_backup=retain_backup,
+        timeout_seconds=timeout_seconds, confirmation=confirmation, identity=identity, lifecycle=lifecycle,
+    )
+
+
+def _upgrade_legacy_realm(
+    root, *, archive_parent, retain_backup, timeout_seconds, confirmation, identity, lifecycle,
+):
     with _owner_fence(root), lifecycle.sqlite_observation(root) as original_sqlite:
         source_db = root / "realm.sqlite3"
         source = None

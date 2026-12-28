@@ -929,10 +929,13 @@ def test_dependency_scope_and_nesting_are_rejected(tmp_path):
         with _validation_no_writes(service):
             with pytest.raises(CommitRejected) as caught:
                 commits.accept(*_validation_candidate(service, commits, cross_project, "cross"), authorize=lambda: None)
-            assert caught.value.failure == {
-                "http_status": 409, "code": "conflict", "message": "destination_occupied",
-                "details": {"status": "refused", "reason": "destination_occupied",
-                            "base": None, "current": None, "conflicts": []},
+            assert caught.value.failure["http_status"] == 409
+            assert caught.value.failure["code"] == "conflict"
+            assert caught.value.failure["message"].startswith("destination_occupied")
+            assert "shot-1" in caught.value.failure["message"]
+            assert caught.value.failure["details"] == {
+                "status": "refused", "reason": "destination_occupied",
+                "base": None, "current": None, "conflicts": [],
             }
             assert project_id not in json.dumps(caught.value.failure)
 

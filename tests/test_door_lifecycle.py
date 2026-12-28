@@ -393,6 +393,41 @@ def test_invalid_hosted_origin_and_door_port_are_argparse_errors(capsys):
         astrid_cli.parser().parse_args(["up", "--door-port", "70000"])
 
 
+def test_restart_without_the_flag_keeps_the_origin_the_runtime_was_started_with(tmp_path):
+    from astrid_runtime import RuntimePaths
+
+    paths = RuntimePaths.sandbox(tmp_path / "home")
+    paths.discovery_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Started with --hosted-origin off: discovery records no door.
+    paths.discovery_path.write_text(json.dumps({"pid": 1}), encoding="utf-8")
+    args = astrid_cli.parser().parse_args(["restart"])
+    assert args.hosted_origin is None
+    assert astrid_cli._hosted_origin_for_restart(args, paths) == "off"
+
+    # Started with the hosted origin: restart keeps it.
+    paths.discovery_path.write_text(json.dumps({"pid": 1, "door_origin": HOSTED, "door_endpoint": "http://127.0.0.1:2"}), encoding="utf-8")
+    assert astrid_cli._hosted_origin_for_restart(args, paths) == HOSTED
+
+    # An explicit flag still wins over the recorded setting.
+    explicit = astrid_cli.parser().parse_args(["restart", "--hosted-origin", "off"])
+    assert astrid_cli._hosted_origin_for_restart(explicit, paths) == "off"
+
+
+def test_restart_of_a_stopped_runtime_uses_the_default_origin(tmp_path):
+    # Shutdown removes discovery.json, so there is no record to keep: restart is a plain start.
+    from astrid_runtime import RuntimePaths
+
+    paths = RuntimePaths.sandbox(tmp_path / "home")
+    assert not paths.discovery_path.exists()
+    args = astrid_cli.parser().parse_args(["restart"])
+    assert astrid_cli._hosted_origin_for_restart(args, paths) == "https://astrid.haus"
+
+
+def test_up_still_defaults_to_the_hosted_origin_not_the_recorded_one():
+    assert astrid_cli.parser().parse_args(["up"]).hosted_origin == "https://astrid.haus"
+
+
 def _result(door_origin):
     return BootstrapResult(
         "started", "realm-1", "Door Test", "http://127.0.0.1:1", "astrid-door-product", "astrid",
@@ -410,6 +445,16 @@ def test_emit_ready_names_the_page_to_open_only_in_text_mode(capsys):
 
     astrid_cli._emit_ready(_result("https://astrid.haus"), json_mode=True)
     assert "Open " not in capsys.readouterr().out
+
+
+def test_emit_ready_does_not_advertise_the_hosted_page_when_hosted_origin_is_off(capsys):
+    astrid_cli._emit_ready(_result("https://astrid.haus"), json_mode=False, hosted_origin="off")
+    assert "Open " not in capsys.readouterr().out
+
+
+def test_emit_ready_keeps_the_hosted_page_line_when_hosted_origin_is_on(capsys):
+    astrid_cli._emit_ready(_result("https://astrid.haus"), json_mode=False, hosted_origin="https://astrid.haus")
+    assert capsys.readouterr().out.splitlines()[-1] == "Open https://astrid.haus"
 
 
 # Helpers for the tests above.
