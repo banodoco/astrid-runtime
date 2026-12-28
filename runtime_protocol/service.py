@@ -3746,6 +3746,13 @@ class RuntimeService:
         Retirement is fenced against the saved head, so a late or replayed
         scheduler for superseded history cancels nothing; the freeze then
         re-proves that same currency under the admission write fence.
+
+        The installed host is the one place Runtime calls code it does not own,
+        so a refusal it raises is translated into Runtime's own taxonomy here.
+        Everything this method returns to a caller is then a Runtime outcome:
+        an accepted commit keeps its receipt and its saved head, a settled
+        attempt keeps its record, and the clips beside this one are still
+        scheduled.
         """
         host = self._element_preview_host
         if host is None:
@@ -3758,8 +3765,24 @@ class RuntimeService:
                 {"project": project_id, "revision": revision_id, "clip": clip,
                  "quality": ELEMENT_PREVIEW_QUALITY})
             client, submit, receipt = self._clip_stage_port(authority)
-            result = host(client=client, snapshot=snapshot, authority=authority, clip=clip,
-                          quality=ELEMENT_PREVIEW_QUALITY, admission_key=admission_key, submit=submit)
+            try:
+                result = host(client=client, snapshot=snapshot, authority=authority, clip=clip,
+                              quality=ELEMENT_PREVIEW_QUALITY, admission_key=admission_key,
+                              submit=submit)
+            except RuntimeErrorBase:
+                raise
+            except Exception as exc:
+                # Runtime is neutral: it never imports or enumerates the
+                # installed Astrid SDK's exception taxonomy, so a refusal it
+                # does not recognise (the SDK's CapabilityValidationError for an
+                # element whose owner is not an admitted source pack, for
+                # example) would otherwise escape every RuntimeErrorBase handler
+                # and rewrite an already settled commit or settlement as a
+                # failure. One refusal is a scheduling outcome for this clip
+                # alone.
+                raise CapabilityUnavailableError(
+                    f"the installed clip host refused the element preview for {clip!r}: {exc}",
+                ) from exc
         return result, receipt["value"]
 
     def _schedule_element_previews(self, project_id, timeline_id, outcome):
@@ -3767,7 +3790,9 @@ class RuntimeService:
 
         Only an accepted or merged coordinator outcome reaches here, so a
         refused or rolled-back commit never enqueues work. A host refusal is a
-        scheduling outcome, never a commit failure: the commit already settled.
+        scheduling outcome, never a commit failure: the commit already settled,
+        its receipt and saved head are returned as accepted, and a refusal for
+        one clip never stops the clips beside it.
 
         The whole saved head is reconciled, not only the clips this revision
         draws: every preview is fenced against that one head, so a clip the
@@ -3807,7 +3832,8 @@ class RuntimeService:
 
         A settled preview check admits its copy through the same fenced path.
         A superseded or refused one admits nothing and never disturbs the
-        settlement that just committed.
+        settlement that just committed: the settled attempt is already durable
+        and its record is returned whatever the installed host answers.
         """
         if self._element_preview_host is None or task["capability"] != CLIP_CHECK_CAPABILITY:
             return None

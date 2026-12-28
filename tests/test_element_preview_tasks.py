@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import importlib
 import json
 
 import pytest
@@ -52,6 +53,45 @@ def _browser_clip(clip_id, *, at=10):
     """A browser-drawn clip: no renderer adapter, so nothing is scheduled."""
     return {"id": clip_id, "clipType": "haus.astrid.computed", "at": at, "from": 0, "to": 3,
             "speed": 1, "track": "visual", "app": {"opaque": True}}
+
+
+def _admitted_owner_clip(clip_id, *, at=0):
+    """An element clip whose renderer owner is an admitted source pack.
+
+    ``rendering`` ships inside the Agent checkout, so the installed preview host
+    admits this element while it refuses ``py_fixture``, which the source tree
+    this test runs against declares nowhere.
+    """
+    clip = _element_clip(clip_id, at=at)
+    clip["elementRef"] = {**clip["elementRef"], "packId": "rendering"}
+    return clip
+
+
+def _installed_preview_host(world):
+    """The SDK entry the installed profile registers, or its refusal type alone.
+
+    Runtime is neutral and never imports Agent code; the production door
+    installs ``astrid.sdk.invocation.invoke_host_clip_preview`` for this seam. A
+    pinned Agent older than that Plan 125 entry is driven instead by the SDK's
+    own ``CapabilityValidationError`` for the unadmitted owner and by the CPU
+    stand-in for the admitted one, because the property under test is the
+    refusal taxonomy Runtime must isolate, not the entry's name.
+    """
+    entry = getattr(importlib.import_module("astrid.sdk.invocation"),
+                    "invoke_host_clip_preview", None)
+    if entry is not None:
+        return entry
+    from astrid.sdk.exceptions import CapabilityValidationError
+
+    def refusing_owner(*, snapshot, clip, **kwargs):
+        owners = {row["id"]: (row.get("elementRef") or {}).get("packId")
+                  for row in snapshot["config"]["clips"] if isinstance(row, dict)}
+        if owners.get(clip) != "py_fixture":
+            return world.host(snapshot=snapshot, clip=clip, **kwargs)
+        raise CapabilityValidationError(
+            f"clip renderer owner {owners.get(clip)!r} is not an admitted source pack")
+
+    return refusing_owner
 
 
 class PreviewHostStandIn:
@@ -655,3 +695,60 @@ def test_a_removed_clip_keeps_its_successful_copy_and_the_manual_tasks_beside_it
     assert world.service.store.conn.execute(
         "SELECT COUNT(*) FROM managed_output_associations WHERE task_id=?", (copy_row["task_id"],)).fetchone()[0] == published
     assert set(_live_previews(world)) == {("scene-b", "check")}
+
+
+def test_a_refused_owner_from_the_installed_host_keeps_the_accepted_edit(world):
+    """R1.1: a refusal outside Runtime's taxonomy never rewrites the commit.
+
+    The installed preview host refuses an element whose owner is not an admitted
+    source pack with its own ``CapabilityValidationError``, which is not a
+    ``RuntimeErrorBase``. The accepted edit must still return its receipt and its
+    matching saved head, replay identically, and schedule the eligible element
+    beside the refused one instead of failing the whole commit.
+    """
+    world.clips = [_element_clip("element-a"), _admitted_owner_clip("element-b")]
+    world.service.register_clip_hosts(preview=_installed_preview_host(world))
+    outcome = world.commit("edit-1")
+    assert outcome["data"]["status"] == "accepted"
+    revision = outcome["data"]["canonical_document"]["parent_revision"]["revision_id"]
+    assert world.service.get_project_timeline(world.project, "main")["head_revision_id"] == revision
+    previews = {row["clip"]: row for row in world.previews()}
+    assert set(previews) == {"element-b"}
+    assert previews["element-b"]["stage"] == "check"
+    assert world.task_count() == 1
+    # The same request and key replay the same saved head and the same work.
+    replay = world.replay()
+    assert replay["data"]["canonical_document"]["parent_revision"]["revision_id"] == revision
+    assert world.service.get_project_timeline(world.project, "main")["head_revision_id"] == revision
+    assert {row["task_id"] for row in world.previews()} == {previews["element-b"]["task_id"]}
+    assert world.task_count() == 1
+
+
+def test_a_refusal_after_settlement_keeps_the_settled_attempt(world):
+    """R1.1: a post-settlement refusal cannot rewrite a settled attempt.
+
+    The preview check settles before its copy is admitted, so the installed
+    host's refusal of that copy is a scheduling outcome alone: the settlement
+    still records, the check stays completed and no copy is queued.
+    """
+    world.clips = [_element_clip("element-a"), _admitted_owner_clip("element-b")]
+    world.commit("edit-1")
+    check = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    host = _installed_preview_host(world)
+    asked = []
+
+    def refusing(**kwargs):
+        asked.append(kwargs["clip"])
+        return host(**kwargs)
+
+    world.service.register_clip_hosts(preview=refusing)
+    record = _settle(world.service, check, _identity_output("a1" * 32), key="settle-check")
+    # The copy for the settled check was asked of the installed host, refused,
+    # and the settlement still acknowledged with its own record.
+    assert asked == ["element-a"]
+    assert record["data"]["task_id"] == check["task_id"]
+    assert record["data"]["state"] == "succeeded"
+    states = {(row["clip"], row["stage"]): row["status"] for row in world.previews()}
+    assert states[("element-a", "check")] == "completed"
+    assert ("element-a", "copy") not in states
+    assert world.task_count() == 2
