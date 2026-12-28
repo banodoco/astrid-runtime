@@ -27,6 +27,7 @@ from .io import atomic_write_json, owner_only, read_json, remove_file
 from runtime_protocol import platform as runtime_platform
 from runtime_protocol import cancellation
 from runtime_protocol import process_control
+from runtime_protocol.door import validate_door_port
 from runtime_protocol.errors import ConflictError
 from .paths import INSTALL_RECORD_OWNER, RuntimePaths, _install_record_path
 from .refusal import refusal_from
@@ -275,6 +276,11 @@ class DoorSettings:
 
     origin: str
     port: int
+
+    def __post_init__(self):
+        # The hosted page finds the door on the enumerated loopback ports only;
+        # 0 lets the OS assign one (unit tests and an explicitly ephemeral door).
+        validate_door_port(self.port)
 
 
 @dataclass(frozen=True)

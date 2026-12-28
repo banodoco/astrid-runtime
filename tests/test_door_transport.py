@@ -18,7 +18,7 @@ import urllib.parse
 import pytest
 
 from http_helpers import receiving_authority
-from tests.door_helpers import HOSTED, start_door_world
+from tests.door_helpers import HOSTED, start_door_world, write_owner_only
 
 API_RUNTIME = "/api/runtime"
 EXPOSED = ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified"]
@@ -741,5 +741,197 @@ def test_preflight_refuses_repeated_request_headers_and_browser_credentials(tmp_
             assert _raw_options(world, repeated) == (403, {"error": "header_not_allowed"}), repeated
         for credential in [("Authorization", "Bearer browser"), ("Cookie", "a=b")]:
             assert _raw_options(world, [("Access-Control-Request-Headers", "content-type"), credential]) == (403, {"error": "browser_credentials_forbidden"}), credential
+    finally:
+        world.stop()
+
+
+# 11. PC-2: the enumerated door port, the product actor, CSRF payloads, and Range.
+
+def test_door_port_whitelist_is_enumerated_and_enforced():
+    from astrid_runtime.bootstrap import DoorSettings
+    from runtime_protocol.door import ALLOWED_DOOR_PORTS, validate_door_port
+
+    assert ALLOWED_DOOR_PORTS == frozenset(range(17340, 17350))
+    # 0 stays allowed: the OS assigns the ephemeral port.
+    assert validate_door_port(0) == 0
+    assert DoorSettings(origin=HOSTED, port=0).port == 0
+    for port in (17340, 17341, 17349):
+        assert validate_door_port(port) == port
+        assert DoorSettings(origin=HOSTED, port=port).port == port
+    for port in (17339, 17350, 8080, 1, 65535, -1, 17340.0, "17340", True):
+        with pytest.raises(ValueError):
+            validate_door_port(port)
+        with pytest.raises(ValueError):
+            DoorSettings(origin=HOSTED, port=port)
+
+
+def test_foreign_origin_and_host_are_refused_with_403(tmp_path):
+    world = start_door_world(tmp_path)
+    try:
+        port = world.port
+        path = f"{API_RUNTIME}/v1/health"
+        for origin in (None, "", "null", EVIL, "https://evil.test:8443", "http://hosted.test", HOSTED + "/"):
+            reply = world.call(path, origin=origin)
+            assert reply.status == 403, origin
+            assert reply.json() == {"error": "hosted_origin_required"}, origin
+            assert "access-control-allow-origin" not in reply.headers, origin
+        for host in (f"localhost:{port}", f"127.0.0.1:{port + 1}", "[::1]", f"[::1]:{port}", "evil.test",
+                     f"127.0.0.1.evil.test:{port}"):
+            reply = world.call(path, origin=HOSTED, host=host)
+            assert reply.status == 403, host
+            assert reply.json() == {"error": "invalid_host"}, host
+        assert world.call(path).status == 200
+    finally:
+        world.stop()
+
+
+def test_a_credential_naming_another_actor_is_a_503_identity_mismatch(tmp_path):
+    world = start_door_world(tmp_path)
+    try:
+        assert world.call(f"{API_RUNTIME}/v1/health").status == 200
+        original = world.credential_file.read_text(encoding="utf-8")
+        for actor in ("owner", "astrid-pack-host", "someone-else"):
+            write_owner_only(world.credential_file, {"version": 1, "scope": "astrid", "actor_id": actor, "token": world.product_token})
+            reply = world.call(f"{API_RUNTIME}/v1/health")
+            assert reply.status == 503, actor
+            assert reply.json() == {"error": "runtime_identity_mismatch"}, actor
+        # An unknown bearer is ordinary unavailability, not a mismatch.
+        write_owner_only(world.credential_file, {"version": 1, "scope": "astrid", "actor_id": "someone-else", "token": "not-a-token"})
+        assert world.call(f"{API_RUNTIME}/v1/health").json() == {"error": "runtime_unavailable"}
+        world.credential_file.write_text(original, encoding="utf-8")
+        assert world.call(f"{API_RUNTIME}/v1/health").status == 200
+    finally:
+        world.stop()
+
+
+def test_cross_site_simple_payloads_are_refused_on_mutating_routes(tmp_path):
+    world = start_door_world(tmp_path)
+    try:
+        project_id = _new_project(world, key="pc2-project", name="PC2")
+        app_state = f"{API_RUNTIME}/v1/app-state/user/pc2-csrf"
+        # Valid JSON: a cross-site `fetch` string sends exactly this as `text/plain`.
+        forged = json.dumps({"content": {"forged": True}, "expected_version": 0}).encode()
+        simple = ("application/x-www-form-urlencoded", "text/plain", "text/plain;charset=UTF-8", "multipart/form-data; boundary=pc2")
+        mutating = (
+            (app_state, "PUT", forged),
+            (f"{API_RUNTIME}/v1/projects", "POST", forged),
+            (f"{API_RUNTIME}/v1/projects/{project_id}", "PATCH", forged),
+            (f"{API_RUNTIME}/v1/projects/selection", "DELETE", None),
+        )
+        for path, method, body in mutating:
+            for content_type in simple:
+                reply = world.call(path, method, headers={"Content-Type": content_type}, body=body)
+                assert reply.status == 415, (path, method, content_type)
+                assert reply.json() == {"error": "unsupported_content_type"}, (path, method, content_type)
+                for origin in (None, EVIL):
+                    refused = world.call(path, method, origin=origin, headers={"Content-Type": content_type}, body=body)
+                    assert refused.status == 403, (path, method, content_type, origin)
+                    assert refused.json() == {"error": "hosted_origin_required"}, (path, method, content_type, origin)
+
+        # The refused payload never reached a handler: the same write from version 0 still succeeds.
+        reply = world.call(app_state, "PUT", headers={"Content-Type": "application/json", "Idempotency-Key": "pc2-legit"},
+                           body=forged)
+        assert reply.status == 200, reply.body
+        assert reply.json()["data"]["version"] == 1
+
+        # Browser credentials on a mutating route are refused before the body is read.
+        for header in ({"Authorization": "Bearer browser"}, {"Cookie": "sid=browser"}):
+            refused = world.call(app_state, "PUT", headers={"Content-Type": "application/json", **header}, body=forged)
+            assert refused.status == 403, header
+            assert refused.json() == {"error": "browser_credentials_forbidden"}, header
+    finally:
+        world.stop()
+
+
+def test_binary_object_uploads_keep_their_media_types_through_the_door(tmp_path):
+    world = start_door_world(tmp_path)
+    try:
+        project_id = _new_project(world, key="pc2-binary", name="PC2 binary")
+        path = f"{API_RUNTIME}/v1/projects/{project_id}/objects"
+        for index, media_type in enumerate(("application/octet-stream", "image/png", "video/mp4", "audio/wav")):
+            reply = world.call(path, "POST", headers={"Content-Type": media_type, "Idempotency-Key": f"pc2-binary-{index}"},
+                               body=b"\x00\x01\x02" + media_type.encode())
+            assert reply.status == 201, (media_type, reply.body)
+            assert _unwrap(reply.json())["media_type"] == media_type, media_type
+    finally:
+        world.stop()
+
+
+def test_separate_support_roots_provision_their_own_door_actor(tmp_path):
+    roots = {}
+    try:
+        for name in ("a", "b", "c"):
+            (tmp_path / name).mkdir()
+            roots[name] = start_door_world(tmp_path / name, provision=False)
+        tokens = {name: world.provision(actor=f"astrid-pc2-{name}") for name, world in roots.items()}
+        assert len(set(tokens.values())) == len(tokens)
+        for name, world in roots.items():
+            health = world.call(f"{API_RUNTIME}/v1/health")
+            assert health.status == 200, name
+            handshake = world.call(f"{API_RUNTIME}/v1/handshake", "POST", headers={"Content-Type": "application/json"},
+                                   body=json.dumps({"protocol": health.json()["protocol"], "client_name": "pc2",
+                                                    "client_version": "1", "requested_scopes": []}).encode()).json()
+            # The door is bound to the actor this root restored and provisioned, never another root's.
+            assert handshake["actor_id"] == f"astrid-pc2-{name}", name
+            written = world.credential_file.read_text(encoding="utf-8")
+            assert tokens[name] in written, name
+            assert all(other not in written for other_name, other in tokens.items() if other_name != name), name
+            # This Runtime's own listener accepts its bearer and refuses a foreign root's.
+            status, _ = world.owner("GET", "/v1/realm", headers={"Authorization": f"Bearer {tokens[name]}"})
+            assert status == 200, name
+            for other_name, other in tokens.items():
+                if other_name == name:
+                    continue
+                status, _ = world.owner("GET", "/v1/realm", headers={"Authorization": f"Bearer {other}"})
+                assert status in (401, 403), (name, other_name)
+    finally:
+        for world in roots.values():
+            world.stop()
+
+
+def test_authenticated_range_reads_seek_through_the_door(tmp_path):
+    world = start_door_world(tmp_path)
+    try:
+        data = bytes(range(256)) * 8
+        size = len(data)
+        project_id = _new_project(world, key="pc2-range", name="PC2 range")
+        object_id = _ingest(world, project_id, data, key="pc2-range-object")["object_id"]
+        path = f"{API_RUNTIME}/v1/objects/" + urllib.parse.quote(object_id, safe="")
+
+        first = world.call(path, headers={"Range": "bytes=0-9"})
+        assert first.status == 206, first.body
+        assert first.body == data[:10]
+        assert first.headers["content-range"] == f"bytes 0-9/{size}"
+        assert first.headers["accept-ranges"] == "bytes"
+        assert first.headers["cache-control"] == "private, max-age=31536000, immutable"
+
+        middle = world.call(path, headers={"Range": "bytes=1000-1999"})
+        assert middle.status == 206 and middle.body == data[1000:2000]
+        assert middle.headers["content-range"] == f"bytes 1000-1999/{size}"
+
+        tail = world.call(path, headers={"Range": "bytes=2000-"})
+        assert tail.status == 206 and tail.body == data[2000:]
+        assert tail.headers["content-range"] == f"bytes 2000-{size - 1}/{size}"
+
+        suffix = world.call(path, headers={"Range": "bytes=-16"})
+        assert suffix.status == 206 and suffix.body == data[-16:]
+        assert suffix.headers["content-range"] == f"bytes {size - 16}-{size - 1}/{size}"
+
+        for unsatisfiable in (f"bytes={size}-", f"bytes={size + 1}-{size + 2}", "bytes=-0", "bytes=abc"):
+            reply = world.call(path, headers={"Range": unsatisfiable})
+            assert reply.status == 416, unsatisfiable
+            assert reply.headers["content-range"] == f"bytes */{size}"
+            assert reply.headers["accept-ranges"] == "bytes"
+
+        # Only the authenticated product actor is served: a door credential naming
+        # another actor is refused before the object is opened.
+        original = world.credential_file.read_text(encoding="utf-8")
+        write_owner_only(world.credential_file, {"version": 1, "scope": "astrid", "actor_id": "owner", "token": world.product_token})
+        refused = world.call(path, headers={"Range": "bytes=0-9"})
+        assert refused.status == 503
+        assert refused.json() == {"error": "runtime_identity_mismatch"}
+        world.credential_file.write_text(original, encoding="utf-8")
+        restored = world.call(path, headers={"Range": "bytes=0-9"})
+        assert restored.status == 206 and restored.body == data[:10]
     finally:
         world.stop()

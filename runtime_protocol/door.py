@@ -52,6 +52,21 @@ from .server import RuntimeHTTPServer, RuntimeHandler, pack_http_route
 
 DEFAULT_DOOR_PORT = 17340
 DEFAULT_HOSTED_ORIGIN = "https://astrid.haus"
+# The hosted page only ever looks for the door on this enumerated loopback range,
+# so an explicit door port must be one of them. 0 stays allowed: the OS assigns
+# the ephemeral port (unit tests and an explicitly ephemeral door).
+ALLOWED_DOOR_PORTS = frozenset(range(17340, 17350))
+
+
+def validate_door_port(port: int) -> int:
+    """``port`` if it is 0 (OS-assigned) or one of ``ALLOWED_DOOR_PORTS``, else ValueError."""
+    if isinstance(port, int) and not isinstance(port, bool) and (port == 0 or port in ALLOWED_DOOR_PORTS):
+        return port
+    raise ValueError(
+        f"door port must be 0 (OS-assigned) or one of "
+        f"{min(ALLOWED_DOOR_PORTS)}..{max(ALLOWED_DOOR_PORTS)}, got {port!r}"
+    )
+
 
 LEGACY_PRODUCT_SCOPES = ("handshake", "objects:read", "objects:write", "projects:read", "projects:write", "tasks:read", "tasks:write")
 PRODUCT_SCOPES = tuple(sorted((*LEGACY_PRODUCT_SCOPES, "installer:update")))
@@ -68,6 +83,14 @@ REQUEST_HEADERS = frozenset({
 RESPONSE_HEADERS = ("content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified")
 # Body framing is the Runtime's to judge (it refuses non-identity binary encodings and trailers).
 _FRAMING_HEADERS = frozenset({"transfer-encoding", "content-encoding", "trailer"})
+# The methods whose handlers mutate Runtime state.
+MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+# A browser sends these media types cross-site without a CORS preflight (a "simple
+# request"), so a mutating JSON route refuses them outright: the exact Origin admits
+# only the hosted page, and this closes the payload a cross-site form or ``fetch``
+# string would smuggle past that gate. Binary object/media uploads keep their own
+# media types and are judged by the Runtime's ingest contract.
+CROSS_SITE_SIMPLE_CONTENT_TYPES = frozenset({"application/x-www-form-urlencoded", "multipart/form-data", "text/plain"})
 
 JSON_MAX_BYTES = 1024 * 1024
 ACP_MAX_BYTES = 128 * 1024
@@ -610,6 +633,7 @@ class DoorHandler(RuntimeHandler):
             raise _Refusal(404, "route_not_allowed")
         if self._header_values("Authorization") or self._header_values("Cookie"):
             raise _Refusal(403, "browser_credentials_forbidden")
+        self._refuse_cross_site_simple_payload(route, method)
         declared = self._header_values("Content-Length")
         if len(declared) > 1 or (declared and not re.fullmatch(r"[0-9]{1,20}", declared[0].strip())):
             raise _Refusal(400, "invalid_request")
@@ -637,6 +661,21 @@ class DoorHandler(RuntimeHandler):
         if "installer:update" not in identity.get("scopes", []):
             raise AuthorizationError("installer:update scope required; reconnect with astrid-runtime up")
         return identity
+
+    def _refuse_cross_site_simple_payload(self, route: DoorRoute, method: str) -> None:
+        """Refuse a mutating JSON route carrying one of the cross-site simple media types.
+
+        ``Origin`` already admits only the hosted page; this closes the case where the
+        payload itself is a form or a plain-text ``fetch`` string, sent without a
+        preflight. Binary object and media uploads keep their own media types, and a
+        request declaring no type (an empty body) stays the Runtime's JSON judgement.
+        """
+        if method not in MUTATING_METHODS or _is_binary_upload(route, method):
+            return
+        declared = self._header_values("Content-Type")
+        media_type = declared[0].split(";", 1)[0].strip().lower() if len(declared) == 1 else None
+        if media_type in CROSS_SITE_SIMPLE_CONTENT_TYPES:
+            raise _Refusal(415, "unsupported_content_type")
 
     def _preflight(self):
         # The requested route, method and headers are all judged before the 204. An ACP route
