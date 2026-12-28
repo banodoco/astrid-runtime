@@ -3710,13 +3710,26 @@ class RuntimeService:
             targets.append((clip_id, element_preview_admission_key(identity)))
         return targets
 
-    def _retire_superseded_previews(self, project_id, *, timeline_id, clip, admission_key):
+    def _retire_superseded_previews(self, project_id, *, timeline_id, revision_id, clip, admission_key):
         """Cancel this Runtime's own superseded pending or running preview work.
+
+        Retirement is fenced against the current saved head before anything is
+        cancelled: a scheduler that only replays superseded history describes
+        no head, so it cancels nothing and the previews the saved head owns
+        stay live. ``admission_key`` is the identity that remains live for this
+        clip; a clip the saved head no longer draws to a renderer has none, and
+        every live preview for it is superseded.
 
         Only preview admissions Runtime itself wrote for this clip and quality
         are candidates, so a manual clip render, a lookup and a film export are
         never cancelled by an edit.
         """
+        head = self.store.conn.execute(
+            "SELECT revision_id FROM parent_composition_heads WHERE project_id=? AND timeline_id=?",
+            (project_id, timeline_id),
+        ).fetchone()
+        if head is None or head["revision_id"] != revision_id:
+            return []
         retired = []
         for row in self.store.element_preview_admissions(
                 project_id, timeline_id=timeline_id, clip=clip, quality=ELEMENT_PREVIEW_QUALITY,
@@ -3728,12 +3741,17 @@ class RuntimeService:
         return retired
 
     def _advance_element_preview(self, *, project_id, timeline_id, revision_id, clip, admission_key):
-        """One current preview for this clip: retire what it supersedes, then admit."""
+        """One current preview for this clip: retire what it supersedes, then admit.
+
+        Retirement is fenced against the saved head, so a late or replayed
+        scheduler for superseded history cancels nothing; the freeze then
+        re-proves that same currency under the admission write fence.
+        """
         host = self._element_preview_host
         if host is None:
             raise CapabilityUnavailableError("element previews require the installed Astrid clip host")
-        self._retire_superseded_previews(project_id, timeline_id=timeline_id, clip=clip,
-                                         admission_key=admission_key)
+        self._retire_superseded_previews(project_id, timeline_id=timeline_id, revision_id=revision_id,
+                                         clip=clip, admission_key=admission_key)
         with self.store._mutex, self.store._transaction():
             self._assert_mutation_admitted()
             snapshot, authority = self.store.freeze_clip_render_request(
@@ -3750,6 +3768,11 @@ class RuntimeService:
         Only an accepted or merged coordinator outcome reaches here, so a
         refused or rolled-back commit never enqueues work. A host refusal is a
         scheduling outcome, never a commit failure: the commit already settled.
+
+        The whole saved head is reconciled, not only the clips this revision
+        draws: every preview is fenced against that one head, so a clip the
+        revision removed, or one it no longer draws to a renderer, has its live
+        preview retired instead of staying queued for a composition that is gone.
         """
         data = outcome.get("data") if isinstance(outcome, dict) else None
         if not isinstance(data, dict) or data.get("status") not in {"accepted", "merged", "rebased"}:
@@ -3760,14 +3783,23 @@ class RuntimeService:
         revision_id = revision.get("revision_id") if isinstance(revision, dict) else None
         if not isinstance(revision_id, str) or not isinstance(payload, dict):
             return []
+        targets = self._element_preview_targets(payload)
         scheduled = []
-        for clip, admission_key in self._element_preview_targets(payload):
+        for clip, admission_key in targets:
             try:
                 scheduled.append(self._advance_element_preview(
                     project_id=project_id, timeline_id=timeline_id, revision_id=revision_id,
                     clip=clip, admission_key=admission_key))
             except RuntimeErrorBase:
                 continue
+        drawn = {clip for clip, _ in targets}
+        stranded = {row["clip"] for row in self.store.element_preview_admissions(
+            project_id, timeline_id=timeline_id, quality=ELEMENT_PREVIEW_QUALITY,
+            states=ELEMENT_PREVIEW_LIVE_STATES)} - drawn
+        for clip in sorted(clip for clip in stranded if isinstance(clip, str) and clip):
+            self._retire_superseded_previews(
+                project_id, timeline_id=timeline_id, revision_id=revision_id, clip=clip,
+                admission_key=None)
         return scheduled
 
     def _advance_preview_after_settlement(self, task, *, project_id):

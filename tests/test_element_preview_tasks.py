@@ -264,6 +264,16 @@ def _with_clip(world, replacement):
     world.clips = [replacement, *[clip for clip in world.clips if clip["id"] != replacement["id"]]]
 
 
+def _without_clip(world, clip_id):
+    world.clips = [clip for clip in world.clips if clip["id"] != clip_id]
+
+
+def _live_previews(world):
+    """The preview tasks still live, keyed by clip and stage."""
+    return {(row["clip"], row["stage"]): row for row in world.previews()
+            if row["status"] in {"queued", "running", "cancel_requested"}}
+
+
 def test_accepted_edit_schedules_one_preview_for_each_renderer_owned_clip(world):
     outcome = world.commit("edit-1")
     assert outcome["data"]["status"] == "accepted"
@@ -505,3 +515,143 @@ def test_neutral_runtime_schedules_nothing(world):
     assert world.commit("edit-1")["data"]["status"] == "accepted"
     assert world.previews() == []
     assert world.task_count() == 0
+
+
+def test_replaying_a_superseded_commit_leaves_the_saved_head_previews_alone(world):
+    """A replayed request is history: the head it superseded keeps its preview."""
+    body = world.request()
+    world.commit("edit-1", body)
+    superseded = {row["clip"]: row for row in world.previews()}
+    _with_clip(world, _element_clip("scene-a", size=2))
+    world.commit("edit-2")
+    current = {row["clip"]: row for row in world.previews() if row["status"] == "queued"}
+    assert current["scene-a"]["task_id"] != superseded["scene-a"]["task_id"]
+    # Replay A's original body and key once the saved head is B's revision.
+    world.commit("edit-1", body)
+    assert {row["task_id"] for row in world.previews() if row["status"] == "queued"} == {
+        current["scene-a"]["task_id"], current["scene-b"]["task_id"]}
+    assert [row["status"] for row in world.previews()
+            if row["task_id"] == superseded["scene-a"]["task_id"]] == ["cancelled"]
+    assert world.task_count() == 3
+
+
+def test_a_late_check_of_a_superseded_revision_cancels_nothing(world):
+    """The settlement path is fenced too: a stale check never retires the head's."""
+    world.commit("edit-1")
+    late_check = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    _with_clip(world, _element_clip("scene-a", size=3))
+    world.commit("edit-2")
+    current = {row["clip"]: row for row in world.previews() if row["status"] == "queued"}
+    assert current["scene-a"]["task_id"] != late_check["task_id"]
+    with pytest.raises(LeaseError):
+        _settle(world.service, late_check, _identity_output("c" * 64), key="late-check")
+    task = world.service.store.conn.execute(
+        "SELECT * FROM tasks WHERE id=?", (late_check["task_id"],)).fetchone()
+    assert world.service._advance_preview_after_settlement(task, project_id=world.project) is None
+    assert {row["task_id"] for row in world.previews() if row["status"] == "queued"} == {
+        current["scene-a"]["task_id"], current["scene-b"]["task_id"]}
+    assert world.task_count() == 3
+
+
+def test_a_deleted_element_retires_its_queued_preview(world):
+    """Deleting the only element must not leave its preview queued forever."""
+    world.commit("edit-1")
+    first = {row["clip"]: row for row in world.previews()}
+    _without_clip(world, "scene-a")
+    world.commit("edit-2")
+    states = {row["task_id"]: row["status"] for row in world.previews()}
+    assert states[first["scene-a"]["task_id"]] == "cancelled"
+    assert states[first["scene-b"]["task_id"]] == "queued"
+    assert set(_live_previews(world)) == {("scene-b", "check")}
+    assert world.task_count() == 2
+
+
+def test_a_deleted_element_retires_a_claimed_check_and_its_queued_copy(world):
+    world.commit("edit-1")
+    check = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    _settle(world.service, check, _identity_output("1" * 64), key="settle-check")
+    copy_row = next(row for row in world.previews() if row["stage"] == "copy")
+    _without_clip(world, "scene-a")
+    world.commit("edit-2")
+    states = {row["task_id"]: row["status"] for row in world.previews()}
+    assert states[check["task_id"]] == "completed"
+    assert states[copy_row["task_id"]] == "cancelled"
+    assert set(_live_previews(world)) == {("scene-b", "check")}
+
+
+def test_a_deleted_element_retires_a_claimed_copy(world):
+    world.commit("edit-1")
+    check = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    _settle(world.service, check, _identity_output("2" * 64), key="settle-check")
+    copy_row = next(row for row in world.previews() if row["stage"] == "copy")
+    assert _claim(world.service, CLIP_COPY_CAPABILITY)["task_id"] == copy_row["task_id"]
+    _without_clip(world, "scene-a")
+    world.commit("edit-2")
+    states = {row["task_id"]: row["status"] for row in world.previews()}
+    assert states[copy_row["task_id"]] in {"cancel_requested", "cancelled"}
+    assert set(_live_previews(world)) == {("scene-b", "check")}
+
+
+def test_an_element_converted_to_a_live_clip_retires_its_preview(world):
+    """A clip the head no longer draws to a renderer keeps no live preview."""
+    world.commit("edit-1")
+    first = {row["clip"]: row for row in world.previews()}
+    _with_clip(world, world._live_clip("scene-a", at=0, from_=55, to=65, speed=2, opaque={"keep": True}))
+    world.commit("edit-2")
+    states = {row["task_id"]: row["status"] for row in world.previews()}
+    assert states[first["scene-a"]["task_id"]] == "cancelled"
+    assert states[first["scene-b"]["task_id"]] == "queued"
+    assert set(_live_previews(world)) == {("scene-b", "check")}
+    assert world.task_count() == 2
+
+
+def test_a_caller_task_shaped_like_a_preview_is_not_reconciled(world):
+    """Reconciliation names clips; a look-alike key with no clip is not one."""
+    world.commit("edit-1")
+    look_alike = world.service.create_task({
+        "project": world.project, "capability_id": CLIP_COPY_CAPABILITY,
+        "capability_digest": _digest(CLIP_COPY_CAPABILITY.encode()), "input_object_ids": [],
+        "idempotency_key": ELEMENT_PREVIEW_KEY_PREFIX + "0" * 64 + ":check",
+        "spec": {"inputs": {"quality": ELEMENT_PREVIEW_QUALITY}},
+    }, enforce_readiness=True)["task"]["id"]
+    _without_clip(world, "scene-a")
+    world.commit("edit-2")
+    states = {row["id"]: row["status"]
+              for row in world.service.store.conn.execute("SELECT id, status FROM tasks")}
+    assert states[look_alike] == "queued"
+    assert set(_live_previews(world)) == {("scene-b", "check"), (None, "check")}
+
+
+def test_a_removed_clip_keeps_its_successful_copy_and_the_manual_tasks_beside_it(world):
+    """Reconciliation retires live preview work only, never published results."""
+    world.commit("edit-1")
+    check = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    _settle(world.service, check, _identity_output("3" * 64), key="settle-check")
+    copy_row = next(row for row in world.previews() if row["stage"] == "copy")
+    running = _claim(world.service, CLIP_COPY_CAPABILITY)
+    assert running["task_id"] == copy_row["task_id"]
+    _settle(world.service, running, _copy_outputs("kept"), key="settle-copy")
+    published = world.service.store.conn.execute(
+        "SELECT COUNT(*) FROM managed_output_associations WHERE task_id=?", (copy_row["task_id"],)).fetchone()[0]
+    assert published >= 2
+    manual = world.service.create_task({
+        "project": world.project, "capability_id": CLIP_COPY_CAPABILITY,
+        "capability_digest": _digest(CLIP_COPY_CAPABILITY.encode()), "input_object_ids": [],
+        "idempotency_key": "clip-render-" + "d" * 64,
+        "spec": {"inputs": {"clip": "scene-a", "quality": "preview"}},
+    }, enforce_readiness=True)["task"]["id"]
+    # A redraw queues a newer preview for the same clip the manual render names.
+    _with_clip(world, _element_clip("scene-a", size=4))
+    world.commit("edit-2")
+    redrawn = next(row for row in world.previews()
+                   if row["clip"] == "scene-a" and row["stage"] == "check" and row["status"] == "queued")
+    _without_clip(world, "scene-a")
+    world.commit("edit-3")
+    states = {row["id"]: row["status"]
+              for row in world.service.store.conn.execute("SELECT id, status FROM tasks")}
+    assert states[redrawn["task_id"]] == "cancelled"
+    assert states[copy_row["task_id"]] == "completed"
+    assert states[manual] == "queued"
+    assert world.service.store.conn.execute(
+        "SELECT COUNT(*) FROM managed_output_associations WHERE task_id=?", (copy_row["task_id"],)).fetchone()[0] == published
+    assert set(_live_previews(world)) == {("scene-b", "check")}
