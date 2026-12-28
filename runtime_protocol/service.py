@@ -3660,21 +3660,23 @@ class RuntimeService:
 
         return client, submit, receipt
 
-    def advance_clip_render(self, *, project_id, revision_id, clip, quality="full",
-                            idempotency_key, lookup_only=False):
+    def advance_clip_render(self, *, request, idempotency_key, lookup_only=False):
         """Freeze the saved selector, then advance one trusted clip host step.
 
         The product door and the automatic preview scheduler share this path.
         The freeze keeps the saved revision the current head across the task
         admissions the host makes; no render runs inside a commit transaction.
+        The caller's original body is validated by the freeze itself, so a
+        missing or extra field is refused before anything is indexed.
         """
         host = self._clip_host
         if host is None:
             raise CapabilityUnavailableError("clip rendering requires the installed Astrid host profile")
         with self.store._mutex, self.store._transaction():
             self._assert_mutation_admitted()
-            snapshot, authority = self.store.freeze_clip_render_request(
-                {"project": project_id, "revision": revision_id, "clip": clip, "quality": quality})
+            snapshot, authority = self.store.freeze_clip_render_request(request)
+            clip = request["clip"]
+            quality = request.get("quality", "full")
             client, submit, receipt = self._clip_stage_port(authority)
             result = host(client=client, snapshot=snapshot, authority=authority, clip=clip,
                           submit=submit, idempotency_key=idempotency_key,

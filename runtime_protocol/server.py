@@ -918,9 +918,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
 
         stage_key = ("clip-lookup-" if lookup_only else "clip-render-") + hashlib.sha256(key.encode()).hexdigest()
         try:
+            # Hand the original parsed body to the freeze so its closed
+            # selector check sees every field; never index or project it here.
             result, receipt = self.runtime.advance_clip_render(
-                project_id=body["project"], revision_id=body["revision"], clip=body["clip"],
-                quality=body.get("quality", "full"), idempotency_key=stage_key, lookup_only=lookup_only,
+                request=body, idempotency_key=stage_key, lookup_only=lookup_only,
             )
         except AstridSDKError as exc:
             raise ValidationError(str(exc)) from exc
