@@ -393,3 +393,16 @@ def test_versioned_interpreter_uses_installed_helper_and_never_falls_back(tmp_pa
     assert reply["view"]["packs"] == [{"id": "steerable_motion"}]
     assert _invocations(site) == ["view"]
     assert _invocations(agent) == []
+
+
+def test_choices_has_no_selection_and_restoration_is_explicit():
+    request = {"version": 1, "action": "choices"}
+    assert update._pack_management_payload(request) == request
+    with pytest.raises(update.InvalidRequestError):
+        update._pack_management_payload({**request, "selected": []})
+    for body in ({"version": 1, "action": "preview", "revision": 0, "selected": [], "declined": []}, COMMIT):
+        assert update._pack_management_payload(body) == body
+        assert update._pack_management_payload({**body, "restored": ["dials"]})["restored"] == ["dials"]
+        for invalid in ("dials", ["dials", "dials"], ["bad id"], [None]):
+            with pytest.raises(update.InvalidRequestError):
+                update._pack_management_payload({**body, "restored": invalid})
