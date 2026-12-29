@@ -3632,7 +3632,7 @@ class RuntimeService:
         self._element_preview_host = preview
         return self
 
-    def _clip_stage_port(self, authority, *, preview=False):
+    def _clip_stage_port(self, authority, *, preview=False, observe=None):
         """The frozen task/media port one trusted clip host advances through.
 
         Runtime renders nothing here: each host stage is ordinary Runtime task
@@ -3641,6 +3641,13 @@ class RuntimeService:
         Only the automatic preview scheduler (``preview=True``) may admit the
         reserved element-preview stage keys, and each carries the Runtime-owned
         marker that proves it; an explicit clip render never can.
+
+        ``observe`` is the admission key of a preview Runtime already scheduled
+        for this identity. An explicit preview-quality step then follows that
+        automatic work, whatever state it is in, instead of admitting a
+        separate check or copy beside it. The one stage it may still have to
+        admit, the copy, is admitted under the scheduler's own key so the two
+        callers dedup to a single task.
         """
         def show(task_id):
             return self._task_resource(self.task(task_id))
@@ -3662,6 +3669,20 @@ class RuntimeService:
             if preview != (parts is not None):
                 raise ValidationError("clip provider selected a key outside its admission")
             stage = parts[1] if parts else None
+            if observe is not None:
+                name = "check" if capability == CLIP_CHECK_CAPABILITY else "copy"
+                scheduled = next((row for row in self.store.element_preview_admissions(
+                    authority["project_id"], timeline_id=authority["timeline_id"],
+                    clip=inputs.get("clip"), quality=ELEMENT_PREVIEW_QUALITY, automatic=True)
+                    if row["admission_key"] == observe and row["stage"] == name
+                    and row["capability_id"] == capability), None)
+                if scheduled is not None:
+                    receipt["value"] = self.committed_receipt(
+                        "task.create", authority["project_id"], observe + ":" + name,
+                        project_id=authority["project_id"])
+                    return self._task_resource(self.task(scheduled["task_id"]))
+                if name == "copy":
+                    stage_key, stage = observe + ":copy", "copy"
             registered = self.store.conn.execute(
                 "SELECT definition_digest FROM capabilities WHERE id=?", (capability,),
             ).fetchone()
@@ -3696,11 +3717,38 @@ class RuntimeService:
             snapshot, authority = self.store.freeze_clip_render_request(request)
             clip = request["clip"]
             quality = request.get("quality", "full")
-            client, submit, receipt = self._clip_stage_port(authority)
+            client, submit, receipt = self._clip_stage_port(
+                authority, observe=self._scheduled_preview_key(authority, clip, quality))
             result = host(client=client, snapshot=snapshot, authority=authority, clip=clip,
                           submit=submit, idempotency_key=idempotency_key,
                           lookup_only=lookup_only, quality=quality)
         return result, receipt["value"]
+
+    def _scheduled_preview_key(self, authority, clip, quality):
+        """The admission key of the preview Runtime scheduled for this clip, or None.
+
+        A preview-quality request for a renderer-owned clip observes the check
+        Runtime scheduled for the saved revision's identity rather than racing
+        it with a check of its own. A clip with no scheduled check keeps the
+        ordinary explicit admission.
+        """
+        if quality != ELEMENT_PREVIEW_QUALITY:
+            return None
+        row = self.store.conn.execute(
+            "SELECT payload_json FROM parent_composition_revisions WHERE id=? AND project_id=?",
+            (authority["parent_revision_id"], authority["project_id"]),
+        ).fetchone()
+        if row is None:
+            return None
+        for clip_id, admission_key in self._element_preview_targets(json.loads(row["payload_json"])):
+            if clip_id != clip:
+                continue
+            if any(entry["admission_key"] == admission_key and entry["stage"] == "check"
+                   for entry in self.store.element_preview_admissions(
+                       authority["project_id"], timeline_id=authority["timeline_id"], clip=clip,
+                       quality=ELEMENT_PREVIEW_QUALITY, automatic=True)):
+                return admission_key
+        return None
 
     @staticmethod
     def _element_preview_targets(payload):
