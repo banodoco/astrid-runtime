@@ -21,7 +21,7 @@ import threading
 import time
 import traceback
 
-from runtime_protocol import platform
+from runtime_protocol import linux_process_binding, platform
 from runtime_protocol.errors import AuthorizationError, ConflictError, InvalidRequestError
 from runtime_protocol.lifecycle import assert_interruption_safe
 from .identity import normalize_startup_identity
@@ -195,17 +195,7 @@ def _availability_fingerprint(home, key):
 def _parent_command_line():
     """The command line of the process that started this one, or None where it cannot be read."""
     if sys.platform == "linux":
-        try:
-            # /proc/<pid>/stat: pid and comm come first, so after comm's closing ')' the fields
-            # start at state (field 3) and ppid (field 4) is the second one. comm may hold
-            # spaces and ')', which is why the split starts after the last ')'.
-            with open("/proc/self/stat", "rb") as stream:
-                fields = stream.read().decode("utf-8", "replace").rpartition(")")[2].split()
-            with open("/proc/%d/cmdline" % int(fields[1]), "rb") as stream:
-                return [part.decode("utf-8", "replace") for part in stream.read().split(b"\0") if part]
-        except (OSError, ValueError, IndexError):
-            # a vanished or unreadable parent proves nothing
-            return None
+        return linux_process_binding.parent_command_line()
     if sys.platform == "darwin":
         try:
             # ps prints one command line, so a path with a space reads as several words. The

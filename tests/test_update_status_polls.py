@@ -12,6 +12,7 @@ import sys
 import pytest
 
 from astrid_runtime import update
+from tests.lanes import requires_posix_parent_command_line
 
 ALL_ACTIONS = sorted(update._SELF_UPDATE_ACTIONS | {"availability"})
 
@@ -586,10 +587,9 @@ def test_local_launcher_is_a_status_reason_only_and_survives_recovery_needed(tmp
     assert (status["state"], status["reason"], status.get("remediation")) == ("none", "local-launcher", None)
 
 
+@requires_posix_parent_command_line
 def test_the_parent_command_line_is_the_process_that_started_this_one():
     """_parent_command_line reads the process that started it, whatever process runs pytest (Plan 30 LA-5)."""
-    if sys.platform == "win32":
-        pytest.skip("Windows publishes no parent command line this can read")
     # A parent of this test's own starts the child that reads it. Its last arguments are the
     # comparison, so an xdist worker or any pytest invocation gives the same answer.
     child = "import json; from astrid_runtime import update; print(json.dumps(update._parent_command_line()))"
