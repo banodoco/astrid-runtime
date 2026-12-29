@@ -54,6 +54,22 @@ def _browser_clip(clip_id, *, at=10):
             "speed": 1, "track": "visual", "app": {"opaque": True}}
 
 
+def _remotion_clip(clip_id, *, at=20):
+    """A browser-rendered element: it names a pack but resolves to no pack renderer."""
+    return {
+        "id": clip_id, "clipType": "haus.astrid.element", "at": at, "from": 0, "to": 5,
+        "speed": 1, "track": "visual",
+        "elementRef": {"packId": "remotion_fixture", "kind": "effect", "id": "remotion-card",
+                       "params": {}},
+    }
+
+
+def _pack_runner_only(*, clip, snapshot):
+    """Resolved renderer eligibility: only the fixture's pack-runner owner qualifies."""
+    assert "registry" in snapshot and "clips" not in snapshot
+    return clip["elementRef"]["packId"] == "py_fixture"
+
+
 class PreviewHostStandIn:
     """CPU stand-in for ``astrid.sdk.invocation.invoke_host_clip_preview``.
 
@@ -688,3 +704,38 @@ def test_a_removed_clip_keeps_its_successful_copy_and_the_manual_tasks_beside_it
     assert world.service.store.conn.execute(
         "SELECT COUNT(*) FROM managed_output_associations WHERE task_id=?", (copy_row["task_id"],)).fetchone()[0] == published
     assert set(_live_previews(world)) == {("scene-b", "check")}
+
+
+def test_browser_rendered_element_is_skipped_before_any_task_is_admitted(world):
+    world.service.register_clip_hosts(preview=world.host, eligibility=_pack_runner_only)
+    world.clips = [*world.clips, _remotion_clip("remotion-a")]
+    assert world.commit("edit-1")["data"]["status"] == "accepted"
+    assert {row["clip"] for row in world.previews()} == {"scene-a", "scene-b"}
+    assert "remotion-a" not in {call["clip"] for call in world.host.calls}
+    assert world.task_count() == 2
+
+
+def test_clip_no_longer_eligible_retires_its_live_preview(world):
+    world.commit("edit-1")
+    first = {row["clip"]: row for row in world.previews()}
+    world.service.register_clip_hosts(
+        preview=world.host,
+        eligibility=lambda *, clip, snapshot: clip["id"] != "scene-a")
+    world.commit("edit-2")
+    states = {row["task_id"]: row["status"] for row in world.previews()}
+    assert states[first["scene-a"]["task_id"]] == "cancelled"
+    assert states[first["scene-b"]["task_id"]] == "queued"
+    assert set(_live_previews(world)) == {("scene-b", "check")}
+
+
+def test_an_unresolvable_renderer_is_not_an_eligible_one(world):
+    def resolver(*, clip, snapshot):
+        if clip["id"] == "scene-a":
+            raise LookupError("element is not in the registry")
+        return "yes"
+
+    world.service.register_clip_hosts(preview=world.host, eligibility=resolver)
+    assert world.commit("edit-1")["data"]["status"] == "accepted"
+    # An exception skips one clip; anything but an explicit True is also ineligible.
+    assert world.previews() == []
+    assert world.task_count() == 0

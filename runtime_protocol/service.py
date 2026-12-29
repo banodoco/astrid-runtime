@@ -728,6 +728,7 @@ class RuntimeService:
         self._timeline_commit_provider = None
         self._clip_host = None
         self._element_preview_host = None
+        self._element_preview_eligibility = None
         self._v33_provider_registered = False
         self._timeline_commit_started = False
         self._timeline_commit_store = None
@@ -3617,19 +3618,27 @@ class RuntimeService:
             raise CommitUnavailable() from exc
 
     # --- installed clip host and automatic element previews (Plan 125 EA-2g) ---
-    def register_clip_hosts(self, *, clip=None, preview=None):
+    def register_clip_hosts(self, *, clip=None, preview=None, eligibility=None):
         """Install the trusted clip host the door dispatches through.
 
         ``clip`` advances an explicit browser request; ``preview`` advances the
         automatic preview Runtime schedules itself. Both are the installed
         Astrid SDK under its explicit profile, so a neutral Runtime installs
         neither and schedules no preview work of its own.
+
+        ``eligibility(clip=<frozen clip>, snapshot=<frozen config and registry>)``
+        is the host's resolved renderer verdict for one element clip: only a
+        clip it accepts is scheduled. Runtime cannot resolve a renderer itself,
+        so a clip the host rejects, or one it fails to resolve, is skipped
+        before any task is admitted; with no resolver installed every clip that
+        names a pack is left to the preview host's own refusal.
         """
-        for name, host in (("clip", clip), ("preview", preview)):
+        for name, host in (("clip", clip), ("preview", preview), ("eligibility", eligibility)):
             if host is not None and not callable(host):
                 raise ValidationError(f"{name} clip host must be callable")
         self._clip_host = clip
         self._element_preview_host = preview
+        self._element_preview_eligibility = eligibility
         return self
 
     def _clip_stage_port(self, authority, *, preview=False, observe=None):
@@ -3750,19 +3759,20 @@ class RuntimeService:
                 return admission_key
         return None
 
-    @staticmethod
-    def _element_preview_targets(payload):
+    def _element_preview_targets(self, payload):
         """The renderer-owned element clips one parent revision draws, with identity.
 
         A native media clip and a browser-drawn live scene carry no elementRef,
-        so nothing schedules a renderer for work that has no adapter. An
-        unrelated edit leaves every other clip's identity unchanged.
+        and a browser-rendered element (Remotion) names a pack yet has no pack
+        renderer, so nothing schedules a renderer for work that has no adapter.
+        An unrelated edit leaves every other clip's identity unchanged.
         """
         config = payload.get("config") if isinstance(payload, dict) else None
         if not isinstance(config, dict):
             return []
         context = {key: value for key, value in config.items() if key != "clips"}
         context["registry"] = payload.get("registry") or {}
+        eligible = self._element_preview_eligibility
         targets = []
         for clip in payload.get("clips") or []:
             if not isinstance(clip, dict):
@@ -3774,6 +3784,12 @@ class RuntimeService:
             owner = ref.get("packId")
             if not isinstance(owner, str) or not owner.strip():
                 continue
+            if eligible is not None:
+                try:
+                    if eligible(clip=clip, snapshot=context) is not True:
+                        continue
+                except Exception:  # noqa: BLE001 - an unresolved renderer is never an eligible one
+                    continue
             identity = element_preview_render_identity(
                 clip=clip, context=context, quality=ELEMENT_PREVIEW_QUALITY)
             targets.append((clip_id, element_preview_admission_key(identity)))
