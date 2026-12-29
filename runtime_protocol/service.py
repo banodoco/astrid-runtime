@@ -3548,7 +3548,15 @@ class RuntimeService:
                 if _is_history_failure(outcome):
                     failure.__dict__["_diagnostic_reason"] = "provider_history_guard"
                 raise failure
-            self._schedule_element_previews(project_id, timeline_id, outcome)
+            # The commit is already durable. Preview scheduling is a separate
+            # outcome: nothing it raises may turn this receipt into a failure.
+            try:
+                self._schedule_element_previews(project_id, timeline_id, outcome)
+            except Exception as exc:  # noqa: BLE001 - isolated from the settled commit
+                _emit_redacted_diagnostic(
+                    request_id, exc, reason="element_preview_scheduling",
+                    public_request_id=public_request_id, idempotency_key=idempotency_key,
+                )
             return outcome
         except CommitRejected as exc:
             from .timeline_commit_execution import (
@@ -3804,7 +3812,7 @@ class RuntimeService:
                 scheduled.append(self._advance_element_preview(
                     project_id=project_id, timeline_id=timeline_id, revision_id=revision_id,
                     clip=clip, admission_key=admission_key))
-            except RuntimeErrorBase:
+            except Exception:  # noqa: BLE001 - one clip's refusal (including an installed SDK's) never stops the others
                 continue
         drawn = {clip for clip, _ in targets}
         stranded = {row["clip"] for row in self.store.element_preview_admissions(
@@ -3842,7 +3850,7 @@ class RuntimeService:
             return self._advance_element_preview(
                 project_id=project_id, timeline_id=timeline_id,
                 revision_id=authority.get("parent_revision_id"), clip=clip, admission_key=parts[0])
-        except RuntimeErrorBase:
+        except Exception:  # noqa: BLE001 - a preview refusal never disturbs the committed settlement
             return None
 
     def _ensure_timeline_commit_baseline(self, commits, project_id, timeline_id, authorize):

@@ -510,6 +510,39 @@ def test_untrusted_or_non_local_placement_refuses_without_scheduling(world):
     assert {row["clip"] for row in world.previews()} == {"scene-a", "scene-b"}
 
 
+def test_an_installed_sdk_refusal_neither_fails_the_commit_nor_stops_other_clips(world):
+    from astrid.sdk.exceptions import CapabilityValidationError
+
+    def host(**kwargs):
+        if kwargs["clip"] == "scene-a":
+            raise CapabilityValidationError("clip renderer owner 'py_fixture' is not an admitted source pack")
+        return world.host(**kwargs)
+
+    world.service.register_clip_hosts(preview=host)
+    outcome = world.commit("edit-1")
+    assert outcome["data"]["status"] == "accepted"
+    assert {row["clip"] for row in world.previews()} == {"scene-b"}
+    # The refused edit's receipt is durable: an exact replay returns it, and the head moved.
+    assert world.replay()["data"]["status"] == outcome["data"]["status"]
+    assert world.service.get_project_timeline(world.project, "main")["head_revision_id"] == "revision-edit-1"
+
+
+def test_an_installed_sdk_refusal_after_settlement_leaves_the_settlement_committed(world):
+    from astrid.sdk.exceptions import CapabilityValidationError
+
+    world.commit("edit-1")
+
+    def refusing(**kwargs):
+        raise CapabilityValidationError("clip renderer owner 'py_fixture' is not an admitted source pack")
+
+    world.service.register_clip_hosts(preview=refusing)
+    check = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    _settle(world.service, check, _identity_output("a" * 64), key="settle-check")
+    previews = {(row["clip"], row["stage"]): row for row in world.previews()}
+    assert previews[("scene-a", "check")]["status"] == "completed"
+    assert ("scene-a", "copy") not in previews
+
+
 def test_neutral_runtime_schedules_nothing(world):
     world.service.register_clip_hosts(preview=None)
     assert world.commit("edit-1")["data"]["status"] == "accepted"
