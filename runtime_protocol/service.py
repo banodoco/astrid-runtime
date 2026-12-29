@@ -3917,6 +3917,32 @@ class RuntimeService:
         except Exception:  # noqa: BLE001 - a preview refusal never disturbs the committed settlement
             return None
 
+    def recover_element_preview_handoffs(self):
+        """Admit the copy of every settled preview check that never got one.
+
+        A check settles in one transaction and its copy is admitted just after
+        it, so a restart between the two leaves a completed check with no copy
+        and nothing else to prompt one. Each such check advances through the
+        same fenced path a live settlement uses, so an exact repeat admits
+        nothing new and a superseded check admits nothing at all. Returns the
+        ids of the checks whose copy was advanced.
+        """
+        if self._element_preview_host is None:
+            return []
+        recovered = []
+        for project in self.store.conn.execute("SELECT id FROM projects").fetchall():
+            project_id = project["id"]
+            admissions = self.store.element_preview_admissions(
+                project_id, quality=ELEMENT_PREVIEW_QUALITY, automatic=True)
+            copied = {row["admission_key"] for row in admissions if row["stage"] == "copy"}
+            for row in admissions:
+                if row["stage"] != "check" or row["status"] != "completed" or row["admission_key"] in copied:
+                    continue
+                task = self.store.conn.execute("SELECT * FROM tasks WHERE id=?", (row["task_id"],)).fetchone()
+                if self._advance_preview_after_settlement(task, project_id=project_id) is not None:
+                    recovered.append(row["task_id"])
+        return recovered
+
     def _ensure_timeline_commit_baseline(self, commits, project_id, timeline_id, authorize):
         with self.store._mutex:
             authorize()
