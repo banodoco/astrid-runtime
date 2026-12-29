@@ -27,6 +27,7 @@ from runtime_protocol.store import (
     ELEMENT_PREVIEW_QUALITY,
     RealmStore,
     element_preview_admission_key,
+    element_preview_clip_context,
     element_preview_render_identity,
 )
 from runtime_protocol.timeline_commit_port import digest, route_path
@@ -188,27 +189,27 @@ class PreviewWorld:
         }
         return port.accept(candidate)
 
-    def request(self):
-        head = self.service.get_project_timeline(self.project, "main")
+    def request(self, timeline="main"):
+        head = self.service.get_project_timeline(self.project, timeline)
         return {
-            "api_version": 1, "project_id": self.project, "timeline_id": "main",
+            "api_version": 1, "project_id": self.project, "timeline_id": timeline,
             "base_revision_id": head["head_revision_id"],
             "base_publication_id": head["head_publication_id"],
             "commands": [{"schema_version": 1, "op": "clip.move", "version": "1",
                           "select": "parent/clip:scene-a", "args": {"on": 1.0}}],
         }
 
-    def commit(self, key="edit-1", body=None):
-        body = copy.deepcopy(body) if body is not None else self.request()
-        self.sent = (key, body)
+    def commit(self, key="edit-1", body=None, timeline="main"):
+        body = copy.deepcopy(body) if body is not None else self.request(timeline)
+        self.sent = (key, body, timeline)
         return self.service.commit_timeline(
-            self.project, "main", body, idempotency_key=key, publisher="editor",
-            invocation_path=route_path(self.project, "main"), authorize=lambda: None)
+            self.project, timeline, body, idempotency_key=key, publisher="editor",
+            invocation_path=route_path(self.project, timeline), authorize=lambda: None)
 
     def replay(self):
         """Resend the exact request that was last accepted."""
-        key, body = self.sent
-        return self.commit(key, body)
+        key, body, timeline = self.sent
+        return self.commit(key, body, timeline)
 
     def previews(self, **filters):
         return self.service.store.element_preview_admissions(self.project, **filters)
@@ -297,11 +298,10 @@ def test_admission_key_is_the_identity_of_the_frozen_clip_and_quality(world):
         (head["head_revision_id"], world.project),
     ).fetchone()
     payload = json.loads(row["payload_json"])
-    context = {key: value for key, value in payload["config"].items() if key != "clips"}
-    context["registry"] = payload["registry"]
     expected = {
         element_preview_admission_key(element_preview_render_identity(
-            clip=clip, context=context, quality=ELEMENT_PREVIEW_QUALITY))
+            timeline_id="main", clip=clip, quality=ELEMENT_PREVIEW_QUALITY,
+            context=element_preview_clip_context(clip, payload["config"], payload["registry"])))
         for clip in payload["clips"]
         if isinstance(clip.get("elementRef"), dict) and clip["elementRef"].get("packId")
     }
@@ -429,6 +429,11 @@ def test_failed_preview_keeps_the_earlier_successful_copy(world):
     later_copy = next(row for row in world.previews()
                       if row["clip"] == "scene-a" and row["stage"] == "copy" and row["status"] == "queued")
     failing = _claim(world.service, CLIP_COPY_CAPABILITY)
+    if failing["task_id"] != later_copy["task_id"]:
+        # The untouched clip's check settled against the saved head too, so its
+        # copy is admitted and runs first.
+        _settle(world.service, failing, _copy_outputs("untouched"), key="settle-untouched-copy")
+        failing = _claim(world.service, CLIP_COPY_CAPABILITY)
     assert failing["task_id"] == later_copy["task_id"]
     world.service.fail_attempt(failing["attempt_id"], {
         **{field: failing[field] for field in ("lease_id", "fence", "runtime_epoch")},
@@ -655,3 +660,226 @@ def test_a_removed_clip_keeps_its_successful_copy_and_the_manual_tasks_beside_it
     assert world.service.store.conn.execute(
         "SELECT COUNT(*) FROM managed_output_associations WHERE task_id=?", (copy_row["task_id"],)).fetchone()[0] == published
     assert set(_live_previews(world)) == {("scene-b", "check")}
+
+
+def _unrelated_media_edit(world, name):
+    """Add the audio clip that plays one more asset: nothing an element draws."""
+    world.clips = [*world.clips, {"id": "clip-" + name, "clipType": "media", "at": 1, "from": 0,
+                                  "to": 4, "track": "audio", "asset": name}]
+
+
+def _task_inputs(world, task_id):
+    row = world.service.store.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+    return world.service.store._spec(row)["spec"]["inputs"]
+
+
+def _head_revision(world, timeline="main"):
+    return world.service.get_project_timeline(world.project, timeline)["head_revision_id"]
+
+
+def _live_by_scope(world, timeline="main"):
+    """Live preview tasks keyed by clip and stage; a second live one fails the test."""
+    live = {}
+    for row in world.previews(timeline_id=timeline):
+        if row["status"] in {"queued", "running", "cancel_requested"}:
+            assert (row["clip"], row["stage"]) not in live, row
+            live[(row["clip"], row["stage"])] = row
+    return live
+
+
+def _settle_check(world, marker, *, key):
+    claim = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    _settle(world.service, claim, _identity_output(marker), key=key)
+    return claim
+
+
+def _settle_checks(world, marker):
+    """Settle every queued preview check, whichever clip it belongs to."""
+    while any(row["stage"] == "check" and row["status"] == "queued" for row in world.previews()):
+        claim = _claim(world.service, CLIP_CHECK_CAPABILITY)
+        _settle(world.service, claim, _identity_output(marker), key="settle-" + claim["attempt_id"])
+
+
+def test_unrelated_media_edit_before_the_check_settles_still_admits_its_copy(world):
+    world.commit("edit-1")
+    first = {row["clip"]: row for row in world.previews()}
+    claim = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    claimed = next(row["clip"] for row in first.values() if row["task_id"] == claim["task_id"])
+    other = "scene-b" if claimed == "scene-a" else "scene-a"
+    _unrelated_media_edit(world, "beep")
+    world.commit("edit-2")
+    # No other clip was redrawn: every preview is still the one admitted before.
+    assert {row["task_id"] for row in world.previews()} == {row["task_id"] for row in first.values()}
+    assert world.task_count() == 2
+    marker = "5" * 64
+    _settle(world.service, claim, _identity_output(marker), key="settle-check")
+    live = _live_by_scope(world)
+    copy_row = live[(claimed, "copy")]
+    inputs = _task_inputs(world, copy_row["task_id"])
+    assert inputs["expected_identity"] == marker
+    assert inputs["timeline_authority"]["parent_revision_id"] == _head_revision(world)
+    assert copy_row["admission_key"] == first[claimed]["admission_key"]
+    assert live[(other, "check")]["task_id"] == first[other]["task_id"]
+    assert world.task_count() == 3
+    # The copy settles and is the one usable current copy of that clip.
+    running = _claim(world.service, CLIP_COPY_CAPABILITY)
+    assert running["task_id"] == copy_row["task_id"]
+    _settle(world.service, running, _copy_outputs("late"), key="settle-copy")
+    done = [row for row in world.previews() if row["clip"] == claimed and row["stage"] == "copy"]
+    assert [row["status"] for row in done] == ["completed"]
+
+
+def test_unrelated_media_edit_after_the_check_settles_keeps_the_one_copy(world):
+    world.commit("edit-1")
+    claim = _settle_check(world, "6" * 64, key="settle-check")
+    copy_row = next(row for row in world.previews() if row["stage"] == "copy")
+    _unrelated_media_edit(world, "beep")
+    world.commit("edit-2")
+    assert {row["task_id"] for row in world.previews() if row["stage"] == "copy"} == {copy_row["task_id"]}
+    assert world.task_count() == 3
+    running = _claim(world.service, CLIP_COPY_CAPABILITY)
+    assert running["task_id"] == copy_row["task_id"]
+    _settle(world.service, running, _copy_outputs("kept"), key="settle-copy")
+    _unrelated_media_edit(world, "boop")
+    world.commit("edit-3")
+    states = {row["task_id"]: row["status"] for row in world.previews()}
+    assert states[copy_row["task_id"]] == "completed"
+    assert states[claim["task_id"]] == "completed"
+    assert world.task_count() == 3
+    assert set(_live_by_scope(world)) == {("scene-b", "check")}
+
+
+def test_only_what_the_clip_names_enters_its_identity():
+    config = {"fps": 30, "tracks": [{"id": "visual"}, {"id": "audio"}], "clips": [{"id": "x"}]}
+    clip = _element_clip("scene-a")
+    clip["elementRef"]["params"]["mediaBindings"] = {"backdrop": "beep"}
+
+    def key(clip=clip, config=config, assets=None, timeline="main"):
+        context = element_preview_clip_context(clip, config, {"assets": assets or {}})
+        return element_preview_render_identity(
+            timeline_id=timeline, clip=clip, context=context, quality=ELEMENT_PREVIEW_QUALITY)
+
+    named = key(assets={"beep": {"object_id": "1"}})
+    assert key(assets={"beep": {"object_id": "1"}, "other": {"object_id": "9"}}) == named
+    assert key(assets={"beep": {"object_id": "2"}}) != named
+    assert key(config={**config, "clips": [{"id": "x"}, {"id": "y"}],
+                       "tracks": [*config["tracks"], {"id": "other"}]},
+               assets={"beep": {"object_id": "1"}}) == named
+    assert key(config={**config, "fps": 24}, assets={"beep": {"object_id": "1"}}) != named
+    assert key(timeline="other", assets={"beep": {"object_id": "1"}}) != named
+
+
+def test_undo_to_a_cancelled_check_admits_a_fresh_one_for_the_head(world):
+    world.commit("edit-1")
+    first = {row["clip"]: row for row in world.previews()}
+    original = list(world.clips)
+    _with_clip(world, _element_clip("scene-a", size=2))
+    world.commit("edit-2")
+    assert [row["status"] for row in world.previews()
+            if row["task_id"] == first["scene-a"]["task_id"]] == ["cancelled"]
+    world.clips = original
+    world.commit("edit-3")
+    live = _live_by_scope(world)
+    current = live[("scene-a", "check")]
+    assert current["task_id"] != first["scene-a"]["task_id"]
+    assert current["admission_key"] != first["scene-a"]["admission_key"]
+    assert _task_inputs(world, current["task_id"])["timeline_authority"]["parent_revision_id"] == _head_revision(world)
+    # The redraw for size 2 is retired and the untouched clip never reran.
+    assert live[("scene-b", "check")]["task_id"] == first["scene-b"]["task_id"]
+    assert set(live) == {("scene-a", "check"), ("scene-b", "check")}
+    # The fresh check settles into one copy for the head.
+    _settle_checks(world, "7" * 64)
+    copies = [row for row in _live_by_scope(world).values() if row["stage"] == "copy"]
+    assert {row["clip"] for row in copies} == {"scene-a", "scene-b"}
+    assert all(_task_inputs(world, row["task_id"])["timeline_authority"]["parent_revision_id"]
+               == _head_revision(world) for row in copies if row["clip"] == "scene-a")
+
+
+def test_undo_to_a_cancelled_copy_admits_a_fresh_attempt(world):
+    world.commit("edit-1")
+    original = list(world.clips)
+    _settle_check(world, "8" * 64, key="settle-check")
+    first_copy = next(row for row in world.previews() if row["stage"] == "copy")
+    _with_clip(world, _element_clip(first_copy["clip"], size=2))
+    world.commit("edit-2")
+    assert [row["status"] for row in world.previews()
+            if row["task_id"] == first_copy["task_id"]] == ["cancelled"]
+    world.clips = original
+    world.commit("edit-3")
+    live = _live_by_scope(world)
+    fresh = live[(first_copy["clip"], "check")]
+    assert fresh["admission_key"] != first_copy["admission_key"]
+    _settle_checks(world, "9" * 64)
+    copies = [row for row in _live_by_scope(world).values()
+              if row["clip"] == first_copy["clip"] and row["stage"] == "copy"]
+    assert len(copies) == 1 and copies[0]["admission_key"] == fresh["admission_key"]
+
+
+def test_identical_clips_in_two_timelines_are_separate_previews(world):
+    world.service.create_timeline(world.project, "other", idempotency_key="timeline-other")
+    world.commit("edit-main")
+    world.commit("edit-other", timeline="other")
+    main = {row["clip"]: row for row in world.previews(timeline_id="main")}
+    other = {row["clip"]: row for row in world.previews(timeline_id="other")}
+    assert set(main) == set(other) == {"scene-a", "scene-b"}
+    assert {row["admission_key"] for row in main.values()}.isdisjoint(
+        {row["admission_key"] for row in other.values()})
+    assert world.task_count() == 4
+    # An edit to one timeline retires nothing in the other.
+    _with_clip(world, _element_clip("scene-a", size=2))
+    world.commit("edit-other-2", timeline="other")
+    assert {row["task_id"] for row in world.previews(timeline_id="main")} == {
+        row["task_id"] for row in main.values()}
+    assert set(_live_by_scope(world, "main")) == {("scene-a", "check"), ("scene-b", "check")}
+    assert [row["status"] for row in world.previews(timeline_id="other")
+            if row["task_id"] == other["scene-a"]["task_id"]] == ["cancelled"]
+    # A settled check admits its copy only into its own timeline.
+    claim = _settle_check(world, "a" * 64, key="settle-check")
+    scope = _task_inputs(world, claim["task_id"])["timeline_authority"]["timeline_id"]
+    copies = [row for row in world.previews() if row["stage"] == "copy"]
+    assert [row["timeline_id"] for row in copies] == [scope]
+
+
+def test_a_failed_check_is_retried_on_the_next_scheduling(world):
+    world.commit("edit-1")
+    first = {row["clip"]: row for row in world.previews()}
+    claim = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    world.service.fail_attempt(claim["attempt_id"], {
+        **{field: claim[field] for field in ("lease_id", "fence", "runtime_epoch")},
+        "error": {"code": "executor_failed", "message": "cpu stand-in failure"}},
+        idempotency_key="fail-check")
+    failed = next(row for row in first.values() if row["task_id"] == claim["task_id"])
+    assert not any(row["task_id"] == failed["task_id"] for row in _live_by_scope(world).values())
+    _unrelated_media_edit(world, "beep")
+    world.commit("edit-2")
+    retried = _live_by_scope(world)[(failed["clip"], "check")]
+    assert retried["task_id"] != failed["task_id"]
+    assert retried["admission_key"] != failed["admission_key"]
+    other = "scene-b" if failed["clip"] == "scene-a" else "scene-a"
+    assert _live_by_scope(world)[(other, "check")]["task_id"] == first[other]["task_id"]
+    # The retry settles into one copy.
+    while (failed["clip"], "copy") not in _live_by_scope(world):
+        pending = _claim(world.service, CLIP_CHECK_CAPABILITY)
+        _settle(world.service, pending, _identity_output("b" * 64), key="s-" + pending["attempt_id"])
+    assert _task_inputs(world, _live_by_scope(world)[(failed["clip"], "copy")]["task_id"])[
+        "expected_identity"] == "b" * 64
+
+
+def test_a_failed_copy_is_retried_without_touching_the_earlier_good_copy(world):
+    world.commit("edit-1")
+    _settle_check(world, "c" * 64, key="settle-check")
+    copy_row = next(row for row in world.previews() if row["stage"] == "copy")
+    failing = _claim(world.service, CLIP_COPY_CAPABILITY)
+    assert failing["task_id"] == copy_row["task_id"]
+    world.service.fail_attempt(failing["attempt_id"], {
+        **{field: failing[field] for field in ("lease_id", "fence", "runtime_epoch")},
+        "error": {"code": "executor_failed", "message": "cpu stand-in failure"}},
+        idempotency_key="fail-copy")
+    world.replay()
+    fresh = _live_by_scope(world)[(copy_row["clip"], "check")]
+    assert fresh["admission_key"] != copy_row["admission_key"]
+    _settle_checks(world, "d" * 64)
+    retried = _live_by_scope(world)[(copy_row["clip"], "copy")]
+    assert retried["task_id"] != copy_row["task_id"]
+    assert retried["admission_key"] == fresh["admission_key"]
+    assert [row["status"] for row in world.previews() if row["task_id"] == copy_row["task_id"]] == ["failed"]

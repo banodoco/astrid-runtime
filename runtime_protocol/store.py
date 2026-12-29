@@ -18,6 +18,7 @@ import time
 import uuid
 import unicodedata
 from collections import defaultdict
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -954,24 +955,68 @@ _ELEMENT_PREVIEW_KEY = re.compile(
     "^" + re.escape(ELEMENT_PREVIEW_KEY_PREFIX) + "[0-9a-f]{64}:(" + "|".join(ELEMENT_PREVIEW_STAGES) + ")$")
 #: Only these states are superseded work still able to run.
 ELEMENT_PREVIEW_LIVE_STATES = ("queued", "running", "cancel_requested")
+#: A preview attempt still able to produce, or already holding, its result. Any
+#: other state is terminal for that admission key, which replays it forever.
+ELEMENT_PREVIEW_USABLE_STATES = ("queued", "running", "completed")
 
 
-def element_preview_render_identity(*, clip, context, quality):
+def element_preview_clip_context(clip, config, registry):
+    """The timeline-level render context one element clip draws against.
+
+    Only what the renderer can read for this clip enters the identity: the
+    config without its clip list, the clip's own track and the registry assets
+    the clip names. An edit to another track or an unrelated media asset
+    therefore leaves this clip's identity, and its preview, unchanged.
+    """
+    context = {key: value for key, value in config.items() if key != "clips"}
+    tracks = context.get("tracks")
+    if isinstance(tracks, list):
+        context["tracks"] = [track for track in tracks
+                             if isinstance(track, Mapping) and track.get("id") == clip.get("track")]
+    named = set()
+    pending = [clip]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            named.add(value)
+        elif isinstance(value, Mapping):
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+    registry = dict(registry) if isinstance(registry, Mapping) else {}
+    assets = registry.get("assets")
+    if isinstance(assets, Mapping):
+        registry["assets"] = {key: value for key, value in assets.items() if key in named}
+    context["registry"] = registry
+    return context
+
+
+def element_preview_render_identity(*, timeline_id, clip, context, quality):
     """Identity of one element preview: what the adapter draws, plus quality.
 
     ``clip`` is the declaration the renderer draws and ``context`` is the
-    timeline-level render context it draws against, so an edit elsewhere on the
+    clip-scoped render context it draws against, so an edit elsewhere on the
     timeline leaves this clip's identity — and its preview — unchanged, while a
-    different quality never collides with another.
+    different quality or timeline never collides with another: an identical
+    clip in two timelines is two previews.
     """
     return "sha256:" + hashlib.sha256(canonical_json({
-        "version": 1, "clip": clip, "context": context, "quality": quality,
+        "version": 2, "timeline": timeline_id, "clip": clip, "context": context,
+        "quality": quality,
     }).encode("utf-8")).hexdigest()
 
 
-def element_preview_admission_key(render_identity):
-    """The admission key one render identity and quality dedup to."""
-    return ELEMENT_PREVIEW_KEY_PREFIX + render_identity.removeprefix("sha256:")
+def element_preview_admission_key(render_identity, attempt=0):
+    """The admission key one render identity and attempt dedup to.
+
+    A cancelled or failed admission replays its terminal result forever under
+    its own key, so a retry of the same identity is a later ``attempt``: attempt
+    zero is the identity itself and every later one derives a distinct key.
+    """
+    head = render_identity.removeprefix("sha256:")
+    if attempt:
+        head = hashlib.sha256(f"{head}:{attempt}".encode("ascii")).hexdigest()
+    return ELEMENT_PREVIEW_KEY_PREFIX + head
 
 
 def element_preview_key_parts(admission_key):

@@ -27,7 +27,9 @@ from .store import (
     ELEMENT_PREVIEW_SPEC_KEY,
     ELEMENT_PREVIEW_LIVE_STATES,
     ELEMENT_PREVIEW_QUALITY,
+    ELEMENT_PREVIEW_USABLE_STATES,
     element_preview_admission_key,
+    element_preview_clip_context,
     element_preview_key_parts,
     element_preview_owned,
     element_preview_render_identity,
@@ -3659,6 +3661,19 @@ class RuntimeService:
             ).fetchone()
             if registered is None:
                 raise CapabilityUnavailableError("clip renderer host is unavailable")
+            if preview:
+                # An admitted preview stage is durable under its key: a later
+                # freeze of the saved head reads it back instead of re-admitting
+                # it with different frozen inputs.
+                existing = self.store.conn.execute(
+                    "SELECT t.id FROM tasks AS t JOIN runs AS r ON r.id = t.run_id "
+                    "WHERE r.project_id=? AND r.idempotency_key=?",
+                    (authority["project_id"], stage_key)).fetchone()
+                if existing is not None:
+                    receipt["value"] = self.committed_receipt(
+                        "task.create", authority["project_id"], stage_key,
+                        project_id=authority["project_id"])
+                    return self._task_resource(self.task(existing["id"]))
             admitted = self.create_task({
                 "project": authority["project_id"], "capability_id": capability,
                 "capability_digest": registered["definition_digest"],
@@ -3693,7 +3708,7 @@ class RuntimeService:
         return result, receipt["value"]
 
     @staticmethod
-    def _element_preview_targets(payload):
+    def _element_preview_targets(payload, timeline_id):
         """The renderer-owned element clips one parent revision draws, with identity.
 
         A native media clip and a browser-drawn live scene carry no elementRef,
@@ -3703,8 +3718,7 @@ class RuntimeService:
         config = payload.get("config") if isinstance(payload, dict) else None
         if not isinstance(config, dict):
             return []
-        context = {key: value for key, value in config.items() if key != "clips"}
-        context["registry"] = payload.get("registry") or {}
+        registry = payload.get("registry") or {}
         targets = []
         for clip in payload.get("clips") or []:
             if not isinstance(clip, dict):
@@ -3716,10 +3730,29 @@ class RuntimeService:
             owner = ref.get("packId")
             if not isinstance(owner, str) or not owner.strip():
                 continue
-            identity = element_preview_render_identity(
-                clip=clip, context=context, quality=ELEMENT_PREVIEW_QUALITY)
-            targets.append((clip_id, element_preview_admission_key(identity)))
+            targets.append((clip_id, element_preview_render_identity(
+                timeline_id=timeline_id, clip=clip, quality=ELEMENT_PREVIEW_QUALITY,
+                context=element_preview_clip_context(clip, config, registry))))
         return targets
+
+    def _element_preview_attempt_key(self, project_id, identity):
+        """The admission key of the attempt now current for one render identity.
+
+        A cancelled or failed admission replays its terminal state under its
+        own key, so a prior key can never admit new work once it has been
+        cancelled. The first attempt with no admission, or whose every admitted
+        stage is still queued, running or completed, is the current one.
+        """
+        stages = {}
+        for row in self.store.element_preview_admissions(
+                project_id, quality=ELEMENT_PREVIEW_QUALITY, automatic=True):
+            stages.setdefault(row["admission_key"], []).append(row["status"])
+        attempt = 0
+        while True:
+            key = element_preview_admission_key(identity, attempt)
+            if all(state in ELEMENT_PREVIEW_USABLE_STATES for state in stages.get(key, ())):
+                return key
+            attempt += 1
 
     def _retire_superseded_previews(self, project_id, *, timeline_id, revision_id, clip, admission_key):
         """Cancel this Runtime's own superseded pending or running preview work.
@@ -3752,7 +3785,7 @@ class RuntimeService:
             retired.append(row["task_id"])
         return retired
 
-    def _advance_element_preview(self, *, project_id, timeline_id, revision_id, clip, admission_key):
+    def _advance_element_preview(self, *, project_id, timeline_id, revision_id, clip, identity):
         """One current preview for this clip: retire what it supersedes, then admit.
 
         Retirement is fenced against the saved head, so a late or replayed
@@ -3762,6 +3795,7 @@ class RuntimeService:
         host = self._element_preview_host
         if host is None:
             raise CapabilityUnavailableError("element previews require the installed Astrid clip host")
+        admission_key = self._element_preview_attempt_key(project_id, identity)
         self._retire_superseded_previews(project_id, timeline_id=timeline_id, revision_id=revision_id,
                                          clip=clip, admission_key=admission_key)
         with self.store._mutex, self.store._transaction():
@@ -3795,13 +3829,13 @@ class RuntimeService:
         revision_id = revision.get("revision_id") if isinstance(revision, dict) else None
         if not isinstance(revision_id, str) or not isinstance(payload, dict):
             return []
-        targets = self._element_preview_targets(payload)
+        targets = self._element_preview_targets(payload, timeline_id)
         scheduled = []
-        for clip, admission_key in targets:
+        for clip, identity in targets:
             try:
                 scheduled.append(self._advance_element_preview(
                     project_id=project_id, timeline_id=timeline_id, revision_id=revision_id,
-                    clip=clip, admission_key=admission_key))
+                    clip=clip, identity=identity))
             except RuntimeErrorBase:
                 continue
         drawn = {clip for clip, _ in targets}
@@ -3836,10 +3870,23 @@ class RuntimeService:
         timeline_id = authority.get("timeline_id")
         if not isinstance(clip, str) or not isinstance(timeline_id, str) or not timeline_id:
             return None
+        # The copy is admitted against the saved head, not the revision the
+        # check froze: an edit that left this clip's identity alone must not
+        # strand its settled check, and one that changed it supersedes the check.
+        head = self.store.conn.execute(
+            "SELECT h.revision_id, r.payload_json FROM parent_composition_heads AS h "
+            "JOIN parent_composition_revisions AS r ON r.id = h.revision_id AND r.project_id = h.project_id "
+            "WHERE h.project_id=? AND h.timeline_id=?", (project_id, timeline_id)).fetchone()
+        if head is None:
+            return None
+        identity = dict(self._element_preview_targets(
+            json.loads(head["payload_json"]), timeline_id)).get(clip)
+        if identity is None or self._element_preview_attempt_key(project_id, identity) != parts[0]:
+            return None
         try:
             return self._advance_element_preview(
                 project_id=project_id, timeline_id=timeline_id,
-                revision_id=authority.get("parent_revision_id"), clip=clip, admission_key=parts[0])
+                revision_id=head["revision_id"], clip=clip, identity=identity)
         except RuntimeErrorBase:
             return None
 
