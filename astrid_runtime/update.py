@@ -115,13 +115,14 @@ _SELF_UPDATE_ACTIONS = frozenset({"availability", "reconcile", "prepare", "accep
 # change permission at the door and cancels locally.
 PACK_MANAGEMENT_VERSION = 1
 PACK_MANAGEMENT_HELPER = "astrid.installer.pack_management"
-_PACK_MANAGEMENT_ACTIONS = frozenset({"view", "preview", "commit", "cancel"})
+_PACK_MANAGEMENT_ACTIONS = frozenset({"view", "choices", "preview", "commit", "cancel"})
 _PACK_MANAGEMENT_SELECTION_ACTIONS = frozenset({"preview", "commit"})
 # The fixed envelope: exactly these fields, per action, and nothing else.
 _PACK_MANAGEMENT_FIELDS = {
     "view": frozenset({"version", "action"}),
-    "preview": frozenset({"version", "action", "revision", "selected", "declined"}),
-    "commit": frozenset({"version", "action", "revision", "selected", "declined", "identities", "review", "attempt_id"}),
+    "choices": frozenset({"version", "action"}),
+    "preview": frozenset({"version", "action", "revision", "selected", "declined", "restored"}),
+    "commit": frozenset({"version", "action", "revision", "selected", "declined", "restored", "identities", "review", "attempt_id"}),
     "cancel": frozenset({"version", "action", "attempt_id"}),
 }
 _PACK_MANAGEMENT_ATTEMPT_ID = re.compile(r"[0-9a-f]{32}")
@@ -690,7 +691,7 @@ def _pack_management_payload(body):
         raise InvalidRequestError("pack management version must be 1")
     action = body.get("action")
     if action not in _PACK_MANAGEMENT_ACTIONS:
-        raise InvalidRequestError("pack management action must be view, preview, commit or cancel")
+        raise InvalidRequestError("pack management action must be view, choices, preview, commit or cancel")
     if set(body) - _PACK_MANAGEMENT_FIELDS[action]:
         raise InvalidRequestError("pack management request has an unexpected field")
     payload = {"version": PACK_MANAGEMENT_VERSION, "action": action}
@@ -701,6 +702,8 @@ def _pack_management_payload(body):
         payload["revision"] = revision
         payload["selected"] = _pack_management_ids(body.get("selected"), "selected")
         payload["declined"] = _pack_management_ids(body.get("declined"), "declined")
+        if "restored" in body:
+            payload["restored"] = _pack_management_ids(body["restored"], "restored")
     if action == "commit":
         payload["identities"] = _pack_management_identities(body.get("identities"))
         payload["review"] = _pack_management_review(body.get("review"))
