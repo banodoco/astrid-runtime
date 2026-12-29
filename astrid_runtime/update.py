@@ -21,7 +21,7 @@ import threading
 import time
 import traceback
 
-from runtime_protocol import platform
+from runtime_protocol import linux_process_binding, platform
 from runtime_protocol.errors import AuthorizationError, ConflictError, InvalidRequestError
 from runtime_protocol.lifecycle import assert_interruption_safe
 from .identity import normalize_startup_identity
@@ -40,7 +40,8 @@ _STATUS_REASONS = frozenset({"busy", "autostart-off", "unsupported-service-manag
 _SETTLED_REFUSAL_REASONS = frozenset({"windows-upgrade-unsupported"})
 # GET /v1/update/status may also say these; a helper or POST refusal may not.
 # "source" is the POST refusal's own reason; "none" means the Runtime can update.
-_REPORTED_REASONS = _STATUS_REASONS | {"needs-repair", "managed-elsewhere", "source"}
+# "local-launcher" is status-only too: POST keeps refusing a source Runtime with source.
+_REPORTED_REASONS = _STATUS_REASONS | {"needs-repair", "managed-elsewhere", "source", "local-launcher"}
 
 
 class UpdateRefusal(ConflictError):
@@ -191,6 +192,39 @@ def _availability_fingerprint(home, key):
     return (key, tuple(_stat_signature(path) for path in files)), unresolved
 
 
+def _parent_command_line():
+    """The command line of the process that started this one, or None where it cannot be read."""
+    if sys.platform == "linux":
+        return linux_process_binding.parent_command_line()
+    if sys.platform == "darwin":
+        try:
+            # ps prints one command line, so a path with a space reads as several words. The
+            # launcher's own arguments are plain words, which is all _launcher_command reads.
+            listing = subprocess.run(["/bin/ps", "-ww", "-o", "command=", "-p", str(os.getppid())],
+                                     stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                     timeout=10, check=True).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return listing.split() or None
+    # Windows publishes no parent command line this can read; ownership stays unproven there.
+    return None
+
+
+def _launcher_command(argv):
+    """Whether `argv` is the dev:local launcher's command that starts or restarts the Runtime.
+
+    astrid-app scripts/dev-local-workspace.mjs (runtimeCommand) runs `astrid-runtime up
+    --profile astrid --data-root <root> [--source-manifest <file>] --hosted-origin <origin>
+    --json`, and `restart` carries the same arguments. A service manager's `run`, Pinokio's
+    start and a terminal `astrid-runtime up --profile astrid` never carry that combination.
+    """
+    if not argv:
+        return False
+    profile_astrid = any(argv[index:index + 2] == ["--profile", "astrid"] for index in range(len(argv) - 1))
+    return (profile_astrid and {"--data-root", "--hosted-origin", "--json"} <= set(argv)
+            and bool({"up", "restart"} & set(argv)))
+
+
 class UpdateAdmission:
     def __init__(self, daemon, launcher=None):
         self.daemon = daemon
@@ -201,6 +235,10 @@ class UpdateAdmission:
         # The last helper answer and the install state it was read from. Status polls reuse
         # it while that state is unchanged, so a steady poll starts no helper (UR-R2.4).
         self._availability_cache = None
+        # The launcher starts the Runtime through `astrid-runtime up`, a CLI that exits once the
+        # owner is ready, so its command line is readable only while this daemon starts. A poll
+        # never re-reads it: the parent is gone by then, and no file or environment flag stands in.
+        self._launcher_started = _launcher_command(_parent_command_line())
 
     def status(self):
         """Project update availability without admitting or reconciling an update."""
@@ -244,6 +282,10 @@ class UpdateAdmission:
             available = False
             candidate = refusal.details.get("reason")
             reason = "managed-elsewhere" if candidate == "pinokio" else candidate
+            if candidate == "source" and self._launcher_started:
+                # POST keeps the source refusal; only GET names the launcher that owns this
+                # Runtime, so the App asks for npm run update instead of the hosted Update now.
+                reason = "local-launcher"
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             available = False
         if available and _installer_lock_held(home):
@@ -874,18 +916,18 @@ def read_update_status(home=None, *, available=False, reason=None, self_update=F
     the Agent's availability reply is applied read-only; nothing is written.
 
     State recovery-needed says what POST /v1/update says for the same cause, never a policy
-    reason such as autostart-off. A source or Pinokio Runtime keeps source or managed-elsewhere,
-    which POST refuses with before any recovery. Otherwise: busy with remediation M1 (wait while another request holds
-    the update lock), as the route normalizes a recovery refusal; or needs-repair where
-    install.json, the journal or the selection is unreadable or mismatched, which POST
-    refuses as selection-or-inputs-invalid.
+    reason such as autostart-off. A source, launcher-started or Pinokio Runtime keeps source,
+    local-launcher or managed-elsewhere, which POST refuses with before any recovery.
+    Otherwise: busy with remediation M1 (wait while another request holds the update lock), as
+    the route normalizes a recovery refusal; or needs-repair where install.json, the journal or
+    the selection is unreadable or mismatched, which POST refuses as selection-or-inputs-invalid.
     """
     result = dict(_read_update_status(home, available=available, observed_job=observed_job))
     cause = result.pop("_cause", None)
     result["self_update"] = self_update is True
     if result.get("state") == "recovery-needed":
-        if reason in {"source", "managed-elsewhere"}:
-            # POST refuses a source or Pinokio Runtime by identity, before any recovery.
+        if reason in {"source", "managed-elsewhere", "local-launcher"}:
+            # POST refuses a source or launcher-owned Runtime by identity, before any recovery.
             result["reason"] = reason
         elif cause == "unreadable" or selection_unreadable:
             result["reason"] = "needs-repair"
