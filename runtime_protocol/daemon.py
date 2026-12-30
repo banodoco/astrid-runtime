@@ -351,6 +351,12 @@ class RuntimeDaemon:
                 raise ConflictError("selected authoring profile is unsupported by this Runtime")
             try:
                 register(provider)
+                if self.authoring_profile == "astrid":
+                    # The installed preview host must exist before any worker can
+                    # settle a check, so a settlement advances its copy without
+                    # waiting for a browser request to install it.
+                    from .clip_hosts import install_astrid_clip_hosts
+                    install_astrid_clip_hosts(self.service)
             except Exception:
                 self.service.close()
                 self.service = None
@@ -360,6 +366,10 @@ class RuntimeDaemon:
             self.service.close()
             self.service = None
             raise ConflictError("migrated realm requires fresh Timeline provider registration before readiness")
+        if self.authoring_profile == "astrid":
+            # A restart between a check's settlement and its copy's admission
+            # would otherwise leave that preview stranded until another edit.
+            self.service.recover_element_preview_handoffs()
         cancellation.check()
         timing.end("service_open")
         self.service.set_readiness_callback(self._revoke_readiness)

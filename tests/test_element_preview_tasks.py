@@ -472,6 +472,95 @@ def test_restart_replays_the_same_preview_admissions(world):
     assert restarted.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 2
 
 
+def _start_daemon(world, monkeypatch, profile):
+    """Open the realm's Runtime under ``profile`` with the CPU stand-in as the installed host."""
+    import astrid.sdk.invocation as invocation
+    from runtime_protocol.daemon import RuntimeDaemon
+
+    monkeypatch.setattr(invocation, "invoke_host_clip_preview", world.host)
+    daemon = RuntimeDaemon(world.root, support_root=world.root.parent / "support",
+                           authoring_profile=profile)
+    daemon.start()
+    world.service = daemon.service
+    return daemon
+
+
+def test_astrid_profile_restores_the_preview_host_before_a_check_settles(world, monkeypatch):
+    world.commit("edit-1")
+    queued = {row["admission_key"]: row["task_id"] for row in world.previews()}
+    world.service.close()
+    world.host.calls.clear()
+    daemon = _start_daemon(world, monkeypatch, "astrid")
+    try:
+        # No browser request has reached this process: the host is already installed.
+        assert daemon.service._element_preview_host is not None
+        check = _claim(daemon.service, CLIP_CHECK_CAPABILITY)
+        _settle(daemon.service, check, _identity_output("a" * 64), key="settle-check")
+        copies = [row for row in daemon.service.store.element_preview_admissions(world.project)
+                  if row["stage"] == "copy"]
+        assert [row["admission_key"] for row in copies] == [
+            next(key for key, task in queued.items() if task == check["task_id"])]
+        assert copies[0]["status"] == "queued"
+        # The settlement itself admitted the copy: one host step, no poll or replay.
+        assert [call["clip"] for call in world.host.calls] == ["scene-a"]
+        copy_claim = _claim(daemon.service, CLIP_COPY_CAPABILITY)
+        assert copy_claim["task_id"] == copies[0]["task_id"]
+        _settle(daemon.service, copy_claim, _copy_outputs("settled"), key="settle-copy")
+        assert [row["status"] for row in daemon.service.store.element_preview_admissions(world.project)
+                if row["stage"] == "copy"] == ["completed"]
+        assert daemon.service.recover_element_preview_handoffs() == []
+    finally:
+        daemon.stop()
+
+
+def test_restart_between_check_settlement_and_copy_admission_admits_one_copy(world, monkeypatch):
+    world.commit("edit-1")
+    check = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    # Settle with no host installed: the process "died" before the copy was admitted.
+    world.service.register_clip_hosts(preview=None)
+    _settle(world.service, check, _identity_output("a" * 64), key="settle-check")
+    assert not [row for row in world.previews() if row["stage"] == "copy"]
+    world.service.close()
+    world.host.calls.clear()
+    daemon = _start_daemon(world, monkeypatch, "astrid")
+    try:
+        service = daemon.service
+        copies = [row for row in service.store.element_preview_admissions(world.project)
+                  if row["stage"] == "copy"]
+        assert len(copies) == 1 and copies[0]["status"] == "queued"
+        # Only the interrupted handoff advanced: the other clip's check is still waiting.
+        assert {call["clip"] for call in world.host.calls} == {"scene-a"}
+        copy_claim = _claim(service, CLIP_COPY_CAPABILITY)
+        assert copy_claim["task_id"] == copies[0]["task_id"]
+        _settle(service, copy_claim, _copy_outputs("recovered"), key="settle-copy")
+        assert [row["status"] for row in service.store.element_preview_admissions(world.project)
+                if row["stage"] == "copy"] == ["completed"]
+        # A further recovery pass finds nothing left to hand off.
+        assert service.recover_element_preview_handoffs() == []
+        assert service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 3
+    finally:
+        daemon.stop()
+
+
+def test_neutral_profile_admits_no_copy_on_start_or_settlement(world, monkeypatch):
+    world.commit("edit-1")
+    check = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    world.service.register_clip_hosts(preview=None)
+    _settle(world.service, check, _identity_output("a" * 64), key="settle-check")
+    world.service.close()
+    world.host.calls.clear()
+    daemon = _start_daemon(world, monkeypatch, "neutral")
+    try:
+        assert daemon.service._element_preview_host is None
+        assert daemon.service.recover_element_preview_handoffs() == []
+        assert [row for row in daemon.service.store.element_preview_admissions(world.project)
+                if row["stage"] == "copy"] == []
+        assert world.host.calls == []
+        assert daemon.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 2
+    finally:
+        daemon.stop()
+
+
 def test_a_manual_clip_render_and_a_film_export_are_never_cancelled(world):
     world.commit("edit-1")
     manual = world.service.create_task({

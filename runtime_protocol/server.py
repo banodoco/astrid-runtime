@@ -896,20 +896,8 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         daemon = getattr(self.server, "daemon_runtime", None)
         if getattr(daemon, "authoring_profile", None) != "astrid":
             return False
-        runtime = self.runtime
-        if runtime._clip_host is None or runtime._element_preview_host is None:
-            from astrid.sdk.exceptions import AstridSDKError
-            from astrid.sdk.invocation import invoke_host_clip_preview, invoke_host_clip_render
-
-            def preview_host(**kwargs):
-                # Runtime's scheduler speaks only Runtime errors; an installed
-                # SDK refusal crosses this boundary as one.
-                try:
-                    return invoke_host_clip_preview(**kwargs)
-                except AstridSDKError as exc:
-                    raise ValidationError(str(exc)) from exc
-
-            runtime.register_clip_hosts(clip=invoke_host_clip_render, preview=preview_host)
+        from .clip_hosts import install_astrid_clip_hosts
+        install_astrid_clip_hosts(self.runtime)
         return True
 
     def _clip_render(self, *, lookup_only=False):
