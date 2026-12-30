@@ -730,6 +730,7 @@ class RuntimeService:
         self._timeline_commit_provider = None
         self._clip_host = None
         self._element_preview_host = None
+        self._element_preview_eligibility = None
         self._v33_provider_registered = False
         self._timeline_commit_started = False
         self._timeline_commit_store = None
@@ -3550,7 +3551,15 @@ class RuntimeService:
                 if _is_history_failure(outcome):
                     failure.__dict__["_diagnostic_reason"] = "provider_history_guard"
                 raise failure
-            self._schedule_element_previews(project_id, timeline_id, outcome)
+            # The commit is already durable. Preview scheduling is a separate
+            # outcome: nothing it raises may turn this receipt into a failure.
+            try:
+                self._schedule_element_previews(project_id, timeline_id, outcome)
+            except Exception as exc:  # noqa: BLE001 - isolated from the settled commit
+                _emit_redacted_diagnostic(
+                    request_id, exc, reason="element_preview_scheduling",
+                    public_request_id=public_request_id, idempotency_key=idempotency_key,
+                )
             return outcome
         except CommitRejected as exc:
             from .timeline_commit_execution import (
@@ -3611,22 +3620,30 @@ class RuntimeService:
             raise CommitUnavailable() from exc
 
     # --- installed clip host and automatic element previews (Plan 125 EA-2g) ---
-    def register_clip_hosts(self, *, clip=None, preview=None):
+    def register_clip_hosts(self, *, clip=None, preview=None, eligibility=None):
         """Install the trusted clip host the door dispatches through.
 
         ``clip`` advances an explicit browser request; ``preview`` advances the
         automatic preview Runtime schedules itself. Both are the installed
         Astrid SDK under its explicit profile, so a neutral Runtime installs
         neither and schedules no preview work of its own.
+
+        ``eligibility(clip=<frozen clip>, snapshot=<frozen config and registry>)``
+        is the host's resolved renderer verdict for one element clip: only a
+        clip it accepts is scheduled. Runtime cannot resolve a renderer itself,
+        so a clip the host rejects, or one it fails to resolve, is skipped
+        before any task is admitted; with no resolver installed every clip that
+        names a pack is left to the preview host's own refusal.
         """
-        for name, host in (("clip", clip), ("preview", preview)):
+        for name, host in (("clip", clip), ("preview", preview), ("eligibility", eligibility)):
             if host is not None and not callable(host):
                 raise ValidationError(f"{name} clip host must be callable")
         self._clip_host = clip
         self._element_preview_host = preview
+        self._element_preview_eligibility = eligibility
         return self
 
-    def _clip_stage_port(self, authority, *, preview=False):
+    def _clip_stage_port(self, authority, *, preview=False, observe=None):
         """The frozen task/media port one trusted clip host advances through.
 
         Runtime renders nothing here: each host stage is ordinary Runtime task
@@ -3635,6 +3652,13 @@ class RuntimeService:
         Only the automatic preview scheduler (``preview=True``) may admit the
         reserved element-preview stage keys, and each carries the Runtime-owned
         marker that proves it; an explicit clip render never can.
+
+        ``observe`` is the admission key of a preview Runtime already scheduled
+        for this identity. An explicit preview-quality step then follows that
+        automatic work, whatever state it is in, instead of admitting a
+        separate check or copy beside it. The one stage it may still have to
+        admit, the copy, is admitted under the scheduler's own key so the two
+        callers dedup to a single task.
         """
         def show(task_id):
             return self._task_resource(self.task(task_id))
@@ -3656,6 +3680,20 @@ class RuntimeService:
             if preview != (parts is not None):
                 raise ValidationError("clip provider selected a key outside its admission")
             stage = parts[1] if parts else None
+            if observe is not None:
+                name = "check" if capability == CLIP_CHECK_CAPABILITY else "copy"
+                scheduled = next((row for row in self.store.element_preview_admissions(
+                    authority["project_id"], timeline_id=authority["timeline_id"],
+                    clip=inputs.get("clip"), quality=ELEMENT_PREVIEW_QUALITY, automatic=True)
+                    if row["admission_key"] == observe and row["stage"] == name
+                    and row["capability_id"] == capability), None)
+                if scheduled is not None:
+                    receipt["value"] = self.committed_receipt(
+                        "task.create", authority["project_id"], observe + ":" + name,
+                        project_id=authority["project_id"])
+                    return self._task_resource(self.task(scheduled["task_id"]))
+                if name == "copy":
+                    stage_key, stage = observe + ":copy", "copy"
             registered = self.store.conn.execute(
                 "SELECT definition_digest FROM capabilities WHERE id=?", (capability,),
             ).fetchone()
@@ -3686,39 +3724,73 @@ class RuntimeService:
 
         return client, submit, receipt
 
-    def advance_clip_render(self, *, project_id, revision_id, clip, quality="full",
-                            idempotency_key, lookup_only=False):
+    def advance_clip_render(self, *, request, idempotency_key, lookup_only=False):
         """Freeze the saved selector, then advance one trusted clip host step.
 
         The product door and the automatic preview scheduler share this path.
         The freeze keeps the saved revision the current head across the task
         admissions the host makes; no render runs inside a commit transaction.
+        The caller's original body is validated by the freeze itself, so a
+        missing or extra field is refused before anything is indexed.
         """
         host = self._clip_host
         if host is None:
             raise CapabilityUnavailableError("clip rendering requires the installed Astrid host profile")
         with self.store._mutex, self.store._transaction():
             self._assert_mutation_admitted()
-            snapshot, authority = self.store.freeze_clip_render_request(
-                {"project": project_id, "revision": revision_id, "clip": clip, "quality": quality})
-            client, submit, receipt = self._clip_stage_port(authority)
+            snapshot, authority = self.store.freeze_clip_render_request(request)
+            clip = request["clip"]
+            quality = request.get("quality", "full")
+            client, submit, receipt = self._clip_stage_port(
+                authority, observe=self._scheduled_preview_key(authority, clip, quality))
             result = host(client=client, snapshot=snapshot, authority=authority, clip=clip,
                           submit=submit, idempotency_key=idempotency_key,
                           lookup_only=lookup_only, quality=quality)
         return result, receipt["value"]
 
-    @staticmethod
-    def _element_preview_targets(payload, timeline_id):
+    def _scheduled_preview_key(self, authority, clip, quality):
+        """The admission key of the preview Runtime scheduled for this clip, or None.
+
+        A preview-quality request for a renderer-owned clip observes the check
+        Runtime scheduled for the saved revision's identity rather than racing
+        it with a check of its own. A clip with no scheduled check keeps the
+        ordinary explicit admission.
+        """
+        if quality != ELEMENT_PREVIEW_QUALITY:
+            return None
+        row = self.store.conn.execute(
+            "SELECT payload_json FROM parent_composition_revisions WHERE id=? AND project_id=?",
+            (authority["parent_revision_id"], authority["project_id"]),
+        ).fetchone()
+        if row is None:
+            return None
+        for clip_id, identity in self._element_preview_targets(
+                json.loads(row["payload_json"]), authority["timeline_id"]):
+            if clip_id != clip:
+                continue
+            admission_key = self._element_preview_attempt_key(authority["project_id"], identity)
+            if any(entry["admission_key"] == admission_key and entry["stage"] == "check"
+                   for entry in self.store.element_preview_admissions(
+                       authority["project_id"], timeline_id=authority["timeline_id"], clip=clip,
+                       quality=ELEMENT_PREVIEW_QUALITY, automatic=True)):
+                return admission_key
+        return None
+
+    def _element_preview_targets(self, payload, timeline_id):
         """The renderer-owned element clips one parent revision draws, with identity.
 
         A native media clip and a browser-drawn live scene carry no elementRef,
-        so nothing schedules a renderer for work that has no adapter. An
-        unrelated edit leaves every other clip's identity unchanged.
+        and a browser-rendered element (Remotion) names a pack yet has no pack
+        renderer, so nothing schedules a renderer for work that has no adapter.
+        An unrelated edit leaves every other clip's identity unchanged.
         """
         config = payload.get("config") if isinstance(payload, dict) else None
         if not isinstance(config, dict):
             return []
         registry = payload.get("registry") or {}
+        context = {key: value for key, value in config.items() if key != "clips"}
+        context["registry"] = registry
+        eligible = self._element_preview_eligibility
         targets = []
         for clip in payload.get("clips") or []:
             if not isinstance(clip, dict):
@@ -3730,6 +3802,12 @@ class RuntimeService:
             owner = ref.get("packId")
             if not isinstance(owner, str) or not owner.strip():
                 continue
+            if eligible is not None:
+                try:
+                    if eligible(clip=clip, snapshot=context) is not True:
+                        continue
+                except Exception:  # noqa: BLE001 - an unresolved renderer is never an eligible one
+                    continue
             targets.append((clip_id, element_preview_render_identity(
                 timeline_id=timeline_id, clip=clip, quality=ELEMENT_PREVIEW_QUALITY,
                 context=element_preview_clip_context(clip, config, registry))))
@@ -3836,7 +3914,7 @@ class RuntimeService:
                 scheduled.append(self._advance_element_preview(
                     project_id=project_id, timeline_id=timeline_id, revision_id=revision_id,
                     clip=clip, identity=identity))
-            except RuntimeErrorBase:
+            except Exception:  # noqa: BLE001 - one clip's refusal (including an installed SDK's) never stops the others
                 continue
         drawn = {clip for clip, _ in targets}
         stranded = {row["clip"] for row in self.store.element_preview_admissions(
@@ -3887,8 +3965,34 @@ class RuntimeService:
             return self._advance_element_preview(
                 project_id=project_id, timeline_id=timeline_id,
                 revision_id=head["revision_id"], clip=clip, identity=identity)
-        except RuntimeErrorBase:
+        except Exception:  # noqa: BLE001 - a preview refusal never disturbs the committed settlement
             return None
+
+    def recover_element_preview_handoffs(self):
+        """Admit the copy of every settled preview check that never got one.
+
+        A check settles in one transaction and its copy is admitted just after
+        it, so a restart between the two leaves a completed check with no copy
+        and nothing else to prompt one. Each such check advances through the
+        same fenced path a live settlement uses, so an exact repeat admits
+        nothing new and a superseded check admits nothing at all. Returns the
+        ids of the checks whose copy was advanced.
+        """
+        if self._element_preview_host is None:
+            return []
+        recovered = []
+        for project in self.store.conn.execute("SELECT id FROM projects").fetchall():
+            project_id = project["id"]
+            admissions = self.store.element_preview_admissions(
+                project_id, quality=ELEMENT_PREVIEW_QUALITY, automatic=True)
+            copied = {row["admission_key"] for row in admissions if row["stage"] == "copy"}
+            for row in admissions:
+                if row["stage"] != "check" or row["status"] != "completed" or row["admission_key"] in copied:
+                    continue
+                task = self.store.conn.execute("SELECT * FROM tasks WHERE id=?", (row["task_id"],)).fetchone()
+                if self._advance_preview_after_settlement(task, project_id=project_id) is not None:
+                    recovered.append(row["task_id"])
+        return recovered
 
     def _ensure_timeline_commit_baseline(self, commits, project_id, timeline_id, authorize):
         with self.store._mutex:

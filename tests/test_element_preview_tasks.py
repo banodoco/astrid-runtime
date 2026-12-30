@@ -55,6 +55,22 @@ def _browser_clip(clip_id, *, at=10):
             "speed": 1, "track": "visual", "app": {"opaque": True}}
 
 
+def _remotion_clip(clip_id, *, at=20):
+    """A browser-rendered element: it names a pack but resolves to no pack renderer."""
+    return {
+        "id": clip_id, "clipType": "haus.astrid.element", "at": at, "from": 0, "to": 5,
+        "speed": 1, "track": "visual",
+        "elementRef": {"packId": "remotion_fixture", "kind": "effect", "id": "remotion-card",
+                       "params": {}},
+    }
+
+
+def _pack_runner_only(*, clip, snapshot):
+    """Resolved renderer eligibility: only the fixture's pack-runner owner qualifies."""
+    assert "registry" in snapshot and "clips" not in snapshot
+    return clip["elementRef"]["packId"] == "py_fixture"
+
+
 class PreviewHostStandIn:
     """CPU stand-in for ``astrid.sdk.invocation.invoke_host_clip_preview``.
 
@@ -461,6 +477,98 @@ def test_restart_replays_the_same_preview_admissions(world):
     assert restarted.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 2
 
 
+def _start_daemon(world, monkeypatch, profile):
+    """Open the realm's Runtime under ``profile`` with the CPU stand-in as the installed host."""
+    import astrid.sdk.invocation as invocation
+    from runtime_protocol.daemon import RuntimeDaemon
+
+    # A pinned Agent older than Plan 125's preview entry exposes no
+    # ``invoke_host_clip_preview`` for start-up to import; install the
+    # same-signature CPU stand-in under that name instead.
+    monkeypatch.setattr(invocation, "invoke_host_clip_preview", world.host, raising=False)
+    daemon = RuntimeDaemon(world.root, support_root=world.root.parent / "support",
+                           authoring_profile=profile)
+    daemon.start()
+    world.service = daemon.service
+    return daemon
+
+
+def test_astrid_profile_restores_the_preview_host_before_a_check_settles(world, monkeypatch):
+    world.commit("edit-1")
+    queued = {row["admission_key"]: row["task_id"] for row in world.previews()}
+    world.service.close()
+    world.host.calls.clear()
+    daemon = _start_daemon(world, monkeypatch, "astrid")
+    try:
+        # No browser request has reached this process: the host is already installed.
+        assert daemon.service._element_preview_host is not None
+        check = _claim(daemon.service, CLIP_CHECK_CAPABILITY)
+        _settle(daemon.service, check, _identity_output("a" * 64), key="settle-check")
+        copies = [row for row in daemon.service.store.element_preview_admissions(world.project)
+                  if row["stage"] == "copy"]
+        assert [row["admission_key"] for row in copies] == [
+            next(key for key, task in queued.items() if task == check["task_id"])]
+        assert copies[0]["status"] == "queued"
+        # The settlement itself admitted the copy: one host step, no poll or replay.
+        assert [call["clip"] for call in world.host.calls] == ["scene-a"]
+        copy_claim = _claim(daemon.service, CLIP_COPY_CAPABILITY)
+        assert copy_claim["task_id"] == copies[0]["task_id"]
+        _settle(daemon.service, copy_claim, _copy_outputs("settled"), key="settle-copy")
+        assert [row["status"] for row in daemon.service.store.element_preview_admissions(world.project)
+                if row["stage"] == "copy"] == ["completed"]
+        assert daemon.service.recover_element_preview_handoffs() == []
+    finally:
+        daemon.stop()
+
+
+def test_restart_between_check_settlement_and_copy_admission_admits_one_copy(world, monkeypatch):
+    world.commit("edit-1")
+    check = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    # Settle with no host installed: the process "died" before the copy was admitted.
+    world.service.register_clip_hosts(preview=None)
+    _settle(world.service, check, _identity_output("a" * 64), key="settle-check")
+    assert not [row for row in world.previews() if row["stage"] == "copy"]
+    world.service.close()
+    world.host.calls.clear()
+    daemon = _start_daemon(world, monkeypatch, "astrid")
+    try:
+        service = daemon.service
+        copies = [row for row in service.store.element_preview_admissions(world.project)
+                  if row["stage"] == "copy"]
+        assert len(copies) == 1 and copies[0]["status"] == "queued"
+        # Only the interrupted handoff advanced: the other clip's check is still waiting.
+        assert {call["clip"] for call in world.host.calls} == {"scene-a"}
+        copy_claim = _claim(service, CLIP_COPY_CAPABILITY)
+        assert copy_claim["task_id"] == copies[0]["task_id"]
+        _settle(service, copy_claim, _copy_outputs("recovered"), key="settle-copy")
+        assert [row["status"] for row in service.store.element_preview_admissions(world.project)
+                if row["stage"] == "copy"] == ["completed"]
+        # A further recovery pass finds nothing left to hand off.
+        assert service.recover_element_preview_handoffs() == []
+        assert service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 3
+    finally:
+        daemon.stop()
+
+
+def test_neutral_profile_admits_no_copy_on_start_or_settlement(world, monkeypatch):
+    world.commit("edit-1")
+    check = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    world.service.register_clip_hosts(preview=None)
+    _settle(world.service, check, _identity_output("a" * 64), key="settle-check")
+    world.service.close()
+    world.host.calls.clear()
+    daemon = _start_daemon(world, monkeypatch, "neutral")
+    try:
+        assert daemon.service._element_preview_host is None
+        assert daemon.service.recover_element_preview_handoffs() == []
+        assert [row for row in daemon.service.store.element_preview_admissions(world.project)
+                if row["stage"] == "copy"] == []
+        assert world.host.calls == []
+        assert daemon.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 2
+    finally:
+        daemon.stop()
+
+
 def test_a_manual_clip_render_and_a_film_export_are_never_cancelled(world):
     world.commit("edit-1")
     manual = world.service.create_task({
@@ -513,6 +621,39 @@ def test_untrusted_or_non_local_placement_refuses_without_scheduling(world):
     world.host.refusal = None
     world.commit("edit-2")
     assert {row["clip"] for row in world.previews()} == {"scene-a", "scene-b"}
+
+
+def test_an_installed_sdk_refusal_neither_fails_the_commit_nor_stops_other_clips(world):
+    from astrid.sdk.exceptions import CapabilityValidationError
+
+    def host(**kwargs):
+        if kwargs["clip"] == "scene-a":
+            raise CapabilityValidationError("clip renderer owner 'py_fixture' is not an admitted source pack")
+        return world.host(**kwargs)
+
+    world.service.register_clip_hosts(preview=host)
+    outcome = world.commit("edit-1")
+    assert outcome["data"]["status"] == "accepted"
+    assert {row["clip"] for row in world.previews()} == {"scene-b"}
+    # The refused edit's receipt is durable: an exact replay returns it, and the head moved.
+    assert world.replay()["data"]["status"] == outcome["data"]["status"]
+    assert world.service.get_project_timeline(world.project, "main")["head_revision_id"] == "revision-edit-1"
+
+
+def test_an_installed_sdk_refusal_after_settlement_leaves_the_settlement_committed(world):
+    from astrid.sdk.exceptions import CapabilityValidationError
+
+    world.commit("edit-1")
+
+    def refusing(**kwargs):
+        raise CapabilityValidationError("clip renderer owner 'py_fixture' is not an admitted source pack")
+
+    world.service.register_clip_hosts(preview=refusing)
+    check = _claim(world.service, CLIP_CHECK_CAPABILITY)
+    _settle(world.service, check, _identity_output("a" * 64), key="settle-check")
+    previews = {(row["clip"], row["stage"]): row for row in world.previews()}
+    assert previews[("scene-a", "check")]["status"] == "completed"
+    assert ("scene-a", "copy") not in previews
 
 
 def test_neutral_runtime_schedules_nothing(world):
@@ -883,3 +1024,38 @@ def test_a_failed_copy_is_retried_without_touching_the_earlier_good_copy(world):
     assert retried["task_id"] != copy_row["task_id"]
     assert retried["admission_key"] == fresh["admission_key"]
     assert [row["status"] for row in world.previews() if row["task_id"] == copy_row["task_id"]] == ["failed"]
+
+
+def test_browser_rendered_element_is_skipped_before_any_task_is_admitted(world):
+    world.service.register_clip_hosts(preview=world.host, eligibility=_pack_runner_only)
+    world.clips = [*world.clips, _remotion_clip("remotion-a")]
+    assert world.commit("edit-1")["data"]["status"] == "accepted"
+    assert {row["clip"] for row in world.previews()} == {"scene-a", "scene-b"}
+    assert "remotion-a" not in {call["clip"] for call in world.host.calls}
+    assert world.task_count() == 2
+
+
+def test_clip_no_longer_eligible_retires_its_live_preview(world):
+    world.commit("edit-1")
+    first = {row["clip"]: row for row in world.previews()}
+    world.service.register_clip_hosts(
+        preview=world.host,
+        eligibility=lambda *, clip, snapshot: clip["id"] != "scene-a")
+    world.commit("edit-2")
+    states = {row["task_id"]: row["status"] for row in world.previews()}
+    assert states[first["scene-a"]["task_id"]] == "cancelled"
+    assert states[first["scene-b"]["task_id"]] == "queued"
+    assert set(_live_previews(world)) == {("scene-b", "check")}
+
+
+def test_an_unresolvable_renderer_is_not_an_eligible_one(world):
+    def resolver(*, clip, snapshot):
+        if clip["id"] == "scene-a":
+            raise LookupError("element is not in the registry")
+        return "yes"
+
+    world.service.register_clip_hosts(preview=world.host, eligibility=resolver)
+    assert world.commit("edit-1")["data"]["status"] == "accepted"
+    # An exception skips one clip; anything but an explicit True is also ineligible.
+    assert world.previews() == []
+    assert world.task_count() == 0
