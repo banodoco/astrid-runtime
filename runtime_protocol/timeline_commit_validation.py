@@ -45,8 +45,12 @@ _record_memo_lock = Lock()
 # Plan 91 (AG-A9) changed only timeline-config.schema.json (TimelineOutput.fps
 # and AssetEntry.fps widened). The four reviewed targets' $ref closure lives in
 # edit-command.json and timeline-commit.json, which are byte-identical, so the
-# review carries over and only _REVIEWED_BUNDLE is re-pinned.
-_REVIEWED_CONTRACT = "sha256:3b29649468d8f7efb220b45bf43798e0cfe39caa1f6eacd458a20fda3981a5f2"
+# review carries over and only _REVIEWED_BUNDLE is re-pinned. Plan 80 (IP-2)
+# added the cloneProjectMedia route and MediaCloneRequest/MediaImport.transfer
+# to workspace-v1.yaml only; the four reviewed targets' $ref closure is
+# untouched, so the review carries over again and only the contract digest is
+# re-pinned to the new SCHEMA_DIGEST.
+_REVIEWED_CONTRACT = "sha256:5ccd314a0125039ad7261b51efd03b114a4a56c98c853e2ce00d527fb4409407"
 _REVIEWED_BUNDLE = "76a3cdc2c715952b4760eb4d46ff1a85784ce0216ab92f367d4a0a85d118de58"
 _SCHEMA_URI = "https://astrid.haus/workspace/v1/schemas/"
 _REVIEWED_TARGETS = (
