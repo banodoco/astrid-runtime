@@ -48,8 +48,8 @@ def service(tmp_path: Path):
 @pytest.fixture(scope="session")
 def generated_video(tmp_path_factory) -> Path:
     """A real, decodable mp4 so the ordinary import path runs unchanged."""
-    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
-        pytest.skip("ffmpeg and ffprobe are required for a real media import")
+    missing = [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
+    assert not missing, f"required media tools are unavailable: {', '.join(missing)}"
     target = tmp_path_factory.mktemp("clone-source") / "clip.mp4"
     subprocess.run(
         ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=1",
