@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from urllib.parse import urlencode
 
 import pytest
 
@@ -312,9 +313,19 @@ def test_http_client_query_forwards_typed_filters_and_requires_task_read(project
 
     handler = object.__new__(Handler)
     credentials = FixtureCredentials()
-    handler.server = SimpleNamespace(runtime=service, credentials=credentials)
+    # The bound read verifies the receiving listener's live daemon, realm and
+    # boot session, so the fixture serves its own service as that listener.
+    daemon = SimpleNamespace(service=service, instance_id="fixture-instance",
+                             startup_identity_instance_id="fixture-instance")
+    server = SimpleNamespace(runtime=service, credentials=credentials, daemon_runtime=daemon,
+                             accepting_authenticated_requests=True)
+    daemon.httpd = server
+    handler.server = server
     handler.headers = {"Authorization": "Bearer fixture-only"}
     handler.command = "GET"
+    authority = {"actor_id": "fixture", "realm_id": service.realm["id"],
+                 "runtime_instance_id": "fixture-instance",
+                 "runtime_session_id": service.runtime_session_id}
 
     def transport(method, path, headers, body):
         assert method == "GET" and body is None
@@ -322,13 +333,14 @@ def test_http_client_query_forwards_typed_filters_and_requires_task_read(project
         return 200, {}, json.dumps(handler._route()).encode()
 
     client = WorkspaceClient("http://runtime", transport=transport)
-    items, cursor = client.list_project_tasks(project, limit=1, **QUERY)
+    items, cursor = client.list_project_tasks(project, limit=1, expected_authority=authority, **QUERY)
     assert [item.task_id for item in items] == [root] and cursor is None
     credentials.scopes = ["projects:read"]
     with pytest.raises(AuthorizationError) as error:
-        client.list_project_tasks(project, **QUERY)
+        client.list_project_tasks(project, expected_authority=authority, **QUERY)
     assert error.value.details == {"scope": "tasks:read"}
     credentials.scopes = ["tasks:read"]
-    handler.path = f"/v1/projects/{project}/tasks?kind=&order=admitted_desc"
+    handler.path = (f"/v1/projects/{project}/tasks?kind=&order=admitted_desc&"
+                    + urlencode({"expected_authority": json.dumps(authority)}))
     with pytest.raises(InvalidRequestError):
         handler._route()

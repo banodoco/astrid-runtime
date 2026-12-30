@@ -967,6 +967,21 @@ def birth_ticks(pid: int) -> str | None:
     return record[2] if record is not None and record[1] == "live" else None
 
 
+def parent_command_line() -> list[str] | None:
+    """The command line of the process that started this one, or None where it cannot be read."""
+    try:
+        # /proc/<pid>/stat: pid and comm come first, so after comm's closing ')' the fields
+        # start at state (field 3) and ppid (field 4) is the second one. comm may hold
+        # spaces and ')', which is why the split starts after the last ')'.
+        with open("/proc/self/stat", "rb") as stream:
+            fields = stream.read().decode("utf-8", "replace").rpartition(")")[2].split()
+        with open("/proc/%d/cmdline" % int(fields[1]), "rb") as stream:
+            return [part.decode("utf-8", "replace") for part in stream.read().split(b"\0") if part]
+    except (OSError, ValueError, IndexError):
+        # a vanished or unreadable parent proves nothing
+        return None
+
+
 # Delegated cgroup v2 custody
 _DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _LEAF = re.compile(r'astrid-[0-9a-f]{32}')

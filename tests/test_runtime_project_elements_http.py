@@ -604,7 +604,7 @@ def test_compiled_bytes_that_disagree_with_their_snapshot_fail_closed(world, pro
 
 
 @pytest.mark.parametrize("damage", [
-    "path-escape", "absolute-path", "extra-compiled-key", "short-digest", "no-snapshot",
+    "path-escape", "absolute-path", "extra-compiled-key", "short-digest",
     "descriptor-other-ref", "descriptor-no-pack", "authoring-missing-key", "authoring-empty-value",
 ])
 def test_document_refuses_malformed_compiled_metadata(world, project, damage):
@@ -619,8 +619,6 @@ def test_document_refuses_malformed_compiled_metadata(world, project, damage):
         value["compiled"]["media_type"] = "text/javascript"
     elif damage == "short-digest":
         value["compiled"]["sha256"] = "ab"
-    elif damage == "no-snapshot":
-        del value["snapshot_object"]
     elif damage == "descriptor-other-ref":
         value["descriptor"]["id"] = "other"
     elif damage == "descriptor-no-pack":
@@ -631,6 +629,24 @@ def test_document_refuses_malformed_compiled_metadata(world, project, damage):
         value["authoring"]["status"] = ""
     with pytest.raises(RuntimeErrorBase):
         publish(service, project, [value], "pack-bad-" + damage)
+
+
+def test_compiled_admission_without_its_snapshot_is_a_legacy_admission(world, project):
+    """A compiled admission whose portable snapshot was dropped is legal, never served.
+
+    The reader calls a missing `snapshot_object` the legacy admission, so the writer
+    accepts the same shape and the catalog reports it as legacy rather than bytes.
+    """
+    service = world.daemon.service
+    compiled = compiled_bytes("legacy-compiled")
+    value = admission(service, project, ingest_snapshot(service, project, compiled), compiled)
+    del value["snapshot_object"]
+    publish(service, project, [value], "pack-legacy-compiled")
+
+    listed = json.loads(world.call(list_path(project)).body)
+    assert listed["elements"] == []
+    assert listed["legacy"] == [{"packId": owner_id(service, project),
+                                 "kind": value["kind"], "id": value["id"]}]
 
 
 def test_route_parser_accepts_only_the_exact_shapes():

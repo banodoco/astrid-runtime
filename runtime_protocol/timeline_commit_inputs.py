@@ -279,18 +279,20 @@ def _require_editor_descriptor(descriptor: Mapping[str, Any]) -> None:
 
 
 def _compiled_descriptor(admission: Mapping[str, Any]) -> dict[str, str]:
-    """The compiled element file an admission names inside its snapshot object.
+    """The compiled element file an admission names.
 
-    The path is a file of that snapshot's `files` list; `sha256` is its digest
-    (the element's served digest). A listed element also carries the exact
-    `descriptor` (its ref plus catalog fields) and `authoring` paths the editor
-    selects by, so both are required whenever `compiled` is present.
+    `sha256` is the element's served digest and `path` must be a pack asset. A
+    listed element also carries the exact `descriptor` (its ref plus catalog
+    fields) and `authoring` paths the editor selects by, so both are required
+    whenever `compiled` is present. The portable `snapshot_object` is optional:
+    a compiled admission without one is a legacy admission whose bytes the
+    Runtime does not serve (its own reader calls the missing snapshot the legacy
+    admission), so its absence is not an error here.
     """
     from .store import pack_asset_path
 
     value = admission["compiled"]
     if (not isinstance(value, dict) or set(value) != {"path", "sha256"}
-            or "snapshot_object" not in admission
             or not isinstance(value["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", value["sha256"])):
         raise ConflictError("project pack compiled element descriptor is invalid")
     try:

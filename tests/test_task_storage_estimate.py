@@ -258,3 +258,44 @@ def test_storage_estimate_is_bound_to_admission_idempotency(tmp_path):
         assert service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
     finally:
         service.close()
+
+
+FAILED_ATTEMPT_RECLAIM_COMMAND = "astrid dev reclaim-attempts"
+
+
+def test_space_refusal_names_the_failed_attempt_reclaim_command(tmp_path, monkeypatch):
+    # banodoco/astrid-dev#1475: the refusal names the explicit Agent command
+    # that lists (and, with --yes, removes) failed/cancelled attempt scratch.
+    monkeypatch.delenv("ASTRID_RUNTIME_FREE_DISK_FLOOR_BYTES", raising=False)
+    RealmStore.initialize(tmp_path / "realm").close()
+    service = RuntimeService(tmp_path / "realm")
+    try:
+        _register_render(service, scratch_bytes=0, output_bytes=0)
+        monkeypatch.setattr("runtime_protocol.store.shutil.disk_usage", lambda _: SimpleNamespace(free=10 * 1024**3))
+        earlier = service.create_task(_admission(key="earlier-render"))["task"]
+        service.store.conn.execute("UPDATE tasks SET status='failed' WHERE id=?", (earlier["id"],))
+        monkeypatch.setattr("runtime_protocol.store.shutil.disk_usage", lambda _: SimpleNamespace(free=1024**3 - 1))
+        with pytest.raises(ConflictError) as refused:
+            service.create_task(_admission(key="needs-space", storage_estimate={"scratch_bytes": 0, "output_bytes": 0}))
+        assert refused.value.details["reason"] == "insufficient_storage"
+        assert refused.value.details["reclaim_command"] == FAILED_ATTEMPT_RECLAIM_COMMAND
+        assert f"`{FAILED_ATTEMPT_RECLAIM_COMMAND}`" in refused.value.message
+        assert f"`{FAILED_ATTEMPT_RECLAIM_COMMAND} --yes`" in refused.value.message
+        assert "astrid dev reclaim`" not in refused.value.message
+    finally:
+        service.close()
+
+
+def test_space_refusal_without_failed_tasks_does_not_name_the_reclaim_command(tmp_path, monkeypatch):
+    monkeypatch.delenv("ASTRID_RUNTIME_FREE_DISK_FLOOR_BYTES", raising=False)
+    RealmStore.initialize(tmp_path / "realm").close()
+    service = RuntimeService(tmp_path / "realm")
+    try:
+        _register_render(service, scratch_bytes=0, output_bytes=0)
+        monkeypatch.setattr("runtime_protocol.store.shutil.disk_usage", lambda _: SimpleNamespace(free=1024**3 - 1))
+        with pytest.raises(ConflictError) as refused:
+            service.create_task(_admission(key="needs-space", storage_estimate={"scratch_bytes": 0, "output_bytes": 0}))
+        assert "reclaim_command" not in refused.value.details
+        assert FAILED_ATTEMPT_RECLAIM_COMMAND not in refused.value.message
+    finally:
+        service.close()

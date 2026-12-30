@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from astrid_runtime import cli
+from astrid_runtime import cli, update
 from astrid_runtime.diagnostics import diagnostics_report, redact
 from astrid_runtime.paths import RuntimePaths, _install_record_path
 from runtime_protocol import platform
@@ -89,7 +89,7 @@ def test_source_checkout_includes_owner_only_launcher_log(tmp_path):
     assert "Launcher log:\nsource launcher output" in report
 
 
-def test_diagnostics_uses_shared_update_job_result_and_program_root_log(tmp_path):
+def test_diagnostics_uses_shared_update_job_result_and_program_root_log(tmp_path, monkeypatch):
     paths = RuntimePaths.sandbox(tmp_path / "home")
     record_path = _install_record_path(paths.home)
     record_path.parent.mkdir(parents=True)
@@ -101,11 +101,21 @@ def test_diagnostics_uses_shared_update_job_result_and_program_root_log(tmp_path
     log.write_text("worker output")
     platform.owner_only(log.parent, directory=True)
     platform.owner_only(log)
+    operation = "5" * 32
     (root / "install.json").write_text(json.dumps({"owner": "haus.astrid.runtime", "data_root": str(data_root), "update_job": {
-        "operation_id": "55555555555555555555555555555555", "state": "updated", "result": "Updated to release 9.",
+        "operation_id": operation, "transaction_id": operation, "state": "updated", "result": "Updated to release 9.",
         "log_path": str(log),
     }}))
     platform.owner_only(root / "install.json")
+    # A terminal job is reported as such only once its transaction binds it and the live owner
+    # corroborates it. The boundary call is stubbed so the report's use of the shared job result
+    # is what this test exercises.
+    (root / "update-transaction.json").write_text(json.dumps({
+        "format": "astrid-install-update/v1", "operation_id": operation, "step": "complete",
+        "update_job": {"operation_id": operation},
+    }))
+    platform.owner_only(root / "update-transaction.json")
+    monkeypatch.setattr(update, "_terminal_success_verified", lambda *args, **kwargs: True)
     report = diagnostics_report(paths, {"healthy": True})
     assert "Last update result: Updated to release 9." in report
     assert "Installer log (accepted-update.log, last 80 lines):\nworker output" in report
@@ -199,7 +209,8 @@ def test_direct_journal_wins_over_old_job_and_rejects_public_log(tmp_path):
     old_log = root / "old.log"
     old_log.write_text("old job output")
     platform.owner_only(old_log)
-    (root / "install.json").write_text(json.dumps({"owner": "haus.astrid.runtime", "data_root": data, "update_job": {"operation_id": "a" * 32, "state": "updated", "result": "old job", "log_path": str(old_log)}}))
+    # The old job is terminal but unverifiable; the later direct journal is the settled record.
+    (root / "install.json").write_text(json.dumps({"owner": "haus.astrid.runtime", "data_root": data, "update_job": {"operation_id": "a" * 32, "state": "failed", "result": "old job", "log_path": str(old_log)}}))
     log = root / "current.log"
     log.write_text("private installer output")
     log.chmod(0o644)
@@ -236,3 +247,44 @@ def test_unreadable_current_job_log_does_not_fall_back_to_prior_log(tmp_path):
     assert "Last update result: failed" in report
     assert "Update log: (not available)" in report
     assert "previous output" not in report and "current output" not in report
+
+
+def test_report_shows_the_app_half_update_log_tail(tmp_path):
+    """The App half's own log (astrid-app-update.log) is tailed under its own label."""
+    paths = RuntimePaths.sandbox(tmp_path / "home")
+    root = tmp_path / "program"
+    root.mkdir()
+    record = _install_record_path(paths.home)
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"owner": "haus.astrid.runtime", "program_root": str(root)}))
+    log = root / "astrid-app-update.log"
+    log.write_text("prepare-install: /usr/bin/node /usr/lib/node_modules/npm/bin/npm-cli.js ci\n"
+                   "prepare-install: failed: npm ci failed: EACCES\n"
+                   "update: failed: Could not install dependencies for the update: npm ci failed: EACCES\n")
+    platform.owner_only(log)
+    report = diagnostics_report(paths, {"healthy": True})
+    assert ("App update log (astrid-app-update.log, last 80 lines):\n"
+            "prepare-install: /usr/bin/node /usr/lib/node_modules/npm/bin/npm-cli.js ci\n"
+            "prepare-install: failed: npm ci failed: EACCES\n"
+            "update: failed: Could not install dependencies for the update: npm ci failed: EACCES") in report
+
+
+def test_app_update_log_is_owner_only_and_redacted(tmp_path):
+    """A public App-half log is not read; an owner-only one is redacted like every other tail."""
+    paths = RuntimePaths.sandbox(tmp_path / "home")
+    root = tmp_path / "program"
+    root.mkdir()
+    record = _install_record_path(paths.home)
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"owner": "haus.astrid.runtime", "program_root": str(root)}))
+    log = root / "astrid-app-update.log"
+    log.write_text("update: failed: token=app-log-secret\n")
+    log.chmod(0o644)
+    report = diagnostics_report(paths, {"healthy": True})
+    assert "app-log-secret" not in report
+    assert ("App update log (astrid-app-update.log, last 80 lines):\n"
+            "(not available; log permissions are not owner-only)") in report
+    platform.owner_only(log)
+    report = diagnostics_report(paths, {"healthy": True})
+    assert "app-log-secret" not in report
+    assert "token=[REDACTED]" in report

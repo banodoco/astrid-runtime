@@ -106,6 +106,47 @@ def test_external_commit_during_established_read_snapshot_is_refused(tmp_path):
         store.close()
 
 
+def test_first_access_sidecar_creation_on_fresh_copy_is_not_a_refusal(tmp_path):
+    """A DB-only fresh copy lazily gains WAL/SHM sidecars on first access.
+
+    The baseline sample stats the files before its data_version pragma
+    creates them, so the next sample legitimately sees sidecars that were
+    absent at the baseline. That movement carries no committed write (the
+    counters are unchanged) and must not refuse the first verification;
+    a retry passing only because the sidecars now exist is the defect.
+    """
+    store, commits = _commit_store(tmp_path / "realm")
+    try:
+        # Reopen through a fresh connection over a DB-only image, the shape
+        # a clean-closed or restored realm copy has on its first start:
+        # SQLite deleted (or never created) the sidecar files.
+        commits._connection.close()
+        for suffix in ("-wal", "-shm"):
+            candidate = Path(str(store.db_path) + suffix)
+            if candidate.exists():
+                candidate.unlink()
+        fresh = sqlite3.connect(store.db_path, timeout=10, isolation_level=None,
+                                check_same_thread=False)
+        fresh.row_factory = sqlite3.Row
+        store.conn = fresh
+        commits._connection = fresh
+        commits._wal_identity = None
+        commits._replay_store_version = None
+        commits.clear_replay_memo()
+        try:
+            with commits.verification_scope():
+                commits._sync_replay_memo()
+                # First read access: SQLite creates the WAL/SHM sidecars.
+                fresh.execute("SELECT name FROM sqlite_master ORDER BY name LIMIT 1").fetchone()
+                assert Path(str(store.db_path) + "-shm").exists()
+                commits._check_history_version()
+        finally:
+            fresh.close()
+            store.conn = None
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize("suffix", ["", "-wal"], ids=["database", "wal"])
 def test_sqlite_file_replacement_during_snapshot_is_refused(tmp_path, suffix):
     store, commits = _commit_store(tmp_path / "realm")

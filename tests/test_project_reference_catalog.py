@@ -70,7 +70,14 @@ def test_catalog_before_any_timeline_is_scoped_ordered_and_restart_durable(daemo
     assert {(item["from_reference_id"], item["to_reference_id"]) for item in final["links"]} == {
         ("character", "prop"), ("prop", "character"),
     }
-    assert client.list_timelines(project)[0] == []
+    # The bound timeline listing carries the catalog actor's frozen receiving
+    # authority: its provisioned actor and realm plus the health instance and boot
+    # session (the scoped credential itself cannot handshake).
+    health, realm = client.health(), client.get_realm()
+    assert client.list_timelines(project, expected_authority={
+        "actor_id": "catalog-author", "realm_id": realm.realm_id,
+        "runtime_instance_id": health.runtime_instance_id, "runtime_session_id": health.runtime_session_id,
+    })[0] == []
     assert daemon.service.store.conn.execute("SELECT COUNT(*) FROM timelines").fetchone()[0] == 0
     daemon.stop()
     service = RuntimeService(tmp_path / "realm")

@@ -670,6 +670,10 @@ def test_linux_identity_keeps_working_when_optional_scope_is_denied(monkeypatch,
     ("proc-start-ticks:42;boot:b38142f7-84c5-487d-95a4-8180cbff3972;pidns:7", "b38142f7-84c5-487d-95a4-8180cbff3972:42", None),
     ("proc-start-ticks:42;boot:a;pidns:7", "proc-start-ticks:42;boot:a;pidns:8", None),
     ("proc-start-ticks:bad", "proc-start-ticks:bad", None),
+    ("synthetic:instance-1:7", "proc-start-ticks:42;boot:a;pidns:7", False),
+    ("proc-start-ticks:42;boot:a;pidns:7", "synthetic:instance-1:7", False),
+    ("synthetic:instance-1:7", "synthetic:instance-1:7", True),
+    ("synthetic:instance-1:7", "synthetic:instance-2:7", False),
 ])
 def test_cross_format_birth_comparison_is_conservative(expected, actual, result):
     assert platform.process_birth_matches(expected, actual) is result
