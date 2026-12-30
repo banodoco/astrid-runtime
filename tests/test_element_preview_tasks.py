@@ -501,6 +501,14 @@ def test_astrid_profile_restores_the_preview_host_before_a_check_settles(world, 
         assert [row["admission_key"] for row in copies] == [
             next(key for key, task in queued.items() if task == check["task_id"])]
         assert copies[0]["status"] == "queued"
+        # The settlement itself admitted the copy: one host step, no poll or replay.
+        assert [call["clip"] for call in world.host.calls] == ["scene-a"]
+        copy_claim = _claim(daemon.service, CLIP_COPY_CAPABILITY)
+        assert copy_claim["task_id"] == copies[0]["task_id"]
+        _settle(daemon.service, copy_claim, _copy_outputs("settled"), key="settle-copy")
+        assert [row["status"] for row in daemon.service.store.element_preview_admissions(world.project)
+                if row["stage"] == "copy"] == ["completed"]
+        assert daemon.service.recover_element_preview_handoffs() == []
     finally:
         daemon.stop()
 
