@@ -477,7 +477,10 @@ def _start_daemon(world, monkeypatch, profile):
     import astrid.sdk.invocation as invocation
     from runtime_protocol.daemon import RuntimeDaemon
 
-    monkeypatch.setattr(invocation, "invoke_host_clip_preview", world.host)
+    # A pinned Agent older than Plan 125's preview entry exposes no
+    # ``invoke_host_clip_preview`` for start-up to import; install the
+    # same-signature CPU stand-in under that name instead.
+    monkeypatch.setattr(invocation, "invoke_host_clip_preview", world.host, raising=False)
     daemon = RuntimeDaemon(world.root, support_root=world.root.parent / "support",
                            authoring_profile=profile)
     daemon.start()
