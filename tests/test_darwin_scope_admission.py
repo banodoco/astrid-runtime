@@ -144,11 +144,13 @@ class _Log:
 
 
 @pytest.fixture
-def wire(exchange):
+def wire(exchange, monkeypatch):
     """The census fixture's host, reading and replying over a real socketpair."""
     owner, rows, sessions, _ = exchange
     runtime, agent = socket.socketpair()
-    del owner.send
+    # Drop the recorder `exchange` installed so the host's own `send` writes to `channel`. Through
+    # monkeypatch, so its undo has an attribute to remove instead of failing the whole test at teardown.
+    monkeypatch.delattr(owner, "send")
     owner.channel, owner.log = runtime, _Log()
     owner.process = SimpleNamespace(pid=41, stdin=SimpleNamespace(close=lambda: None),
                                     stdout=SimpleNamespace(close=lambda: None))
