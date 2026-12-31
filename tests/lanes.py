@@ -372,6 +372,10 @@ requires_posix_process_groups = _declare(
     "posix-process-groups", "sys_platform == 'win32'",
     "POSIX process group integration", ("unit", "portability-lifecycle", "integration"),
 ).mark()
+requires_posix_parent_command_line = _declare(
+    "posix-parent-command-line", "sys_platform == 'win32'",
+    "Windows publishes no parent command line this can read", ("unit",),
+).mark()
 requires_windows_job_object = _declare(
     "windows-job-object", "sys_platform != 'win32'",
     "Windows Job Object integration", ("windows-realm-publication",),

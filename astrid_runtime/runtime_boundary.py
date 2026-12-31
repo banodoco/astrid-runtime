@@ -1239,6 +1239,7 @@ class LocalRuntimeBoundary:
         exit_evidence = None
         native_record = self._read_discovery_file(support / ACTIVE_CAPABILITY_NAME)
         native_owner = native_record.get("version") == NATIVE_CAPABILITY_VERSION
+        handoff = None
 
         def validate_before_signal(*, require_health: bool = True) -> None:
             """Re-read every fence immediately before the first signal."""
@@ -1293,6 +1294,8 @@ class LocalRuntimeBoundary:
             )
             if not all(checks):
                 raise BootstrapError("Runtime restart refused: owner identity changed or is stale.")
+            if handoff is not None:
+                handoff.recheck(expected_pid)
             # A group kill is only safe for the daemon's own session leader.
             try:
                 if not native_owner and platform.process_group(expected_pid) != expected_pid:
@@ -1362,6 +1365,8 @@ class LocalRuntimeBoundary:
                     or (endpoint_identity and (endpoint_identity.get("runtime_instance_id") != expected_instance
                                                or endpoint_identity.get("realm_id") != expected_realm))):
                 raise BootstrapError("Runtime escalation refused: endpoint belongs to a replacement.")
+            if handoff is not None:
+                handoff.recheck(expected_pid, draining=True)
 
         # A stopped owner must still pass the birth/lock identity fence.  The
         # operator upgrade path may explicitly disable only the health check
@@ -1380,21 +1385,36 @@ class LocalRuntimeBoundary:
                         native = None
                         if sys.platform == "linux":
                             from runtime_protocol.native_owner_peer import (
-                                OwnerPeerAbsent, retain_legacy_service_owner, retain_owner_peer,
+                                RELEASE_9_OWNER_IDENTITY, OwnerPeerAbsent, retain_legacy_service_owner,
+                                retain_owner_peer,
                             )
                             try:
                                 native = retained.enter_context(retain_owner_peer(expected_instance, expected=identity))
                             except OwnerPeerAbsent as absent:
-                                # A Release 15 owner never binds the rendezvous,
+                                recorded = recorded_owner_identity()
+                                if recorded == RELEASE_9_OWNER_IDENTITY:
+                                    # Only a normalized R0 handoff has this
+                                    # launcher, registration and systemd unit.
+                                    from runtime_protocol.linux_r9_handoff import Release9Handoff
+                                    handoff = Release9Handoff(root, recorded_owner_identity)
+                                    native = retained.enter_context(handoff.retain(absent, expected=identity))
+                                else:
+                                    native = retained.enter_context(retain_legacy_service_owner(
+                                        absent, expected=identity, recorded_identity=recorded))
+                        elif sys.platform == "darwin":
+                            from runtime_protocol.native_owner_peer import (
+                                OwnerPeerAbsent, retain_legacy_darwin_service_owner, retain_owner_peer,
+                            )
+                            try:
+                                native = retained.enter_context(retain_owner_peer(expected_instance, expected=identity))
+                            except OwnerPeerAbsent as absent:
+                                # A Release 9 owner never binds the rendezvous,
                                 # but a missing one alone identifies nothing: this
                                 # re-raises the refusal unless the owner's own
-                                # records say Release 15 and its manager and kernel
+                                # records say Release 9 and launchd and the kernel
                                 # then prove it. Every fence above still applies.
-                                native = retained.enter_context(retain_legacy_service_owner(
+                                native = retained.enter_context(retain_legacy_darwin_service_owner(
                                     absent, expected=identity, recorded_identity=recorded_owner_identity()))
-                        elif sys.platform == "darwin":
-                            from runtime_protocol.native_owner_peer import retain_owner_peer
-                            native = retained.enter_context(retain_owner_peer(expected_instance, expected=identity))
                         custody = NativeProcessCustody(support, identity, authority=native)
                         custody.signal(platform.TERM, validate=lambda: validate_before_signal(require_health=require_health))
                         deadline = time.monotonic() + shutdown_grace
@@ -1419,9 +1439,18 @@ class LocalRuntimeBoundary:
             with ExitStack() as retained:
                 native = None
                 if sys.platform == "darwin":
-                    from runtime_protocol.native_owner_peer import retain_owner_peer
+                    from runtime_protocol.native_owner_peer import (
+                        OwnerPeerAbsent, retain_legacy_darwin_service_owner, retain_owner_peer,
+                    )
                     try:
-                        native = retained.enter_context(retain_owner_peer(expected_instance, expected=identity))
+                        try:
+                            native = retained.enter_context(retain_owner_peer(expected_instance, expected=identity))
+                        except OwnerPeerAbsent as absent:
+                            # Release 9 never binds the rendezvous, but a missing
+                            # one alone identifies nothing: launchd and the kernel
+                            # must still prove the exact owner before any signal.
+                            native = retained.enter_context(retain_legacy_darwin_service_owner(
+                                absent, expected=identity, recorded_identity=recorded_owner_identity()))
                     except process_binding.ProcessBindingError as exc:
                         raise BootstrapError(f"Runtime detached owner authority refused: {exc}") from exc
                 loaded = load_sealed_capability(support / ACTIVE_CAPABILITY_NAME, expected_identity=identity)
