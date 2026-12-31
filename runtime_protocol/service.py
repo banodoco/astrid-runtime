@@ -536,10 +536,15 @@ def _verified_mutation(function):
     return wrapped
 
 
-def _durable_mutation(function=None, *, reap_task_lifetimes=False):
-    """Keep a project mutation and its idempotency receipt atomic."""
+def _durable_mutation(function=None, *, reap_task_lifetimes=False, attributed=False):
+    """Keep a project mutation and its idempotency receipt atomic.
+
+    ``attributed`` records the commit for the timeline version fence (see
+    ``RealmStore._transaction``); only whole, self-contained mutations opt in.
+    """
     if function is None:
-        return lambda target: _durable_mutation(target, reap_task_lifetimes=reap_task_lifetimes)
+        return lambda target: _durable_mutation(
+            target, reap_task_lifetimes=reap_task_lifetimes, attributed=attributed)
     @wraps(function)
     def wrapped(self, *args, **kwargs):
         with self.store._mutex:
@@ -549,7 +554,7 @@ def _durable_mutation(function=None, *, reap_task_lifetimes=False):
                 # Runtime-owned terminal deadline transition.
                 self.store.reap_overdue_leases()
             try:
-                with self.store._transaction():
+                with self.store._transaction(attributed=attributed):
                     result = function(self, *args, **kwargs)
             except Exception:
                 # A CAS publication is journaled before its destination is
@@ -5215,7 +5220,7 @@ class RuntimeService:
             raise ConflictError("app-state authority mismatch",
                                 details={"reason": "app_state_authority_mismatch"})
 
-    @_durable_mutation
+    @_durable_mutation(attributed=True)
     def update_app_state(self, key, content, expected_version, idempotency_key, *,
                          identity, expected_authority=None, _listener=None):
         actor = self._app_state_target(key, identity)
@@ -6281,7 +6286,7 @@ class RuntimeService:
                     data.discard()  # Drop the staging link before receipt/stat proofs.
                     with self.cas.open(data.digest) as published:
                         self._verified_cas_objects[data.digest] = file_identity(os.fstat(published.fileno()))
-                    with self.store._transaction():
+                    with self.store._transaction(attributed=True):
                         timestamp = now()
                         self.store.conn.execute(
                             "INSERT OR IGNORE INTO objects(digest, size, media_type, original_name, created_at) VALUES (?, ?, ?, ?, ?)",

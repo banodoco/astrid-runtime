@@ -120,6 +120,28 @@ class _PostReadMovement(HeadBusyError):
     """The counters moved between the released snapshot and its final sample."""
 
 
+_ACCEPT_ATTEMPTS = 3
+_LOOKUP_ROUNDS = 3  # each is itself one read plus one bounded re-read
+
+
+class _PinMoved(HeadBusyError):
+    """A prepared acceptance no longer holds when the writer section starts."""
+
+
+class _Pin:
+    """One pinned, query-only view of the realm and what is needed to fence its result."""
+    __slots__ = ("reader", "connection", "project_id", "timeline_id", "version", "expected", "live_connection",
+                 "owner", "memo_allowed", "generation", "cold", "memo_fallback", "receipt")
+
+
+class _Prepared:
+    """A pinned acceptance preparation: its proof of unmoved inputs and its outcome."""
+    __slots__ = ("pin", "proof", "plan", "error")
+
+    def __init__(self, pin, proof, plan, error):
+        self.pin, self.proof, self.plan, self.error = pin, proof, plan, error
+
+
 def _receipt_rowids(connection, noted):
     """Note in one pass where the receipt of each accepted publication sits, or None if several carry its id.
 
@@ -273,7 +295,7 @@ def _evaluation(method):
                 if getattr(self._verification, "current", None) is None:
                     with self.verification_scope():
                         return evaluate(self, *args, **kwargs)
-                if method.__name__ != "accept" and not self._reading:
+                if method.__name__ != "_accept_locked" and not self._reading:
                     try:
                         with self._read_transaction():
                             return evaluate(self, *args, **kwargs)
@@ -303,13 +325,7 @@ def _evaluation(method):
                     try:
                         self._check_history_objects(final=not current["depth"])
                     except (ConflictError, NotFoundError):
-                        # Match by name because a new-key lookup drops stale CAS proofs.
-                        if method.__name__ != "lookup" or result is not None:
-                            raise
-                        # A ledger miss consumed no historical objects.
-                        # Drop stale proofs and let the new request validate
-                        # its own dependencies.
-                        self.clear_replay_memo()
+                        raise
                 self._check_history_version()
                 return result
         except BaseException:
@@ -407,6 +423,9 @@ class TimelineCommitStore:
         self._connection = self.store.conn
         self._snapshot_version = snapshot_version
         self._reading = False
+        # A snapshot reader that prepares an acceptance defers the live
+        # predicates of the request's captures to the writer section.
+        self._history_only = False
         self._read_version_pin = None
         self._acceptance_transaction = False
         if snapshot_version is None:
@@ -742,12 +761,16 @@ class TimelineCommitStore:
             current["generation"] = self._replay_generation
 
     @contextmanager
-    def _accepting(self):
+    def _accepting(self, *, fence=None):
         try:
             with self.store._transaction():
                 # BEGIN IMMEDIATE excludes other SQLite writers. A change
                 # before that fence must invalidate all earlier proofs.
                 self._acceptance_transaction = True
+                if fence is not None:
+                    # The prepared acceptance is checked against the world as
+                    # it is now, before this transaction can touch any memo.
+                    fence()
                 self._sync_replay_memo()
                 before = self._replay_store_version
                 assert before is not None
@@ -777,6 +800,11 @@ class TimelineCommitStore:
             self._replay_store_version = committed
             self._history_state["heads"].clear()
             self._history_state["receipts"].clear()
+            # Our own committed write is a known movement: a reader whose fence
+            # sees exactly it may still prove its inputs unchanged.
+            attribute = getattr(self.store, "_attribute_changes", None)
+            if attribute is not None and committed[0] == before[0]:
+                attribute(self._connection, before[1], committed[1])
         finally:
             self._acceptance_transaction = False
             self._verification.current["accepting"] = False
@@ -891,23 +919,52 @@ class TimelineCommitStore:
             reject("history_unavailable", diagnostic_reason="store_membership_missing")
         return row["realm_id"]
 
-    @_evaluation
     def lookup(self, context, *, authorize):
-        with self.store._mutex:
+        """The accepted winner for this request's key, or None.
+
+        Authority, the request's scope and the key's ledger row are read under
+        a short live window. The expensive authenticated replay of a winner
+        runs only on pinned snapshots, outside the live mutex, with a bounded
+        number of re-reads; a replay that cannot be proven unmoved is refused as
+        ``HeadBusyError`` (an unknown outcome to the coordinator), never
+        verified under the live mutex.
+        """
+        request = context["request"]
+        with self._locked():
             authorize()
-            request = context["request"]
             # Lookup is the only path allowed to inspect an archived scope:
             # it must first authenticate the current actor, then prove the
             # project/timeline row exists, and only then read the exact key.
             # New writes continue through _membership's active-row guard.
-            row = self.conn.execute(
+            row = self.store.conn.execute(
                 "SELECT p.realm_id FROM timelines t JOIN projects p ON p.id=t.project_id "
                 "WHERE t.id=? AND t.project_id=?",
                 (request["timeline_id"], request["project_id"]),
             ).fetchone()
             if row is None or row["realm_id"] != context["realm_id"]:
                 reject("authority_changed")
-            return self._lookup(context)
+            winner = self.store.conn.execute(
+                "SELECT request_hash FROM command_idempotency WHERE command_kind='timeline.commit' "
+                "AND aggregate_id=? AND idempotency_key=?", (scope(context), context["idempotency_key"])).fetchone()
+            if winner is None:
+                # A miss consumes no history. Drop only the retained proofs whose
+                # CAS files changed (a stat each, never a hash) so the new
+                # request validates its own dependencies.
+                if any(not self._file_unchanged(object_id, expected)
+                       for object_id, expected in tuple(self._history_state["objects"].items())):
+                    self.clear_replay_memo()
+                return None
+            if winner["request_hash"] != context["request_hash"]:
+                reject("idempotency_mismatch")
+        for round_ in range(_LOOKUP_ROUNDS):
+            try:
+                return self.read_isolated(
+                    request["project_id"], request["timeline_id"], prepare=lambda: None,
+                    authorize=authorize, read=lambda reader: reader._lookup(context),
+                )
+            except HeadBusyError:
+                if round_ == _LOOKUP_ROUNDS - 1:
+                    raise
 
     def _lookup(self, context):
         row = self.conn.execute("SELECT * FROM command_idempotency WHERE command_kind='timeline.commit' "
@@ -1320,6 +1377,31 @@ class TimelineCommitStore:
         ).fetchone()
         return dict(row) if row is not None else None
 
+    @contextmanager
+    def _locked(self, window=None):
+        """Hold the live store mutex, timing its outermost window for the commit record.
+
+        A window opened while this thread already owns the mutex only
+        participates in the outer one, so wait and hold are never counted twice.
+        """
+        mutex = self.store._mutex
+        if getattr(mutex, "_is_owned", lambda: False)():
+            yield
+            return
+        from .timeline_commit_execution import current_commit_timing, current_lock_phase
+
+        timing = current_commit_timing()
+        requested = time.monotonic_ns()
+        mutex.acquire()
+        entered = time.monotonic_ns()
+        try:
+            yield
+        finally:
+            left = time.monotonic_ns()
+            mutex.release()
+            if timing is not None:
+                timing.record_lock_window(window or current_lock_phase(), entered - requested, left - entered)
+
     def read_isolated(self, project_id, timeline_id, *, prepare, authorize, read, confirm=None):
         # As with the live verifier, one movement can be reread. A failed
         # attempt never shares its semantic or physical proofs.
@@ -1333,102 +1415,187 @@ class TimelineCommitStore:
             raise HeadBusyError(*exc.args) from None
 
     def _read_isolated(self, project_id, timeline_id, prepare, authorize, read, confirm):
-        from .store import TimelineReadSnapshot
-
-        receipt = current_verified_head_receipt.get()
-        if receipt is not None:
-            receipt.pop("live_total_changes_after", None)
         with ExitStack() as snapshot:
-            with self.store._mutex:
-                prepare()
-                version = self._store_version()
-                if receipt is not None:
-                    receipt.setdefault("live_total_changes_before", self.store.conn.total_changes)
-                live_connection = self.store.conn
-                owner = self.store._lock_file
-                if owner is None:
-                    raise ProtocolError("accepted commit storage is closed; reopen required")
-                if live_connection.in_transaction:
-                    raise HeadBusyError("timeline read requires a committed view")
-                expected = self._public_head(live_connection, project_id, timeline_id)
-                # The owned live verifier already distinguishes protection
-                # suitable for a full replay from protection suitable for
-                # sharing memo. Keep that policy for the isolated read too.
-                connection = snapshot.enter_context(self.store._read_snapshot(owner_only=False))
-                # BEGIN is deferred. This SELECT pins the committed snapshot
-                # before either the live mutex or the initial SQL fence ends.
-                observed = self._public_head(connection, project_id, timeline_id)
-                pinned_at = self._store_version(allow_reopen=False)
-                if not _same_store_version(version, pinned_at, allow_checkpoint=True) or observed != expected:
-                    raise _head_busy("isolated-read pin", _moved_components(version, pinned_at), _PostReadMovement)
-
-                memo_allowed = self._memo_failure(version) is None
-                if not _same_store_version(self._replay_store_version, version):
-                    self.clear_replay_memo()
-                    self._replay_store_version = version
-                elif not memo_allowed and (self._replay_memo or any(self._history_state.values())):
-                    self.clear_replay_memo()
-                generation = self._replay_generation
-                reader = TimelineCommitStore(
-                    TimelineReadSnapshot(self.store, connection),
-                    validate_prepared=self.validate_prepared, validate_event=self.validate_event,
-                    snapshot_version=version,
-                )
-                reader._replay_store_version = version
-                reader._replay_memo = self._replay_memo.copy()
-                reader._history_state = {name: values.copy() for name, values in self._history_state.items()}
-                # Event prefix lists are the only retained values updated in
-                # place. All other cached values are read-only or replaced.
-                reader._history_state["events"] = {
-                    key: events.copy() for key, events in self._history_state["events"].items()
-                }
-
-            with reader.verification_scope():
-                with reader.history_read_scope():
-                    result = read(reader)
-                memo_fallback = reader._verification.current["memo_fallback"]
+            with self._locked():
+                pin = self._pin_snapshot(snapshot, project_id, timeline_id, prepare)
+            result = self._read_pinned(pin, read)
+            proof = self._movement_proof(pin)
             # Release the SQLite snapshot before reading the live counters.
             snapshot.close()
-
-            with self.store._mutex:
-                if memo_allowed and memo_fallback:
-                    # Native permissions can recover before this final sample.
-                    # Invalidate the generation that crossed the custody loss
-                    # before a retry can inherit it, even if the head moved.
-                    if generation == self._replay_generation:
-                        self.clear_replay_memo()
-                    raise _head_busy("isolated-read final", "memo custody", _PostReadMovement)
-                if self.store.conn is not live_connection or self.store._lock_file != owner:
-                    raise _head_busy("isolated-read final", "connection or realm owner", _PostReadMovement)
-                authorize()
-                current = self._public_head(live_connection, project_id, timeline_id)
-                # Never hash under the live mutex. The isolated verifier used
-                # the usual digest checks; now require those same files to be
-                # present at the confirmed identities.
-                for object_id in reader._history_state["objects"]:
-                    # Bypass the live index. Only this reader's observed
-                    # identity can confirm the object it actually validated.
-                    identity = dict.get(reader.store.verified_cas, object_id)
-                    if identity is None or reader._cas().current_identity(object_id) != identity:
-                        raise _head_busy("isolated-read final", "verified CAS object")
-                if confirm is not None:
-                    confirm()
-                actual = self._store_version(allow_reopen=False)
-                if receipt is not None:
-                    receipt["live_total_changes_after"] = self.store.conn.total_changes
-                if (not _same_store_version(version, actual, allow_checkpoint=True)
-                        or current != expected or generation != self._replay_generation):
-                    raise _head_busy("isolated-read final", _moved_components(version, actual), _PostReadMovement)
-                memo_still_allowed = self._memo_failure(actual) is None
-                if memo_allowed and not memo_still_allowed:
-                    self.clear_replay_memo()
-                    raise _head_busy("isolated-read final", "memo custody", _PostReadMovement)
-                if memo_allowed and memo_still_allowed:
-                    self._replay_memo = reader._replay_memo
-                    self._history_state = reader._history_state
-                    self._replay_store_version = actual
-                self.store.verified_cas.update(reader.store.verified_cas)
+            with self._locked():
+                self._fence(pin, authorize, confirm, proof)
                 return result
+
+    def _pin_snapshot(self, snapshot, project_id, timeline_id, prepare, *, history_only=False):
+        """Pin a committed view and its fence under the live mutex (caller holds it).
+
+        The reader inherits a copy of the live proofs. ``pin.cold`` says it
+        inherited none, so every fact it used was verified in this snapshot.
+        """
+        from .store import TimelineReadSnapshot
+
+        pin = _Pin()
+        pin.project_id, pin.timeline_id, pin.memo_fallback = project_id, timeline_id, False
+        pin.receipt = receipt = current_verified_head_receipt.get()
+        if receipt is not None:
+            receipt.pop("live_total_changes_after", None)
+        prepare()
+        version = pin.version = self._store_version()
+        if receipt is not None:
+            receipt.setdefault("live_total_changes_before", self.store.conn.total_changes)
+        live_connection = pin.live_connection = self.store.conn
+        owner = pin.owner = self.store._lock_file
+        if owner is None:
+            raise ProtocolError("accepted commit storage is closed; reopen required")
+        if live_connection.in_transaction:
+            raise HeadBusyError("timeline read requires a committed view")
+        expected = pin.expected = self._public_head(live_connection, project_id, timeline_id)
+        # The owned live verifier already distinguishes protection
+        # suitable for a full replay from protection suitable for
+        # sharing memo. Keep that policy for the isolated read too.
+        connection = pin.connection = snapshot.enter_context(self.store._read_snapshot(owner_only=False))
+        # BEGIN is deferred. This SELECT pins the committed snapshot
+        # before either the live mutex or the initial SQL fence ends.
+        observed = self._public_head(connection, project_id, timeline_id)
+        pinned_at = self._store_version(allow_reopen=False)
+        if not _same_store_version(version, pinned_at, allow_checkpoint=True) or observed != expected:
+            raise _head_busy("isolated-read pin", _moved_components(version, pinned_at), _PostReadMovement)
+        record_reads = getattr(connection, "record_reads", None)
+        if record_reads is not None:
+            record_reads()
+
+        pin.memo_allowed = self._memo_failure(version) is None
+        if not _same_store_version(self._replay_store_version, version):
+            self.clear_replay_memo()
+            self._replay_store_version = version
+        elif not pin.memo_allowed and (self._replay_memo or any(self._history_state.values())):
+            self.clear_replay_memo()
+        pin.generation = self._replay_generation
+        pin.cold = not (self._replay_memo or any(self._history_state.values()))
+        reader = pin.reader = TimelineCommitStore(
+            TimelineReadSnapshot(self.store, connection),
+            validate_prepared=self.validate_prepared, validate_event=self.validate_event,
+            snapshot_version=version,
+        )
+        reader._history_only = history_only
+        reader._replay_store_version = version
+        reader._replay_memo = self._replay_memo.copy()
+        reader._history_state = {name: values.copy() for name, values in self._history_state.items()}
+        # Event prefix lists are the only retained values updated in
+        # place. All other cached values are read-only or replaced.
+        reader._history_state["events"] = {
+            key: events.copy() for key, events in self._history_state["events"].items()
+        }
+        return pin
+
+    @staticmethod
+    def _read_pinned(pin, read):
+        reader = pin.reader
+        with reader.verification_scope():
+            with reader.history_read_scope():
+                result = read(reader)
+            pin.memo_fallback = reader._verification.current["memo_fallback"]
+        return result
+
+    def _movement_proof(self, pin):
+        """Row-level proof that the realm moved without changing what a cold reader used.
+
+        Only worth computing once the live counters have moved past the pin; the
+        snapshot is still open so its statements can be digested without the
+        mutex. None leaves the strict fence in charge.
+        """
+        if not pin.cold:
+            return None
+        with self._locked():
+            actual = self._store_version(allow_reopen=False)
+            narrowable = (
+                not _same_store_version(pin.version, actual, allow_checkpoint=True)
+                and self._accounted_movement(pin.version, actual)
+                and self._public_head(pin.live_connection, pin.project_id, pin.timeline_id) == pin.expected)
+        read_proof = getattr(pin.connection, "read_proof", None)
+        return read_proof() if narrowable and read_proof is not None else None
+
+    def _accounted_movement(self, before, after):
+        """True when the counters moved only by recorded writes of the one live connection.
+
+        The database, WAL and directory must be the same files with the same
+        owners and modes, no other connection may have written (data_version),
+        and the recorded committed writes must chain exactly from one sample's
+        change count to the other's. Anything else (a trigger's TEMP effect, a
+        rolled-back or autocommitted statement, a checkpoint swap) leaves a
+        gap and the fence stays strict.
+        """
+        if before is None or after is None:
+            return False
+        if before[0] != after[0] or before[2] != after[2] or before[4] != after[4] or after[1] <= before[1]:
+            return False
+        for old, new in zip(before[3], after[3]):
+            if (old is None) != (new is None):
+                return False
+            if old is not None and (old[:2] != new[:2] or old[-2:] != new[-2:]):
+                return False
+        attributed = getattr(self.store, "attributed_changes", None)
+        if attributed is None:
+            return False
+        cursor = before[1]
+        for connection, start, end in attributed():
+            if connection == before[0] and start == cursor:
+                cursor = end
+                if cursor == after[1]:
+                    return True
+        return False
+
+    def _rows_unchanged(self, proof):
+        """Replay the cold reader's exact statements on the live database; equal digests prove them unchanged."""
+        from .store import _statement_proof
+
+        schema, digests = proof
+        return _statement_proof(self.store.conn.execute, digests, expected=digests) == proof
+
+    def _fence(self, pin, authorize, confirm, proof):
+        """Under the live mutex: accept the pinned result only if nothing it used has moved."""
+        reader, version, receipt = pin.reader, pin.version, pin.receipt
+        if pin.memo_allowed and pin.memo_fallback:
+            # Native permissions can recover before this final sample.
+            # Invalidate the generation that crossed the custody loss
+            # before a retry can inherit it, even if the head moved.
+            if pin.generation == self._replay_generation:
+                self.clear_replay_memo()
+            raise _head_busy("isolated-read final", "memo custody", _PostReadMovement)
+        if self.store.conn is not pin.live_connection or self.store._lock_file != pin.owner:
+            raise _head_busy("isolated-read final", "connection or realm owner", _PostReadMovement)
+        authorize()
+        current = self._public_head(pin.live_connection, pin.project_id, pin.timeline_id)
+        # Never hash under the live mutex. The isolated verifier used
+        # the usual digest checks; now require those same files to be
+        # present at the confirmed identities.
+        for object_id in reader._history_state["objects"]:
+            # Bypass the live index. Only this reader's observed
+            # identity can confirm the object it actually validated.
+            identity = dict.get(reader.store.verified_cas, object_id)
+            if identity is None or reader._cas().current_identity(object_id) != identity:
+                raise _head_busy("isolated-read final", "verified CAS object")
+        if confirm is not None:
+            confirm()
+        actual = self._store_version(allow_reopen=False)
+        if receipt is not None:
+            receipt["live_total_changes_after"] = self.store.conn.total_changes
+        unmoved = (_same_store_version(version, actual, allow_checkpoint=True)
+                   and pin.generation == self._replay_generation)
+        if current != pin.expected or not (unmoved or (
+                proof is not None and self._accounted_movement(version, actual) and self._rows_unchanged(proof))):
+            raise _head_busy("isolated-read final", _moved_components(version, actual), _PostReadMovement)
+        memo_still_allowed = self._memo_failure(actual) is None
+        if pin.memo_allowed and not memo_still_allowed:
+            self.clear_replay_memo()
+            raise _head_busy("isolated-read final", "memo custody", _PostReadMovement)
+        if unmoved and pin.memo_allowed:
+            # Proofs are adopted only from a view the live store did not move
+            # under; a proven-unrelated movement still invalidates them.
+            self._replay_memo = reader._replay_memo
+            self._history_state = reader._history_state
+            self._replay_store_version = actual
+        self.store.verified_cas.update(reader.store.verified_cas)
 
     def verified_head(self, project_id, timeline_id, *, verify_selections):
         inputs = self._history_inputs
@@ -2047,8 +2214,10 @@ class TimelineCommitStore:
             history = self._inverse_stage_history(request["project_id"], request["timeline_id"], records)
             sequential = None
             if inputs is not None and hasattr(inputs, "_validate_sequential_execution"):
+                # A snapshot preparation may be repeated: it must not consume the
+                # one-shot proof. The port discards it when the accept ends.
                 sequential = inputs._validate_sequential_execution(
-                    prepared, source, base, continuations, history,
+                    prepared, source, base, continuations, history, **({"retain": True} if self._history_only else {}),
                 )
             from .timeline_commit_auth import sequential_proof_required
             if sequential is None and sequential_proof_required(prepared, source, continuations):
@@ -2075,7 +2244,7 @@ class TimelineCommitStore:
                 reject("invalid_event", status=422)
             self.validate_event(event)
         if inputs is not None and not has_materialization(prepared):
-            inputs.validate(prepared)
+            self._validate_inputs(inputs, prepared)
         elif inputs is None and (document["dependency_manifest"]["documents"] or any(r["dependencies"] for r in commands)):
             reject("dependency_unavailable", "request-private dependency captures required")
         allocations = self._materializations(context, prepared, inputs)
@@ -2089,9 +2258,19 @@ class TimelineCommitStore:
             from .timeline_commit_port import RequestCommitPort
             if not isinstance(inputs, RequestCommitPort) or canonical_json(inputs._provider_context()) != canonical_json(context):
                 reject("dependency_unavailable", "request-private materialization captures required")
-            return inputs.validate(prepared)
+            return self._validate_inputs(inputs, prepared)
         return materialization_join(prepared, context["request"]["project_id"], context["request"]["timeline_id"],
                                     lambda _: reject("dependency_unavailable"))
+
+    def _validate_inputs(self, inputs, prepared):
+        """Run the request's capture checks; a history-only reader leaves the live ones for the writer."""
+        history = getattr(inputs, "validate_history", None)
+        if history is None:
+            return None if self._history_only else inputs.validate(prepared)
+        allocations = history(prepared, self)
+        if not self._history_only:
+            inputs.validate_live(prepared)
+        return allocations
 
     @staticmethod
     def _same_materialization_slot(shot, owner, allocation, prior_allocation, before, after):
@@ -2354,82 +2533,168 @@ class TimelineCommitStore:
         if any(c["op"] == "timeline.restore" for c in request["commands"]) and expected != base:
             reject("stale_head")
 
-    @_evaluation
     def accept(self, context, prepared, *, authorize, inputs=None):
+        """Accept a prepared commit; the writer section only rechecks, then writes.
+
+        Authenticated replay, validation and the acceptance's derived facts are
+        prepared on a pinned snapshot outside the live mutex. The writer
+        section (BEGIN IMMEDIATE under the mutex) first proves that nothing the
+        preparation used has moved, rechecks the live predicates of the
+        request's captures, and writes. A preparation that cannot be proven is
+        discarded and made again, a bounded number of times; the last failure
+        is a retryable ``head_busy``. Verification never runs in the writer
+        section.
+        """
+        if getattr(self._verification, "current", None) is None:
+            with self.verification_scope():
+                return self.accept(context, prepared, authorize=authorize, inputs=inputs)
         context, prepared = detached(context), detached(prepared)
+        with self._locked():
+            if self.store.conn.in_transaction:
+                raise ProtocolError("commit acceptance requires the outer transaction")
+        for _ in range(_ACCEPT_ATTEMPTS):
+            preparation = self._prepare_acceptance(context, prepared, inputs)
+            if preparation is not None:
+                try:
+                    with self._locked("acceptance"):
+                        return self._accept_locked(context, prepared, authorize, inputs, preparation)
+                except _PinMoved:
+                    pass
+        # Never prepared under the writer lock: the commit is refused as
+        # retryable and the provider's exact request can be sent again.
+        raise _head_busy("acceptance", "inputs kept moving during preparation")
+
+    def _prepare_acceptance(self, context, prepared, inputs):
+        """Everything pure about this acceptance, computed on a pinned snapshot; None if unpinnable."""
+        request = context["request"]
+        with ExitStack() as snapshot:
+            try:
+                with self._locked():
+                    pin = self._pin_snapshot(snapshot, request["project_id"], request["timeline_id"],
+                                             lambda: None, history_only=True)
+            except HeadBusyError:
+                return None
+            plan = error = None
+            try:
+                plan = self._read_pinned(pin, lambda reader: reader._acceptance_plan(context, prepared, inputs))
+            except HeadBusyError:
+                return None
+            except Exception as exc:
+                # A refusal is an outcome of this snapshot; the writer section
+                # returns it only after the same proof a success needs.
+                error = exc
+            try:
+                return _Prepared(pin, self._movement_proof(pin), plan, error)
+            except HeadBusyError:
+                return None
+
+    def _acceptance_plan(self, context, prepared, inputs):
+        """Validate and derive one acceptance from this view of the realm (no writes)."""
+        replay = self._lookup(context)
+        if replay is not None:
+            return {"replay": replay}
+        if context["request"].get("dry_run", False):
+            reject("dry_run_accept", status=422)
+        from .timeline_commit_execution import commit_stage
+        with commit_stage("runtime_checks"):
+            self._check_context(context)
+            self._check_head(context, prepared["expected_head"])
+            self._check_shot_destinations(context, prepared, inputs)
+            candidate, execution = self._validate(context, prepared, inputs)
+        # Validation has accepted these exact records. Physical bindings
+        # identify the v2 recorder; native coverage completeness is not
+        # a separate submit-time obligation.
+        recorder_abi = 2 if any("physical_ref" in binding
+                               for record in prepared["records"]["commands"]
+                               for binding in record["bindings"]) else 1
+        request, previous = context["request"], prepared["expected_head"]
+        from .timeline_commit_reference_projection import (
+            ReferenceProjectionError,
+            prepare_reference_projection,
+        )
+        reference_projection = None
+        with commit_stage("base_load"):
+            try:
+                previous_document = self.revision_closure(
+                    request["project_id"], request["timeline_id"], previous["revision_id"]
+                )
+                timeline = self.conn.execute(
+                    "SELECT version FROM timelines WHERE id=? AND project_id=?",
+                    (request["timeline_id"], request["project_id"]),
+                ).fetchone()
+                reference_projection = prepare_reference_projection(
+                    self.conn, candidate["canonical_document"], previous_document,
+                    next_version=int(timeline["version"]) + 1,
+                )
+            except ReferenceProjectionError as exc:
+                reject(exc.reason, exc.message, status=exc.status,
+                       diagnostic_reason=(
+                           "store_reference_projection_prepare_history"
+                           if exc.reason == "history_unavailable" else None
+                       ))
+        base = {"revision_id": request["base_revision_id"], "publication_id": request["base_publication_id"]}
+        modern = _is_v2_request(request, prepared["records"])
+        data = {"status": ("accepted" if previous == base else ("merged" if modern else "rebased")),
+                "base_revision_id": base["revision_id"],
+                "base_publication_id": base["publication_id"], "previous_revision_id": previous["revision_id"],
+                "previous_publication_id": previous["publication_id"],
+                "accepted_revision_id": candidate["canonical_document"]["parent_revision"]["revision_id"],
+                "rebased_onto": None if previous == base else previous, **candidate,
+                "publisher": context["publisher"],
+                **{k: request[k] for k in _METADATA if k in request}}
+        if modern:
+            data["merge_mode"] = _effective_merge_mode(request)
+            data.setdefault("label", "Timeline edit")
+        if modern and "steps" in prepared["records"]:
+            data["steps"] = prepared["records"]["steps"]
+        return {"replay": None, "candidate": candidate, "execution": execution, "data": data,
+                "recorder_abi": recorder_abi, "reference_projection": reference_projection}
+
+    @_evaluation
+    def _accept_locked(self, context, prepared, authorize, inputs, preparation):
         with self.store._mutex:
             if self.conn.in_transaction:
                 raise ProtocolError("commit acceptance requires the outer transaction")
-            with self._accepting():
+
+            def fence():
+                try:
+                    self._fence(preparation.pin, authorize, None, preparation.proof)
+                except HeadBusyError as exc:
+                    raise _PinMoved(*exc.args) from None
+
+            with self._accepting(fence=fence):
                 authorize()
-                replay = self._lookup(context)
-                if replay is not None:
-                    return replay
-                if context["request"].get("dry_run", False):
-                    reject("dry_run_accept", status=422)
+                # Authority and the pinned view are proven current. A winner for
+                # this exact request the preparation did not see (it planned a new
+                # write) would mean the proof was wrong: prepare again.
+                if (preparation.error is None and preparation.plan["replay"] is None
+                        and self.conn.execute(
+                            "SELECT 1 FROM command_idempotency WHERE command_kind='timeline.commit' "
+                            "AND aggregate_id=? AND idempotency_key=?",
+                            (scope(context), context["idempotency_key"])).fetchone() is not None):
+                    raise _head_busy("acceptance", "request winner", _PinMoved)
+                if preparation.error is not None:
+                    raise preparation.error
+                plan = preparation.plan
+                if plan["replay"] is None:
+                    self._validate_live(inputs, prepared)
+                if plan["replay"] is not None:
+                    return plan["replay"]
+                candidate, execution, data = plan["candidate"], plan["execution"], plan["data"]
+                previous = prepared["expected_head"]
                 from .timeline_commit_execution import commit_stage
-                with commit_stage("runtime_checks"):
-                    self._check_context(context)
-                    self._check_head(context, prepared["expected_head"])
-                    self._check_shot_destinations(context, prepared, inputs)
-                    candidate, execution = self._validate(context, prepared, inputs)
-                # Validation has accepted these exact records. Physical bindings
-                # identify the v2 recorder; native coverage completeness is not
-                # a separate submit-time obligation.
-                recorder_abi = 2 if any("physical_ref" in binding
-                                       for record in prepared["records"]["commands"]
-                                       for binding in record["bindings"]) else 1
-                request, previous = context["request"], prepared["expected_head"]
                 from .timeline_commit_reference_projection import (
                     ReferenceProjectionError,
-                    prepare_reference_projection,
+                    apply_reference_projection,
                 )
-                reference_projection = None
-                with commit_stage("base_load"):
-                    try:
-                        previous_document = self.revision_closure(
-                            request["project_id"], request["timeline_id"], previous["revision_id"]
-                        )
-                        timeline = self.conn.execute(
-                            "SELECT version FROM timelines WHERE id=? AND project_id=?",
-                            (request["timeline_id"], request["project_id"]),
-                        ).fetchone()
-                        reference_projection = prepare_reference_projection(
-                            self.conn, candidate["canonical_document"], previous_document,
-                            next_version=int(timeline["version"]) + 1,
-                        )
-                    except ReferenceProjectionError as exc:
-                        reject(exc.reason, exc.message, status=exc.status,
-                               diagnostic_reason=(
-                                   "store_reference_projection_prepare_history"
-                                   if exc.reason == "history_unavailable" else None
-                               ))
-                base = {"revision_id": request["base_revision_id"], "publication_id": request["base_publication_id"]}
-                modern = _is_v2_request(request, prepared["records"])
-                data = {"status": ("accepted" if previous == base else ("merged" if modern else "rebased")),
-                        "base_revision_id": base["revision_id"],
-                        "base_publication_id": base["publication_id"], "previous_revision_id": previous["revision_id"],
-                        "previous_publication_id": previous["publication_id"],
-                        "accepted_revision_id": candidate["canonical_document"]["parent_revision"]["revision_id"],
-                        "rebased_onto": None if previous == base else previous, **candidate,
-                        "publisher": context["publisher"],
-                        **{k: request[k] for k in _METADATA if k in request}}
-                if modern:
-                    data["merge_mode"] = _effective_merge_mode(request)
-                    data.setdefault("label", "Timeline edit")
-                if modern and "steps" in prepared["records"]:
-                    data["steps"] = prepared["records"]["steps"]
                 self._verification.current["accepting"] = True
                 with commit_stage("store_write"):
                     self._persist_closure(candidate["canonical_document"])
                     result = self._publish(context, data, previous, prepared["records"], prepared["semantic_events"],
-                                           recorder_abi=recorder_abi, execution=execution)
-                from .timeline_commit_reference_projection import (
-                    apply_reference_projection,
-                )
-                if reference_projection is not None:
+                                           recorder_abi=plan["recorder_abi"], execution=execution)
+                if plan["reference_projection"] is not None:
                     try:
-                        apply_reference_projection(self.conn, reference_projection)
+                        apply_reference_projection(self.conn, plan["reference_projection"])
                     except ReferenceProjectionError as exc:
                         if exc.reason == "history_unavailable":
                             raise
@@ -2443,6 +2708,17 @@ class TimelineCommitStore:
                     inputs.persist(prepared, result["receipt"]["receipt_id"], data["accepted_revision_id"])
                 self._check_history_objects()
                 return result
+
+    @staticmethod
+    def _validate_live(inputs, prepared):
+        """The live predicates of the request's captures, rechecked under the writer lock."""
+        if inputs is None:
+            return
+        live = getattr(inputs, "validate_live", None)
+        if live is not None:
+            live(prepared)
+        elif not has_materialization(prepared):
+            inputs.validate(prepared)
 
     def _project_text_bindings(self, document, records, publication_id):
         """Derive live text-binding rows and events from the accepted recorder's writes.

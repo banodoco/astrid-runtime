@@ -32,6 +32,9 @@ _IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~-]{0,255}$")
 _PUBLIC_REQUEST_ID = ContextVar("timeline_public_request_id", default=None)
 _IDEMPOTENCY_KEY = ContextVar("timeline_idempotency_key", default=None)
 _COMMIT_TIMING = ContextVar("timeline_commit_timing", default=None)
+# The store attributes each inner lock window to the commit phase driving it.
+_LOCK_WINDOWS = ("admission", "acceptance", "reconciliation")
+_LOCK_PHASE = ContextVar("timeline_commit_lock_phase", default="admission")
 _LOGGER = logging.getLogger(__name__)
 _TIMING_FIELDS = (
     "handler",
@@ -131,6 +134,22 @@ class CommitTiming:
     outcome: str = "unknown"
     emitted: bool = False
     sizes_bytes: dict = field(default_factory=dict)
+    # window -> [wait_ns, hold_ns] of the store mutex, summed over its windows.
+    lock_ns: dict = field(default_factory=dict)
+
+    def record_lock_window(self, window, wait_ns, hold_ns):
+        """Add one outermost store-mutex window; only the fixed names are kept."""
+        if window in _LOCK_WINDOWS:
+            totals = self.lock_ns.setdefault(window, [0, 0])
+            totals[0] += max(0, wait_ns)
+            totals[1] += max(0, hold_ns)
+
+    def _lock_ms(self):
+        def milliseconds(value):
+            return min(_MAX_TIMING_MS, int(round(value / 1_000_000)))
+
+        return {name: [milliseconds(self.lock_ns[name][0]), milliseconds(self.lock_ns[name][1])]
+                for name in _LOCK_WINDOWS if name in self.lock_ns}
 
     def set_request_id(self, request_id):
         if request_id is not None:
@@ -259,13 +278,35 @@ class CommitTiming:
         if key_hash is not None:
             payload["idempotency_key_sha256"] = key_hash
         # Route bounded per-commit timing records to the Runtime's INFO sink.
+        # Lock counters ([wait_ms, hold_ms] per fixed window name) are the only
+        # optional part: they never cost the record its place in the bound.
+        lock_ms = self._lock_ms()
+        if lock_ms:
+            payload["lock_ms"] = lock_ms
         line = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+        if len((line + "\n").encode("utf-8")) > _MAX_DIAGNOSTIC_BYTES and lock_ms:
+            del payload["lock_ms"]
+            line = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
         if len((line + "\n").encode("utf-8")) <= _MAX_DIAGNOSTIC_BYTES:
             _LOGGER.info("runtime.timeline_commit.timing %s", line)
 
 
 def current_commit_timing():
     return _COMMIT_TIMING.get()
+
+
+@contextmanager
+def lock_phase(name):
+    """Attribute the store-mutex windows opened inside to one commit phase."""
+    token = _LOCK_PHASE.set(name if name in _LOCK_WINDOWS else "admission")
+    try:
+        yield
+    finally:
+        _LOCK_PHASE.reset(token)
+
+
+def current_lock_phase():
+    return _LOCK_PHASE.get()
 
 
 @contextmanager
@@ -681,9 +722,10 @@ class CommitExecutionCoordinator:
             if timing is not None:
                 timing.begin("durable_reconciliation")
             try:
-                replay = self._lookup(context, authorize, diagnostic_request_id=diagnostic_request_id,
-                                      public_request_id=public_request_id,
-                                      idempotency_key=idempotency_key)
+                with lock_phase("reconciliation"):
+                    replay = self._lookup(context, authorize, diagnostic_request_id=diagnostic_request_id,
+                                          public_request_id=public_request_id,
+                                          idempotency_key=idempotency_key)
             finally:
                 if timing is not None:
                     timing.end("durable_reconciliation")
