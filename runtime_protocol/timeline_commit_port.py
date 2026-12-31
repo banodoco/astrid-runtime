@@ -531,32 +531,28 @@ class RequestCommitPort:
             return list(self.__producers.values())
         return self._read(read)
 
-    def validate(self, prepared):
-        from .timeline_commit_inputs import read_pack_snapshot_object, validate_captured_document_inputs
+    def validate_history(self, prepared, store):
+        """Check the immutable and pure facts of this request's captures against ``store``.
+
+        ``store`` is the live commit store under the writer lock or a pinned
+        snapshot reader; nothing here reads the live connection or any mutable
+        project state, so it may run outside the writer section. The live
+        predicates of the same captures belong to ``validate_live``.
+        """
         if self.__closed:
             raise AuthorizationError("timeline commit port is closed")
-        self.__authorize()
-        self._validate_producer_consumption(prepared)
         for revision, captured in self.__closures.items():
-            if self.__store.revision_closure(self.__project, self.__timeline, revision) != captured:
+            if store.revision_closure(self.__project, self.__timeline, revision) != captured:
                 raise refused("dependency_unavailable", "captured revision changed")
         for key, captured in self.__source_closures.items():
             ref = self.__source_refs[key]
-            self.__service._timeline_authorize(
-                ref["project_id"], ref["timeline_id"], self.__authorize,
-                mutation=False,
-            )()
-            if self.__store.source_revision_closure(
+            if store.source_revision_closure(
                     ref["project_id"], ref["timeline_id"], ref["revision_id"],
                     ref["publication_id"], ref["content_digest"]) != captured:
                 raise refused("dependency_unavailable", "captured source revision changed")
         for (shot, revision), captured in self.__shots.items():
-            if self.__store.shot_closure(self.__project, shot, revision) != captured:
+            if store.shot_closure(self.__project, shot, revision) != captured:
                 raise refused("dependency_unavailable", "captured shot changed")
-        reads = MediaReads(self.__service)
-        for selection, captured in self.__media.values():
-            if reads.selected(self.__project, selection) != captured:
-                raise refused("dependency_unavailable", "captured media changed")
         manifest = prepared["canonical_document"]["dependency_manifest"]
         raw_manifest = {canonical_json(item) for item in manifest["media"]}
         for pin, captured in self.__raw_media.values():
@@ -564,14 +560,6 @@ class RequestCommitPort:
                 raise refused("dependency_unavailable", "captured raw media pin is not in the candidate manifest")
             if captured.get("object_id") != pin["media_id"]:
                 raise refused("dependency_unavailable", "captured raw media identity changed")
-            if reads.raw_media_info(self.__project, pin) != captured:
-                raise refused("dependency_unavailable", "captured raw media changed")
-        for selection, captured in self.__texts.values():
-            if reads.text(self.__project, selection) != captured:
-                raise refused("dependency_unavailable", "captured text changed")
-        for refs, captured in self.__takes.values():
-            if reads.narration(self.__project, refs) != captured:
-                raise refused("dependency_unavailable", "captured narration changed")
         authorized_media = {item["media_id"] for closure in self.__closures.values()
                             for item in closure["dependency_manifest"]["media"]}
         authorized_media.update(item["media_id"] for closure in self.__shots.values() for item in closure["media"])
@@ -611,6 +599,34 @@ class RequestCommitPort:
                     and {"document_id", "version", "content_digest"} <= dep["pin"].keys()]
         if any(pin not in recorded for pin in pins):
             raise refused("dependency_unavailable", "document input lacks a recorded dependency")
+        return self._materializations(prepared)
+
+    def validate_live(self, prepared):
+        """Recheck every mutable capture against the live realm; call under the writer lock."""
+        from .timeline_commit_inputs import read_pack_snapshot_object, validate_captured_document_inputs
+        if self.__closed:
+            raise AuthorizationError("timeline commit port is closed")
+        self.__authorize()
+        self._validate_producer_consumption(prepared)
+        for key in self.__source_closures:
+            ref = self.__source_refs[key]
+            self.__service._timeline_authorize(
+                ref["project_id"], ref["timeline_id"], self.__authorize,
+                mutation=False,
+            )()
+        reads = MediaReads(self.__service)
+        for selection, captured in self.__media.values():
+            if reads.selected(self.__project, selection) != captured:
+                raise refused("dependency_unavailable", "captured media changed")
+        for pin, captured in self.__raw_media.values():
+            if reads.raw_media_info(self.__project, pin) != captured:
+                raise refused("dependency_unavailable", "captured raw media changed")
+        for selection, captured in self.__texts.values():
+            if reads.text(self.__project, selection) != captured:
+                raise refused("dependency_unavailable", "captured text changed")
+        for refs, captured in self.__takes.values():
+            if reads.narration(self.__project, refs) != captured:
+                raise refused("dependency_unavailable", "captured narration changed")
         validate_captured_document_inputs(self.__service.store.conn, self.__documents.values())
         for descriptor, data, identity in self.__document_objects.values():
             current = read_pack_snapshot_object(
@@ -619,7 +635,6 @@ class RequestCommitPort:
             )
             if current != (data, identity):
                 raise refused("dependency_unavailable", "captured project pack object changed")
-        return self._materializations(prepared)
 
     def _materializations(self, prepared):
         from .timeline_materialization import materialization_join
@@ -711,12 +726,21 @@ class RequestCommitPort:
         finally:
             self.__sequential_capture = None
 
-    def _validate_sequential_execution(self, prepared, source, base, continuations, history):
+    def _validate_sequential_execution(self, prepared, source, base, continuations, history, *, retain=False):
+        """Validate the retained sequential proof, consuming it unless ``retain``.
+
+        An acceptance that may prepare more than once (``retain``) validates a
+        private copy and leaves the original in place; ``_accept`` and
+        ``preview`` discard it when the attempt ends. Nothing hands the proof
+        out or lets a caller put one back.
+        """
         capture = self.__sequential_capture
-        self.__sequential_capture = None
+        if not retain:
+            self.__sequential_capture = None
         if capture is None:
             return None
         from .timeline_commit_auth import validate_sequential_capture
+        capture = detached(capture) if retain else capture
         proof = validate_sequential_capture(
             self.__request, prepared, capture, source, base, continuations, history,
         )

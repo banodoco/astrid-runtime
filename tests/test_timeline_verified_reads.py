@@ -178,10 +178,16 @@ def test_verified_head_materializes_each_snapshot_prefix_once(service, monkeypat
     replay = TimelineCommitStore._verify_accepted_replay
     snapshots = []
     appended = []
+    # The follow-up commit prepares and reconciles on snapshots of its own; only
+    # the verified-head request's snapshots are the subject of this test.
+    nested = []
 
     @contextmanager
     def trace_snapshot(**kwargs):
         with open_snapshot(**kwargs) as connection:
+            if nested:
+                yield connection
+                return
             assert connection is not service.store.conn
             assert connection.in_transaction
             assert connection.execute("PRAGMA query_only").fetchone()[0] == 1
@@ -191,8 +197,12 @@ def test_verified_head_materializes_each_snapshot_prefix_once(service, monkeypat
             yield connection
 
     def append(reader, *args, **kwargs):
-        if reader is not commits and append_during_replay and not appended:
-            appended.append(commit(service, followup, key="append-during-replay"))
+        if reader is not commits and append_during_replay and not appended and not nested:
+            nested.append(True)
+            try:
+                appended.append(commit(service, followup, key="append-during-replay"))
+            finally:
+                nested.clear()
             # Exercise a cold retry against the newly committed prefix.
             commits.clear_replay_memo()
         return replay(reader, *args, **kwargs)

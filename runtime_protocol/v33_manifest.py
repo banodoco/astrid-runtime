@@ -108,24 +108,41 @@ def canonical_manifest(connection: sqlite3.Connection, *, expected_realm_id: str
         if expected_realm_id is not None and realm_id != expected_realm_id:
             raise ValidationError("realm identity mismatch")
         # U33's pinned fingerprint describes its original tables and indexes.
-        # Ignore only the separately verified, complete history guard layer 1.
+        # Ignore only the separately verified, complete additive layers, and
+        # only on exact U33: the history guard layer 1 triggers and the revision
+        # page index layer 1. Admission installs both for U33 alone, so neither
+        # is accepted in, or ignored for, a historical family.
         from .history_guards import TIMELINE_HISTORY_TRIGGER_SQL
+        from .timeline_catalog import REVISION_PAGE_INDEX_SQL
 
         ignored_guards = ()
+        ignored_indexes = ()
         if version == 33:
             from .history_guards import history_guard_manifest
+            from .timeline_catalog import revision_page_index_manifest
+
             if history_guard_manifest(connection)["version"] == 1:
                 ignored_guards = tuple(TIMELINE_HISTORY_TRIGGER_SQL)
+            if revision_page_index_manifest(connection)["version"] == 1:
+                ignored_indexes = tuple(REVISION_PAGE_INDEX_SQL)
         else:
-            # A relabelled guarded realm is not a historical layout. Give the
-            # recorded-version diagnostic without interpreting guard bodies or
-            # allowing any guard to be ignored in a historical fingerprint.
+            # A relabelled guarded or indexed realm is not a historical layout.
+            # Give the recorded-version diagnostic without interpreting guard
+            # bodies or allowing an additive layer to be ignored in a
+            # historical fingerprint.
             if connection.execute(
                 "SELECT 1 FROM main.sqlite_master WHERE type='trigger' AND name IN (?, ?, ?) LIMIT 1",
                 tuple(TIMELINE_HISTORY_TRIGGER_SQL),
             ).fetchone() is not None:
                 raise ValidationError(f"unsupported canonical v{version} manifest")
-        objects = _objects(connection, ignored_guards=ignored_guards)
+            if connection.execute(
+                "SELECT 1 FROM main.sqlite_master WHERE type='index' AND name IN ("
+                + ", ".join("?" for _ in REVISION_PAGE_INDEX_SQL) + ") LIMIT 1",
+                tuple(REVISION_PAGE_INDEX_SQL),
+            ).fetchone() is not None:
+                raise ValidationError(f"unsupported canonical v{version} manifest")
+        objects = _objects(connection, ignored_guards=ignored_guards,
+                           ignored_indexes=ignored_indexes)
         data = {"format_id": _FORMAT, "version": version, "objects": objects}
         fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
         family = next((key for key, value in _FINGERPRINTS.items() if value == fingerprint), None)
@@ -137,11 +154,19 @@ def canonical_manifest(connection: sqlite3.Connection, *, expected_realm_id: str
         raise ValidationError("cannot inspect canonical SQLite manifest") from exc
 
 
-def _objects(connection: sqlite3.Connection, *, ignored_guards=()) -> dict:
+def _objects(connection: sqlite3.Connection, *, ignored_guards=(), ignored_indexes=()) -> dict:
+    """Describe every persistent schema object on the caller's connection.
+
+    ``ignored_guards`` and ``ignored_indexes`` name only objects of an
+    additive layer the caller has already verified exactly; anything else in
+    the realm still changes the fingerprint or refuses the inventory.
+    """
     objects = {}
     rows = connection.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name").fetchall()
     for kind, name, owner, sql in rows:
         if kind == "trigger" and name in ignored_guards:
+            continue
+        if kind == "index" and name in ignored_indexes:
             continue
         if name in {"sqlite_sequence", "sqlite_stat1", "sqlite_stat2", "sqlite_stat3", "sqlite_stat4"} and kind == "table":
             continue

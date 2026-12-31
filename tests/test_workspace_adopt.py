@@ -230,6 +230,8 @@ def _rewrite_backup_database(backup, sql, *, walk_back_current=False):
 
 def _historical_backup(backup, version):
     sql = []
+    if version < 33:  # the revision page index layer is installed by U33 admission alone
+        sql += ["DROP INDEX IF EXISTS idx_parent_composition_revisions_page"]
     if version < 32:
         sql += ["DROP INDEX idx_generations_gen"]
     if version < 31:  # v31 -> v30: user_app_state is the only v31 change
