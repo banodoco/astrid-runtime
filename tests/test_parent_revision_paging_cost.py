@@ -37,9 +37,10 @@ from runtime_protocol.timeline_catalog import (
     remove_revision_page_index,
     revision_page_index_manifest,
 )
-from runtime_protocol.upgrade import inspect_canonical_schema
+from runtime_protocol.upgrade import inspect_canonical_schema, inspect_realm_schema, upgrade_realm
 from runtime_protocol.util import canonical_json
 from runtime_protocol.v33_manifest import canonical_manifest
+from test_runtime_upgrade import _canonical_fixture, _legacy_realm
 
 U33_FINGERPRINT = "44b8048f8eb4e71707aa64bafc4f01d28636737bfa672369b1f35dfb69081a7d"
 REVISION_COUNT = 32
@@ -300,6 +301,59 @@ def test_index_layer_is_separately_versioned_and_keeps_the_u33_fingerprint(tmp_p
         assert [row[0] for row in rows] == []
     finally:
         reopened.close()
+
+
+def _install_layer_by_hand(root):
+    """Add the exact U33 layer to a layout whose own admission never would."""
+    with sqlite3.connect(root / "realm.sqlite3") as connection:
+        connection.execute(
+            f"CREATE INDEX {REVISION_PAGE_INDEX_NAME} ON parent_composition_revisions"
+            "(project_id, timeline_id, created_at DESC, id DESC, content_digest)"
+        )
+
+
+@pytest.mark.parametrize("version", [24, 31])
+def test_historical_canonical_family_refuses_the_u33_index_layer(tmp_path, version):
+    """The layer is U33-only: no earlier family carries or ignores it."""
+    root = tmp_path / f"realm-{version}"
+    realm_id = _canonical_fixture(root, version)
+    assert inspect_canonical_schema(root, expected_realm_id=realm_id)["version"] == version
+
+    _install_layer_by_hand(root)
+    with pytest.raises(ValidationError, match=f"unsupported canonical v{version} manifest"):
+        inspect_canonical_schema(root)
+
+
+def test_immediate_v32_predecessor_refuses_the_u33_index_layer():
+    """TL32 is the closest predecessor and still keeps the layer out."""
+    from test_v33_manifest import database
+
+    connection = database("TL32")
+    try:
+        assert canonical_manifest(connection)["kind"] == "TL32"
+        assert revision_page_index_manifest(connection) == {"version": 0, "state": "absent", "fingerprint": None}
+        connection.execute(
+            f"CREATE INDEX {REVISION_PAGE_INDEX_NAME} ON parent_composition_revisions"
+            "(project_id, timeline_id, created_at DESC, id DESC, content_digest)"
+        )
+        with pytest.raises(ValidationError, match="unsupported canonical v32 manifest"):
+            canonical_manifest(connection)
+    finally:
+        connection.close()
+
+
+def test_legacy_v23_layout_refuses_the_u33_index_layer(tmp_path):
+    """A pre-canonical realm is refused for the extra layer, and never upgraded."""
+    root = tmp_path / "realm"
+    realm_id = _legacy_realm(root)
+    assert inspect_realm_schema(root, expected_realm_id=realm_id)["version"] == 23
+
+    _install_layer_by_hand(root)
+    with pytest.raises(ValidationError, match="unsupported legacy v23 manifest"):
+        inspect_realm_schema(root)
+    with pytest.raises(ValidationError, match="unsupported legacy v23 manifest"):
+        upgrade_realm(root, timeout_seconds=30, confirmation=f"UPGRADE {realm_id}",
+                      retain_backup=True, archive_root=tmp_path / "backups")
 
 
 def test_altered_or_unknown_index_definitions_fail_closed(tmp_path):
