@@ -39,6 +39,8 @@ def _walk_back_to_v27(connection):
     connection.execute("PRAGMA foreign_keys=OFF")
     _remove_timeline_commit_schema(connection)
     connection.execute("DROP INDEX IF EXISTS idx_generations_gen")
+    # The revision page index layer belongs to U33 alone, so no earlier layout carries it.
+    connection.execute("DROP INDEX IF EXISTS idx_parent_composition_revisions_page")
     connection.execute("DROP TABLE user_app_state")
     connection.execute("ALTER TABLE timelines DROP COLUMN name")
     connection.execute("DROP INDEX IF EXISTS idx_tasks_retention")
@@ -294,6 +296,8 @@ def _canonical_fixture(root, version):
     try:
         if version < 32:
             connection.execute("DROP INDEX IF EXISTS idx_generations_gen")
+        if version < 33:
+            connection.execute("DROP INDEX IF EXISTS idx_parent_composition_revisions_page")
         if version < 28:
             _walk_back_to_v27(connection)  # also drops user_app_state and timelines.name
         else:

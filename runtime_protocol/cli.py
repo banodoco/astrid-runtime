@@ -97,7 +97,7 @@ def _parser():
     canonical.add_argument("--root", required=True)
     canonical.add_argument("--timeout", type=float, default=DEFAULT_UPGRADE_TIMEOUT_SECONDS)
     canonical.add_argument("--confirm", required=True)
-    guard_rollback = sub.add_parser("remove-history-guards", help="prepare a stopped U33 realm for rollback to a guard-unaware Runtime")
+    guard_rollback = sub.add_parser("remove-history-guards", help="prepare a stopped U33 realm for rollback to a Runtime without the history guards or the revision page index")
     guard_rollback.add_argument("--root", required=True)
     guard_rollback.add_argument("--confirm", required=True)
     reconcile = sub.add_parser("migrate-managed-outputs", help="materialize verified associations for historical settled render outputs")

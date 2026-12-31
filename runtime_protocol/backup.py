@@ -715,11 +715,13 @@ def create_backup(store, destination: str | Path, *, binding: dict | None = None
                 store.conn.backup(target)
                 # Backups are also the rollback/restore input for previous
                 # Runtime builds that reject additional schema objects.
-                # Remove the separately versioned layer only from this private
-                # image, BEFORE hashing/signing it. The live store stays guarded.
+                # Remove the separately versioned layers only from this private
+                # image, BEFORE hashing/signing it. The live store keeps them.
                 from .history_guards import remove_history_guards
+                from .timeline_catalog import remove_revision_page_index
                 target.execute("BEGIN IMMEDIATE")
                 remove_history_guards(target)
+                remove_revision_page_index(target)
                 target.commit()
             finally:
                 target.close()

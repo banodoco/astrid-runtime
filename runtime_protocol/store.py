@@ -1004,6 +1004,8 @@ class RealmStore:
                 )
                 from .history_guards import install_history_guards
                 install_history_guards(store.conn)
+                from .timeline_catalog import install_revision_page_index
+                install_revision_page_index(store.conn)
             store.admission_report = store.integrity_report()
             if not store.admission_report.get("ok"):
                 raise RealmAdmissionError("fresh realm failed canonical admission", details=store.admission_report)
@@ -1176,6 +1178,34 @@ class RealmStore:
                     "realm failed startup admission: history_guards",
                     details={"issues": ["history_guards"], "checks": {"history_guards": {"ok": False, "reason": str(exc)}},
                              "recovery_action": HISTORY_GUARD_RECOVERY, "next_action": HISTORY_GUARD_RECOVERY},
+                ) from exc
+            from .timeline_catalog import (
+                REVISION_PAGE_INDEX_RECOVERY, RevisionPageIndexManifestError,
+                install_revision_page_index, revision_page_index_manifest,
+            )
+            try:
+                # The same two owner fences and writer transaction as the guard
+                # layer: the detached doctor already accepted the base schema,
+                # and this additive index only changes how a page is read.
+                if acquire_owner:
+                    with self._transaction():
+                        install_revision_page_index(self.conn)
+                        index_layer = revision_page_index_manifest(self.conn)
+                    self.admission_report["checks"]["revision_page_index"] = {"ok": True, **index_layer}
+                elif revision_page_index_manifest(self.conn)["version"] != 1:
+                    raise RealmAdmissionError(
+                        "revision page index layer 1 requires owning admission",
+                        details={"issues": ["revision_page_index"],
+                                 "checks": {"revision_page_index": {"ok": False, "reason": "owner_required"}},
+                                 "recovery_action": "Open the realm with Runtime ownership to install revision page index layer 1.",
+                                 "next_action": "Open the realm with Runtime ownership to install revision page index layer 1."},
+                    )
+            except RevisionPageIndexManifestError as exc:
+                raise RealmAdmissionError(
+                    "realm failed startup admission: revision_page_index",
+                    details={"issues": ["revision_page_index"],
+                             "checks": {"revision_page_index": {"ok": False, "reason": str(exc)}},
+                             "recovery_action": REVISION_PAGE_INDEX_RECOVERY, "next_action": REVISION_PAGE_INDEX_RECOVERY},
                 ) from exc
             if deferred:
                 # Keep the existing guard installation above under both owner
@@ -7284,18 +7314,26 @@ class RealmStore:
             and not unexpected_tables
         )
         guard_check = None
+        index_check = None
         if schema_ok:
             from .history_guards import HISTORY_GUARD_RECOVERY, HistoryGuardManifestError, history_guard_manifest
+            from .timeline_catalog import (
+                REVISION_PAGE_INDEX_RECOVERY, RevisionPageIndexManifestError, revision_page_index_manifest,
+            )
             from .v33_manifest import canonical_manifest
             try:
                 schema_ok = canonical_manifest(self.conn)["kind"] == "U33"
                 if schema_ok:
-                    # Missing layer is a supported historical or backup shape.
-                    # Offline doctor remains read-only; owned admission installs it.
+                    # Missing layers are a supported historical or backup shape.
+                    # Offline doctor remains read-only; owned admission installs them.
                     guard_check = {"ok": True, **history_guard_manifest(self.conn)}
+                    index_check = {"ok": True, **revision_page_index_manifest(self.conn)}
             except HistoryGuardManifestError as exc:
                 schema_ok = False
                 guard_check = {"ok": False, "version": 1, "reason": str(exc)}
+            except RevisionPageIndexManifestError as exc:
+                schema_ok = False
+                index_check = {"ok": False, "version": 1, "reason": str(exc)}
             except ValidationError:
                 schema_ok = False
         realm_identity = {"ok": False, "realm_id": None, "row_count": None, "reason": "realm_table_missing"}
@@ -7877,6 +7915,7 @@ class RealmStore:
         if fk: issues.append("foreign_keys")
         if not schema_ok: issues.append("schema")
         if guard_check is not None and not guard_check["ok"]: issues.append("history_guards")
+        if index_check is not None and not index_check["ok"]: issues.append("revision_page_index")
         if not identity_ok: issues.append("realm_identity")
         if missing or cas_read_errors: issues.append("reachable_cas")
         if corrupt: issues.append("corrupt_cas")
@@ -7889,6 +7928,8 @@ class RealmStore:
             recovery = "Repair the catalog and activation manifest, then restart the runtime."
         if guard_check is not None and not guard_check["ok"]:
             recovery = HISTORY_GUARD_RECOVERY
+        if index_check is not None and not index_check["ok"]:
+            recovery = REVISION_PAGE_INDEX_RECOVERY
         if cas_read_errors and not missing and not corrupt and issues == ["reachable_cas"]:
             recovery = "Resolve the CAS storage read timeout, then re-run doctor and restart Runtime."
         incomplete_only = history_incomplete and not issues
@@ -7926,6 +7967,7 @@ class RealmStore:
                     "unexpected_tables": unexpected_tables,
                 },
                 **({"history_guards": guard_check} if guard_check is not None else {}),
+                **({"revision_page_index": index_check} if index_check is not None else {}),
                 "realm_identity": realm_identity,
                 "reachable_cas": {"ok": cas_ok, "missing": missing, "corrupt": corrupt, "orphaned": sorted(orphaned),
                                   **({"errors": cas_read_errors} if cas_read_errors else {})},

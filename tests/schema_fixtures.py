@@ -15,5 +15,7 @@ def walk_back_to_v30(connection: sqlite3.Connection) -> None:
         "timeline_document_input_contents",
     ):
         connection.execute(f"DROP TABLE {table}")
+    # v33's revision page index layer is installed by U33 admission alone.
+    connection.execute("DROP INDEX IF EXISTS idx_parent_composition_revisions_page")
     connection.execute("UPDATE runtime_schema SET version=30 WHERE id=1")
 
