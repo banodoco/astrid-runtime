@@ -108,7 +108,12 @@ def canonical_manifest(connection: sqlite3.Connection, *, expected_realm_id: str
         if expected_realm_id is not None and realm_id != expected_realm_id:
             raise ValidationError("realm identity mismatch")
         # U33's pinned fingerprint describes its original tables and indexes.
-        # Ignore only the separately verified, complete history guard layer 1.
+        # Ignore only the separately verified, complete additive layers: the
+        # history guard layer 1 triggers and the revision page index layer 1.
+        # The index layer is a separately validated optional object of the
+        # canonical families, so it never perturbs a pinned fingerprint; an
+        # unknown index, or this name with any other definition, still fails
+        # the inventory below.
         from .history_guards import TIMELINE_HISTORY_TRIGGER_SQL
 
         ignored_guards = ()
@@ -125,7 +130,8 @@ def canonical_manifest(connection: sqlite3.Connection, *, expected_realm_id: str
                 tuple(TIMELINE_HISTORY_TRIGGER_SQL),
             ).fetchone() is not None:
                 raise ValidationError(f"unsupported canonical v{version} manifest")
-        objects = _objects(connection, ignored_guards=ignored_guards)
+        objects = _objects(connection, ignored_guards=ignored_guards,
+                           ignored_indexes=_additive_index_names(connection))
         data = {"format_id": _FORMAT, "version": version, "objects": objects}
         fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
         family = next((key for key, value in _FINGERPRINTS.items() if value == fingerprint), None)
@@ -137,11 +143,32 @@ def canonical_manifest(connection: sqlite3.Connection, *, expected_realm_id: str
         raise ValidationError("cannot inspect canonical SQLite manifest") from exc
 
 
-def _objects(connection: sqlite3.Connection, *, ignored_guards=()) -> dict:
+def _additive_index_names(connection: sqlite3.Connection) -> tuple:
+    """Names of the exactly verified additive revision page index layer.
+
+    The layer is additive and optional: it is never part of a pinned object
+    inventory, and only its exact, self-validated definition is ever ignored.
+    """
+    from .timeline_catalog import REVISION_PAGE_INDEX_SQL, revision_page_index_manifest
+
+    if revision_page_index_manifest(connection)["version"] != 1:
+        return ()
+    return tuple(REVISION_PAGE_INDEX_SQL)
+
+
+def _objects(connection: sqlite3.Connection, *, ignored_guards=(), ignored_indexes=()) -> dict:
+    """Describe every persistent schema object on the caller's connection.
+
+    ``ignored_guards`` and ``ignored_indexes`` name only objects of an
+    additive layer the caller has already verified exactly; anything else in
+    the realm still changes the fingerprint or refuses the inventory.
+    """
     objects = {}
     rows = connection.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name").fetchall()
     for kind, name, owner, sql in rows:
         if kind == "trigger" and name in ignored_guards:
+            continue
+        if kind == "index" and name in ignored_indexes:
             continue
         if name in {"sqlite_sequence", "sqlite_stat1", "sqlite_stat2", "sqlite_stat3", "sqlite_stat4"} and kind == "table":
             continue
@@ -181,7 +208,10 @@ def legacy_manifest(connection: sqlite3.Connection, *, expected_realm_id: str | 
     from .v33_legacy_manifests import BASES, COMPONENTS
 
     try:
-        objects = _objects(connection)
+        # The additive layers are separately validated objects, not part of any
+        # approved v23 extractor definition; every other object is still
+        # compared exactly against the pinned combinations below.
+        objects = _objects(connection, ignored_indexes=_additive_index_names(connection))
         rows = connection.execute("SELECT version FROM schema_migrations").fetchall()
         if not rows or any(type(row[0]) is not int for row in rows) or max(row[0] for row in rows) != 23:
             raise ValidationError("invalid legacy migration identity")

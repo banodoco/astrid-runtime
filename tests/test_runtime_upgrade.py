@@ -415,10 +415,16 @@ R18_U33_FINGERPRINT = "6ed4d1f145aa5fd8d9691b8b7d072f4e176ad857d4dda586f72b4a64c
 def _unpinned_canonical_digest(connection):
     """canonical_manifest's digest of an inventory it refuses to classify."""
     from runtime_protocol.history_guards import TIMELINE_HISTORY_TRIGGER_SQL, history_guard_manifest
+    from runtime_protocol.timeline_catalog import REVISION_PAGE_INDEX_SQL, revision_page_index_manifest
     from runtime_protocol.v33_manifest import _FORMAT, _objects
 
-    ignored = tuple(TIMELINE_HISTORY_TRIGGER_SQL) if history_guard_manifest(connection)["version"] == 1 else ()
-    data = {"format_id": _FORMAT, "version": 33, "objects": _objects(connection, ignored_guards=ignored)}
+    # Exactly the additive layers canonical_manifest ignores: both are
+    # legitimate fresh-realm objects, so neither may perturb this digest.
+    guards = tuple(TIMELINE_HISTORY_TRIGGER_SQL) if history_guard_manifest(connection)["version"] == 1 else ()
+    indexes = tuple(REVISION_PAGE_INDEX_SQL) if revision_page_index_manifest(connection)["version"] == 1 else ()
+    data = {"format_id": _FORMAT, "version": 33, "objects": _objects(
+        connection, ignored_guards=guards, ignored_indexes=indexes,
+    )}
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
