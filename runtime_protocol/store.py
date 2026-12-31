@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 import unicodedata
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1435,8 +1435,36 @@ class RealmStore:
             with verification.boot_writes():
                 yield
 
+    def _counted_changes(self):
+        """Rows changed on the live handle, net of the credited TEMP replay writes.
+
+        The commit store's version fence samples this same quantity.
+        """
+        connection = self.conn
+        owner, credited = getattr(self, "_session_replay_changes", (None, 0))
+        return connection.total_changes - (credited if owner is connection else 0)
+
+    def _attribute_changes(self, connection, before, after):
+        """Record that every change in ``(before, after]`` was one known committed write."""
+        if after > before:
+            ledger = self.__dict__.get("_attributed_changes")
+            if ledger is None:
+                ledger = self.__dict__["_attributed_changes"] = deque(maxlen=_ATTRIBUTED_CHANGES)
+            ledger.append((id(connection), before, after))
+
+    def attributed_changes(self):
+        """The recent attributed committed writes, oldest first (call under the mutex)."""
+        return tuple(self.__dict__.get("_attributed_changes", ()))
+
     @contextmanager
-    def _transaction(self):
+    def _transaction(self, *, attributed=False):
+        """One write transaction; ``attributed`` names it as a whole, known mutation.
+
+        An attributed commit is recorded so a reader whose version fence saw
+        exactly that movement can ask whether it touched anything the reader
+        used. Nested transactions and failed or rolled-back ones record nothing,
+        so their changes stay unaccounted and the fence stays conservative.
+        """
         if not getattr(self, "_history_boot_writes", False):
             self.assert_history_write_admitted()
         # Service decorators and a few domain operations compose transactions
@@ -1466,15 +1494,19 @@ class RealmStore:
                 raise
             return
         self.conn.execute("BEGIN IMMEDIATE")
+        connection = self.conn
+        changes_before = self._counted_changes() if attributed else None
         self._idempotency_prune_pending = {}
         self._executor_seen_pending = {}
         try:
             yield
-            self.conn.commit()
+            connection.commit()
         except BaseException:
-            self.conn.rollback()
+            connection.rollback()
             raise
         else:
+            if attributed:
+                self._attribute_changes(connection, changes_before, self._counted_changes())
             self._executor_seen.update(self._executor_seen_pending)
             if self._idempotency_prune_pending:
                 self._idempotency_prune_clocks.update(self._idempotency_prune_pending)
@@ -8471,12 +8503,103 @@ class _SnapshotObjectIdentities(dict):
         return super().get(key, default)
 
 
+_ATTRIBUTED_CHANGES = 64
+_READ_PROOF_STATEMENTS = 4096
+_READ_PROOF_ROWS = 100_000
+_READ_PROOF_BYTES = 16 * 1024 * 1024
+
+
+def _statement_proof(execute, statements):
+    """Digest each statement's complete result within a bounded work budget.
+
+    Returns ``(schema_version, {statement: digest})`` or None when the work
+    would exceed the budget. The same function runs on the pinned snapshot and
+    on the live connection, so equal values prove equal inputs.
+    """
+    rows_left, bytes_left = _READ_PROOF_ROWS, _READ_PROOF_BYTES
+    digests = {}
+    try:
+        schema = tuple(execute("PRAGMA schema_version").fetchone())
+        for key in statements:
+            rows = [tuple(row) for row in execute(key[0], key[1]).fetchall()]
+            rows_left -= len(rows)
+            encoded = repr(rows).encode("utf-8", "surrogatepass")
+            bytes_left -= len(encoded)
+            if rows_left < 0 or bytes_left < 0:
+                return None
+            digests[key] = hashlib.sha256(encoded).digest()
+    except sqlite3.Error:
+        return None
+    return schema, digests
+
+
 class _ReadSnapshotConnection(sqlite3.Connection):
     """Observe continuity of a query-only transaction for exact prefix reads."""
 
     _watching_history_prefix = False
     _history_prefix_unchanged = False
     _custom_authorizer = False
+    # Distinct (sql, parameters) statements this snapshot executed, in first-use
+    # order; None until a caller opts in with record_reads(). A statement that
+    # cannot be replayed exactly poisons the record (see read_proof).
+    _recorded_reads = None
+    _reads_complete = True
+
+    def record_reads(self, limit=_READ_PROOF_STATEMENTS):
+        """Start keeping the exact statements run on this snapshot."""
+        self._recorded_reads = {}
+        self._read_limit = limit
+        self._read_key_bytes = 0
+        self._reads_complete = True
+
+    def _record_read(self, sql, parameters):
+        reads = self._recorded_reads
+        if reads is None or not self._reads_complete:
+            return
+        if not isinstance(sql, str) or not isinstance(parameters, (tuple, list)):
+            self._reads_complete = False
+            return
+        key = (sql, tuple(parameters))
+        try:
+            known = key in reads
+        except TypeError:
+            self._reads_complete = False
+            return
+        if not known:
+            self._read_key_bytes += len(sql) + sum(len(value) if isinstance(value, (str, bytes)) else 8
+                                                   for value in key[1])
+            if len(reads) >= self._read_limit or self._read_key_bytes > _READ_PROOF_BYTES:
+                self._reads_complete = False
+                return
+            reads[key] = None
+
+    def execute(self, sql, parameters=()):
+        self._record_read(sql, parameters)
+        return super().execute(sql, parameters)
+
+    def executemany(self, sql, parameters):
+        self._reads_complete = False
+        return super().executemany(sql, parameters)
+
+    def executescript(self, script):
+        self._reads_complete = False
+        return super().executescript(script)
+
+    def cursor(self, factory=None):
+        # A cursor created directly is not observed; its reads cannot be proven.
+        self._reads_complete = False
+        return super().cursor() if factory is None else super().cursor(factory)
+
+    def read_proof(self):
+        """Digest of every recorded statement's result in the pinned snapshot, or None.
+
+        A later caller replays the same statements on the live database; equal
+        digests mean those inputs did not change. None means the record is not
+        provably complete or exceeds the bounded proof budget.
+        """
+        if self._recorded_reads is None or not self._reads_complete or not self.in_transaction:
+            return None
+        return _statement_proof(super().execute, self._recorded_reads)
 
     def __setattr__(self, name, value):
         # A changed factory can affect a fetch and restore itself before the
