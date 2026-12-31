@@ -13,7 +13,6 @@ import threading
 import time
 import traceback
 import uuid
-from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -571,6 +570,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         if body.get("project_id") != project_id or body.get("timeline_id") != timeline_id:
             raise ConflictError("commit project/timeline identity does not match the route")
         key = self._commit_idempotency_key()
+        # An accepted commit schedules its own local previews through the
+        # installed clip host; a neutral Runtime installs none and schedules
+        # nothing. This neither runs a render nor holds a commit transaction.
+        self._install_clip_hosts()
         commit = getattr(self.runtime, "commit_timeline", None)
         if not callable(commit):
             from .timeline_commit_execution import (
@@ -915,6 +918,20 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         # remains 202 and its body is relayed without a route-added field.
         return self._send(202, result)
 
+    def _install_clip_hosts(self):
+        """Install the installed Astrid clip host under its explicit profile.
+
+        The door and the automatic preview scheduler then share one frozen
+        admission path. Neutral Runtime never imports Agent code, so it
+        advances no clip request and schedules no automatic preview.
+        """
+        daemon = getattr(self.server, "daemon_runtime", None)
+        if getattr(daemon, "authoring_profile", None) != "astrid":
+            return False
+        from .clip_hosts import install_astrid_clip_hosts
+        install_astrid_clip_hosts(self.runtime)
+        return True
+
     def _pack_management_route(self):
         """One pack-management v1 operation, dispatched to the selected installation.
 
@@ -940,61 +957,72 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             self._identity(scope)
         body = self._project_mutation_body()
         key = self._idempotency_key()
-        daemon = getattr(self.server, "daemon_runtime", None)
-        if getattr(daemon, "authoring_profile", None) != "astrid":
+        if not self._install_clip_hosts():
             raise CapabilityUnavailableError("clip rendering requires the installed Astrid host profile")
         # Like the selected authoring provider, this fixed import is confined
         # to the explicit Astrid profile. Neutral Runtime never imports Agent.
-        from astrid.sdk.invocation import invoke_host_clip_render
         from astrid.sdk.exceptions import AstridSDKError
 
-        runtime = self.runtime
-        with runtime.store._mutex, runtime.store._transaction():
-            runtime._assert_mutation_admitted()
-            snapshot, authority = runtime.store.freeze_clip_render_request(body)
-
-            def show(task_id):
-                return runtime._task_resource(runtime.task(task_id))
-
-            def listing(project, **kwargs):
-                page = runtime.list_project_tasks(project, **kwargs)
-                return page["items"], page.get("next_cursor")
-
-            client = SimpleNamespace(
-                tasks=SimpleNamespace(show=show, list=listing, list_managed_outputs=runtime.managed_outputs),
-                media=SimpleNamespace(read_bytes=lambda digest: runtime.object(digest)[1]),
+        stage_key = ("clip-lookup-" if lookup_only else "clip-render-") + hashlib.sha256(key.encode()).hexdigest()
+        try:
+            # Hand the original parsed body to the freeze so its closed
+            # selector check sees every field; never index or project it here.
+            result, receipt = self.runtime.advance_clip_render(
+                request=body, idempotency_key=stage_key, lookup_only=lookup_only,
             )
-            receipt = None
+        except AstridSDKError as exc:
+            raise ValidationError(str(exc)) from exc
+        return self._send(200, {"data": self._declare_clip_copy(result), "receipt": receipt})
 
-            def submit(capability, inputs, stage_key):
-                nonlocal receipt
-                if capability not in {"rendering.clip_check", "rendering.clip_copy"}:
-                    raise ValidationError("clip provider selected an unsupported capability")
-                registered = runtime.store.conn.execute(
-                    "SELECT definition_digest FROM capabilities WHERE id=?", (capability,),
-                ).fetchone()
-                if registered is None:
-                    raise CapabilityUnavailableError("clip renderer host is unavailable")
-                admitted = runtime.create_task({
-                    "project": authority["project_id"], "capability_id": capability,
-                    "capability_digest": registered["definition_digest"],
-                    "input_object_ids": authority["input_object_ids"],
-                    "idempotency_key": stage_key, "spec": {"inputs": inputs},
-                }, enforce_readiness=True)
-                receipt = runtime.committed_receipt("task.create", authority["project_id"], stage_key,
-                                                    project_id=authority["project_id"])
-                return runtime._task_resource(admitted)
+    def _declare_clip_copy(self, result):
+        """Declare the verified copy a clip step returned as an approved copy.
 
-            stage_key = ("clip-lookup-" if lookup_only else "clip-render-") + hashlib.sha256(key.encode()).hexdigest()
-            try:
-                result = invoke_host_clip_render(
-                    client, snapshot=snapshot, authority=authority, clip=body["clip"], submit=submit,
-                    idempotency_key=stage_key, lookup_only=lookup_only,
-                    **({"quality": body["quality"]} if "quality" in body else {}),
-                )
-            except AstridSDKError as exc:
-                raise ValidationError(str(exc)) from exc
-            return self._send(200, {"data": result, "receipt": receipt})
+        The host step returns the settled copy task, attempt, identity and its
+        verified outputs, but not the ``astrid.clip-copy.v1`` declaration. The
+        binding is built here from what Runtime itself holds for that task: its
+        frozen saved-revision authority, the identity it was admitted under and
+        the digest and media type of its verified ``clip_copy`` output. Nothing
+        comes from the request, so a copy never claims a revision, clip or bytes
+        it was not rendered and verified under. A copy that cannot be declared
+        is refused rather than returned undeclared.
+        """
+        copy = result.get("copy") if isinstance(result, dict) else None
+        if copy is None:
+            return result
+        sha = re.compile(r"sha256:[0-9a-f]{64}")
+        identity = copy.get("render_identity")
+        output = (copy.get("outputs") or {}).get("clip_copy")
+        digest = (output.get("digest") or output.get("object_id")) if isinstance(output, dict) else None
+        media_type = output.get("media_type") if isinstance(output, dict) else None
+        task_id, attempt_id = copy.get("task_id"), copy.get("attempt_id")
+        with self.runtime.store._mutex:
+            row = self.runtime.store.conn.execute(
+                "SELECT * FROM tasks WHERE id=?", (str(task_id),)).fetchone()
+            spec = self.runtime.store._spec(row) if row is not None else {}
+        inner = spec.get("spec") if isinstance(spec.get("spec"), dict) else {}
+        inputs = inner.get("inputs") if isinstance(inner.get("inputs"), dict) else {}
+        authority = inputs.get("timeline_authority") if isinstance(inputs.get("timeline_authority"), dict) else {}
+        timeline, revision, clip = authority.get("timeline_id"), authority.get("parent_revision_id"), inputs.get("clip")
+        if (row is None or row["capability"] != "rendering.clip_copy" or row["attempt_id"] != attempt_id
+                or not all(isinstance(value, str) and value for value in (timeline, revision, clip, attempt_id, task_id))
+                or clip != result.get("clip") or not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity)
+                or not isinstance(digest, str) or not sha.fullmatch(digest)
+                or not isinstance(media_type, str) or "/" not in media_type or not isinstance(copy.get("current"), bool)):
+            raise ConflictError("clip copy cannot be declared from its verified task, identity and bytes")
+        # A copy bound to another timeline is never this timeline's render; for
+        # this timeline the copy is current exactly when the identity the host
+        # checked for the saved revision is the one the copy was rendered under.
+        status = "reopened" if timeline != result.get("timeline_id") else ("current" if copy["current"] else "stale")
+        declared = {
+            "media_id": digest, "type": media_type.split("/", 1)[0], "media_type": media_type,
+            "managedCopy": {"digest": digest, "entry": "media/" + digest.removeprefix("sha256:")},
+            "copyBinding": {
+                "contract": "astrid.clip-copy.v1", "identity": identity, "timeline": timeline,
+                "revision": revision, "clip": clip, "copy": digest,
+                "task_id": task_id, "attempt_id": attempt_id,
+            },
+        }
+        return {**result, "copy": {**copy, "copy_status": status, "managed_copy": declared}}
 
     def _route(self):
         path = [unquote(x) for x in urlsplit(self.path).path.split("/") if x]

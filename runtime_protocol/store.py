@@ -18,6 +18,7 @@ import time
 import uuid
 import unicodedata
 from collections import defaultdict
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -933,6 +934,119 @@ def task_spec_for_request_hash(spec):
     if intent is not None:
         public[LEGACY_GENERATION_INTENT_STORAGE_KEY] = intent
     return public
+
+
+#: Automatic element previews admit their tasks under this key prefix.  It is
+#: the only evidence that distinguishes Runtime-scheduled preview work from a
+#: manual clip render, a lookup, or a film export, and it needs no schema.
+ELEMENT_PREVIEW_KEY_PREFIX = "element-preview:"
+ELEMENT_PREVIEW_QUALITY = "preview"
+CLIP_CHECK_CAPABILITY = "rendering.clip_check"
+CLIP_COPY_CAPABILITY = "rendering.clip_copy"
+#: The one capability each automatic preview stage may be admitted under.
+ELEMENT_PREVIEW_STAGE_CAPABILITIES = {
+    "check": CLIP_CHECK_CAPABILITY, "copy": CLIP_COPY_CAPABILITY,
+}
+ELEMENT_PREVIEW_STAGES = tuple(ELEMENT_PREVIEW_STAGE_CAPABILITIES)
+#: Runtime's own preview admission writes this frozen-spec marker; a caller's
+#: spec is nested under ``spec`` and can never reach it.
+ELEMENT_PREVIEW_SPEC_KEY = "element_preview"
+_ELEMENT_PREVIEW_KEY = re.compile(
+    "^" + re.escape(ELEMENT_PREVIEW_KEY_PREFIX) + "[0-9a-f]{64}:(" + "|".join(ELEMENT_PREVIEW_STAGES) + ")$")
+#: Only these states are superseded work still able to run.
+ELEMENT_PREVIEW_LIVE_STATES = ("queued", "running", "cancel_requested")
+#: A preview attempt still able to produce, or already holding, its result. Any
+#: other state is terminal for that admission key, which replays it forever.
+ELEMENT_PREVIEW_USABLE_STATES = ("queued", "running", "completed")
+
+
+def element_preview_clip_context(clip, config, registry):
+    """The timeline-level render context one element clip draws against.
+
+    Only what the renderer can read for this clip enters the identity: the
+    config without its clip list, the clip's own track and the registry assets
+    the clip names. An edit to another track or an unrelated media asset
+    therefore leaves this clip's identity, and its preview, unchanged.
+    """
+    context = {key: value for key, value in config.items() if key != "clips"}
+    tracks = context.get("tracks")
+    if isinstance(tracks, list):
+        context["tracks"] = [track for track in tracks
+                             if isinstance(track, Mapping) and track.get("id") == clip.get("track")]
+    named = set()
+    pending = [clip]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            named.add(value)
+        elif isinstance(value, Mapping):
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+    registry = dict(registry) if isinstance(registry, Mapping) else {}
+    assets = registry.get("assets")
+    if isinstance(assets, Mapping):
+        registry["assets"] = {key: value for key, value in assets.items() if key in named}
+    context["registry"] = registry
+    return context
+
+
+def element_preview_render_identity(*, timeline_id, clip, context, quality):
+    """Identity of one element preview: what the adapter draws, plus quality.
+
+    ``clip`` is the declaration the renderer draws and ``context`` is the
+    clip-scoped render context it draws against, so an edit elsewhere on the
+    timeline leaves this clip's identity — and its preview — unchanged, while a
+    different quality or timeline never collides with another: an identical
+    clip in two timelines is two previews.
+    """
+    return "sha256:" + hashlib.sha256(canonical_json({
+        "version": 2, "timeline": timeline_id, "clip": clip, "context": context,
+        "quality": quality,
+    }).encode("utf-8")).hexdigest()
+
+
+def element_preview_admission_key(render_identity, attempt=0):
+    """The admission key one render identity and attempt dedup to.
+
+    A cancelled or failed admission replays its terminal result forever under
+    its own key, so a retry of the same identity is a later ``attempt``: attempt
+    zero is the identity itself and every later one derives a distinct key.
+    """
+    head = render_identity.removeprefix("sha256:")
+    if attempt:
+        head = hashlib.sha256(f"{head}:{attempt}".encode("ascii")).hexdigest()
+    return ELEMENT_PREVIEW_KEY_PREFIX + head
+
+
+def element_preview_key_parts(admission_key):
+    """Split a preview stage key into its admission key and stage, or None.
+
+    Only the exact shape Runtime writes qualifies: the reserved prefix, one
+    sha256 render identity and a known stage.
+    """
+    if not isinstance(admission_key, str) or _ELEMENT_PREVIEW_KEY.match(admission_key) is None:
+        return None
+    head, _, stage = admission_key.rpartition(":")
+    return head, stage
+
+
+def element_preview_owned(capability, parts, spec):
+    """Whether a task is proven automatic preview work Runtime scheduled itself.
+
+    The stage key alone is caller-reachable through ordinary admission. Proof
+    needs the capability that stage runs under, the spec marker only Runtime's
+    preview port writes, and the clip and timeline the scheduler froze.
+    """
+    if parts is None or ELEMENT_PREVIEW_STAGE_CAPABILITIES.get(parts[1]) != capability:
+        return False
+    if not isinstance(spec, dict) or spec.get(ELEMENT_PREVIEW_SPEC_KEY) != {"stage": parts[1]}:
+        return False
+    inner = spec.get("spec") if isinstance(spec.get("spec"), dict) else {}
+    inputs = inner.get("inputs") if isinstance(inner.get("inputs"), dict) else {}
+    authority = inputs.get("timeline_authority") if isinstance(inputs.get("timeline_authority"), dict) else {}
+    return all(isinstance(value, str) and value.strip()
+               for value in (inputs.get("clip"), authority.get("timeline_id")))
 
 
 def execution_facts_match(required, verified):
@@ -4108,6 +4222,53 @@ class RealmStore:
                 raise NotFoundError("task not found")
             run = self.conn.execute("SELECT * FROM runs WHERE id=?", (row["run_id"],)).fetchone()
             return self._task_result(run, row)
+
+    def element_preview_admissions(self, project_id, *, timeline_id=None, clip=None,
+                                   quality=None, states=None, automatic=None):
+        """Element-preview-shaped admissions, read from durable admission evidence.
+
+        Each entry reports whether it is ``automatic``: proven preview work
+        Runtime scheduled itself, by its stage key, the capability that stage
+        runs under, and the frozen-spec marker only the preview port writes.
+        A caller can admit a task with a preview-shaped key, so only
+        ``automatic=True`` is a candidate for retirement or advancement. No
+        new schema is introduced.
+        """
+        rows = self.conn.execute(
+            "SELECT t.*, r.idempotency_key AS admission_key FROM tasks AS t "
+            "JOIN runs AS r ON r.id = t.run_id WHERE r.project_id=? ORDER BY t.created_at, t.id",
+            (project_id,),
+        ).fetchall()
+        found = []
+        for row in rows:
+            parts = element_preview_key_parts(row["admission_key"])
+            if parts is None:
+                continue
+            base, stage = parts
+            spec = self._spec(row)
+            inner = spec.get("spec") if isinstance(spec.get("spec"), dict) else {}
+            inputs = inner.get("inputs") if isinstance(inner.get("inputs"), dict) else {}
+            authority = inputs.get("timeline_authority") if isinstance(inputs.get("timeline_authority"), dict) else {}
+            entry = {
+                "task_id": row["id"], "run_id": row["run_id"], "status": row["status"],
+                "capability_id": row["capability"], "stage": stage, "admission_key": base,
+                "clip": inputs.get("clip"), "quality": inputs.get("quality") or "full",
+                "timeline_id": authority.get("timeline_id"), "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "automatic": element_preview_owned(row["capability"], parts, spec),
+            }
+            if automatic is not None and entry["automatic"] != automatic:
+                continue
+            if timeline_id is not None and entry["timeline_id"] != timeline_id:
+                continue
+            if clip is not None and entry["clip"] != clip:
+                continue
+            if quality is not None and entry["quality"] != quality:
+                continue
+            if states is not None and entry["status"] not in states:
+                continue
+            found.append(entry)
+        return found
 
     def _task_page(self, task_ids):
         """Load one task page with shared specs and latest task events in bulk."""

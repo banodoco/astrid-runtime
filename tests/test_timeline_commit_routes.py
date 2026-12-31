@@ -178,6 +178,29 @@ def test_commit_route_forwards_full_v2_envelope_and_reply_unchanged():
     assert kwargs["authorize"]()["actor"] == "publisher-1"
 
 
+def test_commit_route_dispatches_no_render_inside_the_request():
+    """The door commits and nothing else.
+
+    Automatic preview scheduling belongs to the service, after the coordinator
+    outcome; the request path must never drive a clip host or a render task.
+    """
+    touched = []
+
+    class RecordingRuntime:
+        def __getattr__(self, name):
+            touched.append(name)
+            raise AssertionError(f"the commit route reached runtime.{name}")
+
+        def commit_timeline(self, project_id, timeline_id, body, **kwargs):
+            touched.append("commit_timeline")
+            return {"data": {"status": "accepted"}, "receipt": {"receipt_id": "r-ea2g"}}
+
+    handler = make_handler(RecordingRuntime(), request_body())
+    handler._route()
+    assert handler.reply == (200, {"data": {"status": "accepted"}, "receipt": {"receipt_id": "r-ea2g"}})
+    assert touched == ["commit_timeline"]
+
+
 def test_commit_route_leaves_semantic_schema_validation_to_service():
     calls = []
 
