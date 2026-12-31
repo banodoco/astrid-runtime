@@ -148,6 +148,20 @@ def load_service_configuration(declaration, *, python, source_checkout):
     return ServiceConfiguration(specs, str(python), source)
 
 
+# One custody frame is its JSON payload; the newline delimiter is not counted.
+# Judge each frame alone: two coalesced frames may exceed it together.
+_DARWIN_FRAME_LIMIT = 65536
+_DARWIN_DETAIL = re.compile(r"Darwin foreground [A-Za-z ,.'-]{1,160}")
+
+
+class _DarwinRefusal(RuntimeError):
+    """A custody refusal with a fixed, redacted reason code."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
 class _DarwinHost:
     """One foreground attempt. Neither Popen.poll nor Popen.wait proves a reap.
 
@@ -163,18 +177,46 @@ class _DarwinHost:
         self.exit_code = self.handle = self.identity = None
         self.phase = "starting"
         self.task_scopes = set()
+        self.pending = bytearray()
+        self.log = None
 
     def retain(self):
         self.handle = process_binding.retain_child(self.process, reap_guard=self.guard)
         self.identity = self.handle.identity
 
-    def reject(self):
+    def diagnose(self, cause):
+        """Say why an exchange stopped, from fixed codes and counts alone.
+
+        Never echo peer bytes, paths or exception text: a free-form message is
+        included only if it is one of this module's own fixed refusals.
+        """
+        if isinstance(cause, _DarwinRefusal):
+            code = cause.code
+        elif isinstance(cause, TimeoutError):
+            code = "timeout"
+        elif isinstance(cause, OSError):
+            code = "io_error"
+        else:
+            code = "refused"
+        line = f"Darwin custody refused: reason={code} phase={self.phase} buffered={len(self.pending)}"
+        if isinstance(cause, RuntimeError) and _DARWIN_DETAIL.fullmatch(str(cause)):
+            line += f' detail="{cause}"'
+        if self.log is not None:
+            try:
+                self.log.write(line + "\n")
+            except ValueError:
+                pass  # The attempt's log is already closed on a late shutdown retry.
+        return line
+
+    def reject(self, cause=None):
         """Withdraw a failed exchange, never convert its exit into settlement.
 
         A cooperating launch must abort on disconnect, including before bind.
         Only the original guarded waiter can collect its voluntary exit. Leave
         a live or unprovable child attached to the failed item on every retry.
         """
+        if cause is not None:
+            self.diagnose(cause)
         self.phase = "failed"
         self.channel.close()
         if self.exit_code is None:
@@ -223,15 +265,14 @@ class _DarwinHost:
             time.sleep(min(remaining, 0.02))
         return code
 
-    def bind(self, supervisor, item, attempt, channel):
-        self.supervisor, self.item, self.channel = supervisor, item, channel
+    def bind(self, supervisor, item, attempt, channel, log=None):
+        self.supervisor, self.item, self.channel, self.log = supervisor, item, channel, log
         self.support, self.instance, self.attempt = supervisor.support, supervisor.runtime_instance_id, attempt
-        self.pending = bytearray()
         self.registration = self.lock_id = self.nonce = None
         self.admissions, self.waits = {}, {}
         self.retain()
         self.check_owner()
-        self.coverage({self.pid})
+        self.census({self.pid})
 
     def check_owner(self):
         if (self.item.darwin_host is not self or self.item.process is not self.process
@@ -273,6 +314,14 @@ class _DarwinHost:
                     raise RuntimeError("Darwin foreground leader changed")
             elif self.admissions[pid] != [row[k] for k in ("pid", "parent_pid", "start_sec", "start_usec")]:
                 raise RuntimeError("Darwin foreground member changed")
+
+    def census(self, expected):
+        try:
+            self.coverage(expected)
+        except _DarwinRefusal:
+            raise
+        except RuntimeError as exc:
+            raise _DarwinRefusal("census", str(exc)) from exc
 
     def locked_registration(self, *, removed=False):
         """Called only under generic-host.lock. Never wait for the peer here."""
@@ -316,28 +365,47 @@ class _DarwinHost:
                 raise RuntimeError("Darwin foreground registration or lock changed")
             self.check_owner()
             if final:
-                self.coverage(set())
+                self.census(set())
 
     def send(self, command):
         self.channel.sendall(json.dumps(command, separators=(",", ":")).encode() + b"\n")
 
+    def _frame(self):
+        """Consume exactly one complete frame, or None while one is partial.
+
+        The cap judges each frame alone, so a leftover frame in the buffer is
+        never counted with the next, and a partial frame cannot grow past it.
+        """
+        end = self.pending.find(b"\n")
+        if (len(self.pending) if end < 0 else end) > _DARWIN_FRAME_LIMIT:
+            raise _DarwinRefusal("oversize", "Darwin foreground frame is oversized")
+        if end < 0:
+            return None
+        line = bytes(self.pending[:end])
+        del self.pending[:end + 1]
+        try:
+            return json.loads(line)
+        except ValueError as exc:
+            raise _DarwinRefusal("malformed_json", "Darwin foreground frame is not JSON") from exc
+
     def receive(self, deadline):
-        while b"\n" not in self.pending:
+        while (message := self._frame()) is None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Darwin foreground exchange timed out")
             self.channel.settimeout(remaining)
             block = self.channel.recv(4096)
-            if not block or len(self.pending) + len(block) > 65536:
-                raise RuntimeError("Darwin foreground exchange lost or oversized")
+            if not block:
+                raise _DarwinRefusal("partial_eof" if self.pending else "eof",
+                    "Darwin foreground exchange closed mid-frame" if self.pending
+                    else "Darwin foreground exchange closed")
             self.pending.extend(block)
-        line, _, self.pending = self.pending.partition(b"\n")
-        return json.loads(line)
+        return message
 
     def event(self, message):
         self.check_owner()
         if not isinstance(message, list) or len(message) != 3 or message[1] != self.attempt:
-            raise RuntimeError("Darwin foreground attempt changed")
+            raise _DarwinRefusal("attempt_changed", "Darwin foreground attempt changed")
         kind, _, value = message
         if kind == "bind" and self.phase == "starting" and isinstance(value, str):
             self.check_registration(initial=value)
@@ -346,18 +414,18 @@ class _DarwinHost:
             if (not isinstance(value, list) or len(value) != 4 or any(type(v) is not int for v in value)
                     or value[0] <= 1 or value[0] == self.pid or value[0] in self.admissions
                     or value[1] != self.pid):
-                raise RuntimeError("Darwin foreground admission is not an original child")
+                raise _DarwinRefusal("admission", "Darwin foreground admission is not an original child")
             self.admissions[value[0]] = value
             if kind == "admit_scope":
                 self.task_scopes.add(value[0])
         elif kind == "wait" and self.phase in ("running", "freezing", "draining"):
             if (not isinstance(value, list) or len(value) != 5 or any(type(v) is not int for v in value)
                     or value[0] in self.waits or self.admissions.get(value[0]) != value[:4]):
-                raise RuntimeError("Darwin foreground wait missing or repeated")
+                raise _DarwinRefusal("wait_refused", "Darwin foreground wait missing or repeated")
             self.waits[value[0]] = value
         else:
-            raise RuntimeError("Darwin foreground exchange out of order")
-        self.coverage({self.pid} | (self.admissions.keys() - self.waits.keys()))
+            raise _DarwinRefusal("out_of_order", "Darwin foreground exchange out of order")
+        self.census({self.pid} | (self.admissions.keys() - self.waits.keys()))
         self.check_owner()
         self.send(["ack", self.attempt, kind])
 
@@ -434,11 +502,11 @@ class _DarwinHost:
                 # it can remove its registration or report completion.
                 self.ack_seal = reply == [*sealed, "ack"]
                 if not self.ack_seal and reply != sealed:
-                    raise RuntimeError("Darwin foreground admission was not sealed")
+                    raise _DarwinRefusal("wrong_reply", "Darwin foreground admission was not sealed")
                 self.phase = "sealed"
             if self.phase == "sealed":
                 self.check_registration()
-                self.coverage({self.pid} | (self.admissions.keys() - self.waits.keys()))
+                self.census({self.pid} | (self.admissions.keys() - self.waits.keys()))
                 self.phase = "draining"
                 self.process.stdin.close()
                 if self.ack_seal:
@@ -451,12 +519,12 @@ class _DarwinHost:
                 if (not isinstance(message, list) or len(message) != 5 or type(message[-1]) is not bool
                         or message[:4] != ["settled", self.attempt, self.nonce, self.registration[2]]
                         or self.admissions.keys() != self.waits.keys()):
-                    raise RuntimeError("Darwin foreground result is stale or lacks waits")
+                    raise _DarwinRefusal("wrong_reply", "Darwin foreground result is stale or lacks waits")
                 self.removed = message[-1]
                 self.phase = "settled"
             if self.phase == "settled":
                 self.check_registration(removed=self.removed)
-                self.coverage({self.pid})
+                self.census({self.pid})
                 self.phase = "waiting"
                 self.send(["exit", self.attempt, self.nonce])
             if self.phase == "waiting":
@@ -1152,9 +1220,12 @@ class ServiceSupervisor:
             raise RuntimeError("Darwin foreground host has no original owner")
         try:
             owner.drain(self.grace)
-        except (TimeoutError, BlockingIOError):
+        except (TimeoutError, BlockingIOError) as exc:
+            owner.diagnose(exc)
             raise
-        except BaseException:
+        except BaseException as exc:
+            # Say why before the sweep, which can itself fail or take a while.
+            owner.diagnose(exc)
             try:
                 self._cover_darwin_descendants(owner)
             finally:
@@ -1232,9 +1303,9 @@ class ServiceSupervisor:
                     owner = _DarwinHost(process)
                     self._update(item, darwin_host=owner)
                     try:
-                        owner.bind(self, item, launch_id, sender)
-                    except BaseException:
-                        owner.reject()
+                        owner.bind(self, item, launch_id, sender, log)
+                    except BaseException as exc:
+                        owner.reject(exc)
                         raise
                 if linux_host:
                     # Record the spawn before the launch acknowledgement, so an
@@ -1260,8 +1331,8 @@ class ServiceSupervisor:
                             if self._stop.is_set() and message[:1] in (["admit"], ["admit_scope"]):
                                 raise RuntimeError("Darwin foreground admission is closed")
                             owner.event(message)
-                    except BaseException:
-                        owner.reject()
+                    except BaseException as exc:
+                        owner.reject(exc)
                         raise
                 with owner.guard if darwin_host else nullcontext():
                     if platform.tree_exited(process):
