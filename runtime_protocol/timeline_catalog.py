@@ -1,12 +1,120 @@
-"""Existing timeline catalog projection and receipt-backed visibility proof."""
+"""Existing timeline catalog projection and receipt-backed visibility proof.
+
+Revision page index layer 1 (below) is a separately versioned, optional
+additive index for bounded history paging. It is never part of the pinned
+canonical U33 schema: only the exact definition here may be admitted, and an
+absent layer stays a supported shape. Installation/removal is schema-only
+under a caller-owned transaction and never rewrites accepted history.
+"""
 from __future__ import annotations
 
 import hashlib
 import json
 
-from .errors import NotFoundError
+from .errors import NotFoundError, ValidationError
 from .idempotency import EXPIRED
 from .util import canonical_json
+
+REVISION_PAGE_INDEX_LAYER_VERSION = 1
+REVISION_PAGE_INDEX_FINGERPRINT = "7263b11a9f11873a9b8c07a1f29f740634452cf2d1548d8ff5549044fcd6bd42"
+REVISION_PAGE_INDEX_RECOVERY = (
+    "Revision page index layer 1 is incomplete or altered. Stop Runtime and restore "
+    "from a verified backup; do not recreate or repair the index by hand."
+)
+REVISION_PAGE_INDEX_NAME = "idx_parent_composition_revisions_page"
+
+# Exactly one covering index for the immutable parent revision history: the
+# keyset is (project_id, timeline_id, created_at DESC, id DESC) and
+# content_digest is carried so a page never materializes payload_json or
+# commit_manifest_json.
+REVISION_PAGE_INDEX_SQL = {
+    REVISION_PAGE_INDEX_NAME: (
+        "CREATE INDEX idx_parent_composition_revisions_page ON parent_composition_revisions"
+        "(project_id, timeline_id, created_at DESC, id DESC, content_digest)"
+    ),
+}
+
+
+class RevisionPageIndexManifestError(ValidationError):
+    """The additive revision page index layer is neither absent nor exact."""
+
+
+def revision_page_index_manifest(connection):
+    """Classify the exact persistent layer; no history data is read."""
+    from .v33_manifest import _tokens
+
+    names = tuple(REVISION_PAGE_INDEX_SQL)
+    rows = connection.execute(
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_master "
+        "WHERE type='index' AND name IN (" + ", ".join("?" for _ in names) + ") "
+        "ORDER BY name", names,
+    ).fetchall()
+    if not rows:
+        return {"version": 0, "state": "absent", "fingerprint": None}
+    actual = {}
+    for kind, name, owner, sql in rows:
+        expected = REVISION_PAGE_INDEX_SQL.get(name)
+        if (kind != "index" or owner != "parent_composition_revisions" or expected is None
+                or not isinstance(sql, str) or _tokens(sql) != _tokens(expected)):
+            raise RevisionPageIndexManifestError(
+                "revision page index layer 1 contains an altered or unexpected object: " + name)
+        actual[name] = _tokens(sql)
+    if set(actual) != set(names):
+        raise RevisionPageIndexManifestError(
+            "revision page index layer 1 is incomplete; missing: " + ", ".join(sorted(set(names) - set(actual))))
+    fingerprint = hashlib.sha256(json.dumps(
+        {"version": REVISION_PAGE_INDEX_LAYER_VERSION, "indexes": actual},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode()).hexdigest()
+    if fingerprint != REVISION_PAGE_INDEX_FINGERPRINT:
+        raise RevisionPageIndexManifestError(
+            "revision page index layer 1 fingerprint does not match its pinned manifest")
+    return {"version": REVISION_PAGE_INDEX_LAYER_VERSION, "state": "installed", "fingerprint": fingerprint}
+
+
+def _require_u33(connection):
+    from .v33_manifest import canonical_manifest
+
+    if not connection.in_transaction:
+        raise ValidationError("revision page index layer changes require a caller-owned transaction")
+    identity = canonical_manifest(connection)
+    if identity["kind"] != "U33":
+        raise ValidationError("revision page index layer 1 requires exact canonical U33")
+    return identity
+
+
+def install_revision_page_index(connection):
+    """Install layer 1 only on exact U33, idempotently, before owner admission."""
+    from .v33_manifest import canonical_manifest
+
+    before = _require_u33(connection)
+    if revision_page_index_manifest(connection)["version"] == REVISION_PAGE_INDEX_LAYER_VERSION:
+        return False
+    for statement in REVISION_PAGE_INDEX_SQL.values():
+        connection.execute(statement)
+    if (canonical_manifest(connection) != before
+            or revision_page_index_manifest(connection)["version"] != REVISION_PAGE_INDEX_LAYER_VERSION):
+        raise RevisionPageIndexManifestError("revision page index layer 1 installation did not verify")
+    return True
+
+
+def remove_revision_page_index(connection):
+    """Remove only a verified layer 1 from exact U33, inside one transaction.
+
+    Used on a private, not-yet-authenticated backup image and on explicit
+    stopped-realm rollback for previous Runtime compatibility. No signed or
+    live backup is rewritten.
+    """
+    from .v33_manifest import canonical_manifest
+
+    before = _require_u33(connection)
+    if revision_page_index_manifest(connection)["version"] == 0:
+        return False
+    for name in REVISION_PAGE_INDEX_SQL:
+        connection.execute(f"DROP INDEX main.{name}")
+    if canonical_manifest(connection) != before or revision_page_index_manifest(connection)["version"] != 0:
+        raise RevisionPageIndexManifestError("revision page index layer 1 removal did not verify")
+    return True
 
 
 def timeline_resource(connection, timeline_id):
