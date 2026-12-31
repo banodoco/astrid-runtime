@@ -17,5 +17,7 @@ def walk_back_to_v30(connection: sqlite3.Connection) -> None:
         connection.execute(f"DROP TABLE {table}")
     # v33 adds the document-owner relation; every pre-v33 layout predates it.
     connection.execute("DROP TABLE project_document_owners")
+    # v33 also adds its own revision page index layer, installed by U33 admission alone.
+    connection.execute("DROP INDEX IF EXISTS idx_parent_composition_revisions_page")
     connection.execute("UPDATE runtime_schema SET version=30 WHERE id=1")
 

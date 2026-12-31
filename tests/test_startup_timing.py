@@ -167,7 +167,8 @@ def test_doctor_and_daemon_receipts_name_their_stages(tmp_path):
     receipt = _receipt(err, "runtime.startup.timing ")
     assert receipt["event"] == "startup_timing" and receipt["outcome"] == "ready"
     assert inspection | {"startup_identity", "process_control", "provider_load", "service_open", "realm_admission",
-                         "open_connection", "history_guards", "admission_state", "realm_session", "startup_recovery",
+                         "open_connection", "history_guards", "revision_page_index", "admission_state",
+                         "realm_session", "startup_recovery",
                          "credentials", "http_bind", "catalog_register", "discovery_publish", "http_serve",
                          } <= set(receipt["timings_ms"])
     assert sum(receipt["exclusive_timings_ms"].values()) == receipt["wall_ms"]

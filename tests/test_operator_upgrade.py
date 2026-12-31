@@ -69,9 +69,11 @@ def _fixture(tmp_path, *, live=True, runtime_checkout=None, version=25):
     realm_root = paths.realms_dir / "realm-1"
     RealmStore.initialize(realm_root, realm_id="realm-1").close()
     if version < 33:
-        # Every historical target predates the v33 document-owner relation.
+        # Every historical target predates the v33 document-owner relation and
+        # the U33-only revision page index layer.
         with sqlite3.connect(realm_root / "realm.sqlite3") as connection:
             connection.execute("DROP TABLE project_document_owners")
+            connection.execute("DROP INDEX IF EXISTS idx_parent_composition_revisions_page")
     if version < 32:
         from test_runtime_upgrade import _remove_timeline_commit_schema
         with sqlite3.connect(realm_root / "realm.sqlite3") as connection:
