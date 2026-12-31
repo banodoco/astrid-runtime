@@ -360,3 +360,67 @@ def test_supervisor_timeout_is_reported_and_stays_resumable(wire):
     with pytest.raises(TimeoutError):
         services.ServiceSupervisor._drain_darwin(supervisor, item)
     assert owner.phase == "running" and "reason=timeout" in owner.log.lines[0]
+
+
+@pytest.mark.parametrize("junk", [b"null", b"0", b'"text"', b"{}", b"true"])
+def test_a_complete_non_message_frame_is_refused_and_never_skipped(wire, junk):
+    owner, agent, _ = wire
+    valid = json.dumps(["ack", owner.attempt, "bind"]).encode()
+    # `null` is a complete frame, not "no frame yet": the valid one behind it is never reached.
+    _feed(agent, junk + b"\n" + valid + b"\n")
+    with pytest.raises(services._DarwinRefusal) as caught:
+        owner.receive(_soon())
+    assert caught.value.code == "invalid_frame"
+    assert owner.receive(_soon()) == json.loads(valid)  # still its own frame, for a caller that kept going
+    _nothing_sent(agent)
+
+
+def test_drain_rejects_a_null_frame_before_a_valid_seal_and_acks_nothing(wire, monkeypatch):
+    owner, agent, _ = wire
+    monkeypatch.setattr(services.uuid, "uuid4", lambda: SimpleNamespace(hex="n" * 32))
+    owner.exit_code = None
+    owner.registration = (1, 2, "d" * 64)
+    owner.check_registration = lambda **kwargs: None
+    sealed = ["sealed", owner.attempt, "n" * 32, "ack"]
+    agent.sendall(b"null\n" + json.dumps(sealed).encode() + b"\n")
+    with pytest.raises(services._DarwinRefusal) as caught:
+        owner.drain(2)
+    assert caught.value.code == "invalid_frame"
+    # Only the freeze went out: no ack of the seal, no exit, and the host never advanced.
+    assert agent.recv(4096) == (json.dumps(["freeze", owner.attempt, "n" * 32, "d" * 64],
+                                           separators=(",", ":")).encode() + b"\n")
+    _nothing_sent(agent)
+    assert owner.phase == "freezing"
+
+
+class _BrokenLog:
+    def __init__(self, error):
+        self.error = error
+
+    def write(self, text):
+        raise self.error
+
+
+@pytest.mark.parametrize("error", [ValueError("write to closed log"), OSError(28, "No space left"),
+                                   RuntimeError("sink exploded")])
+def test_a_failing_log_sink_cannot_prevent_rejection_or_cleanup(wire, error):
+    owner, _, _ = wire
+    owner.log = _BrokenLog(error)
+    owner.reject(services._DarwinRefusal("oversize", "Darwin foreground frame is oversized"))
+    assert owner.phase == "failed"
+
+    owner, _, _ = wire
+    cause = services._DarwinRefusal("eof", "Darwin foreground exchange closed")
+    owner.phase, owner.log = "running", _BrokenLog(error)
+    owner.drain = lambda grace: (_ for _ in ()).throw(cause)
+    calls = []
+    owner.reject = lambda *a: calls.append("reject")
+    item = SimpleNamespace(darwin_host=owner, spec=SimpleNamespace(name="pack-host"))
+    supervisor = SimpleNamespace(grace=0.01, _cover_darwin_descendants=lambda o: calls.append("cover"),
+                                 _remove_ready=lambda spec: calls.append("ready"),
+                                 _update=lambda *a, **k: calls.append("update"))
+    with pytest.raises(services._DarwinRefusal) as caught:
+        services.ServiceSupervisor._drain_darwin(supervisor, item)
+    # The original refusal propagates, the sweep and rejection ran, and the host was never replaced.
+    assert caught.value is cause
+    assert calls == ["cover", "reject", "ready"]

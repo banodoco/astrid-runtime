@@ -151,6 +151,8 @@ def load_service_configuration(declaration, *, python, source_checkout):
 # One custody frame is its JSON payload; the newline delimiter is not counted.
 # Judge each frame alone: two coalesced frames may exceed it together.
 _DARWIN_FRAME_LIMIT = 65536
+# A frame still waiting for its newline. Never None: `null` is a complete (invalid) frame.
+_INCOMPLETE = object()
 _DARWIN_DETAIL = re.compile(r"Darwin foreground [A-Za-z ,.'-]{1,160}")
 
 
@@ -204,8 +206,9 @@ class _DarwinHost:
         if self.log is not None:
             try:
                 self.log.write(line + "\n")
-            except ValueError:
-                pass  # The attempt's log is already closed on a late shutdown retry.
+            except Exception:
+                # A closed, full or failing log sink must never stop the rejection and cleanup that follow.
+                pass
         return line
 
     def reject(self, cause=None):
@@ -371,7 +374,10 @@ class _DarwinHost:
         self.channel.sendall(json.dumps(command, separators=(",", ":")).encode() + b"\n")
 
     def _frame(self):
-        """Consume exactly one complete frame, or None while one is partial.
+        """Consume exactly one complete frame, or ``_INCOMPLETE`` while one is partial.
+
+        Every protocol frame is a JSON array, so any other complete frame (``null``
+        included) is refused at once and can never be skipped to reach a later one.
 
         The cap judges each frame alone, so a leftover frame in the buffer is
         never counted with the next, and a partial frame cannot grow past it.
@@ -380,16 +386,19 @@ class _DarwinHost:
         if (len(self.pending) if end < 0 else end) > _DARWIN_FRAME_LIMIT:
             raise _DarwinRefusal("oversize", "Darwin foreground frame is oversized")
         if end < 0:
-            return None
+            return _INCOMPLETE
         line = bytes(self.pending[:end])
         del self.pending[:end + 1]
         try:
-            return json.loads(line)
+            frame = json.loads(line)
         except ValueError as exc:
             raise _DarwinRefusal("malformed_json", "Darwin foreground frame is not JSON") from exc
+        if not isinstance(frame, list):
+            raise _DarwinRefusal("invalid_frame", "Darwin foreground frame is not a message")
+        return frame
 
     def receive(self, deadline):
-        while (message := self._frame()) is None:
+        while (message := self._frame()) is _INCOMPLETE:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Darwin foreground exchange timed out")
