@@ -8507,30 +8507,71 @@ _ATTRIBUTED_CHANGES = 64
 _READ_PROOF_STATEMENTS = 4096
 _READ_PROOF_ROWS = 100_000
 _READ_PROOF_BYTES = 16 * 1024 * 1024
+_PLAIN_SELECT = re.compile(r"\s*SELECT[\s(*]", re.IGNORECASE)
 
 
-def _statement_proof(execute, statements):
-    """Digest each statement's complete result within a bounded work budget.
+def _row_bytes(row):
+    """Cheap upper-ish measure of one row, taken before anything is copied or hashed."""
+    return sum(len(value) if isinstance(value, (str, bytes)) else 8 for value in row)
 
-    Returns ``(schema_version, {statement: digest})`` or None when the work
-    would exceed the budget. The same function runs on the pinned snapshot and
-    on the live connection, so equal values prove equal inputs.
+
+def _statement_proof(execute, statements, expected=None):
+    """Digest each read-only statement's result within a bounded work budget.
+
+    Returns ``(schema_version, {statement: (digest, rows, bytes)})`` or None
+    when the work would exceed the budget. The budget is charged row by row,
+    before a row is copied into a representation, so one oversized row never
+    costs more than its single fetch. With ``expected`` (the snapshot's proof),
+    each statement is also bounded by what the snapshot saw, so a replay on the
+    live database cannot outgrow it. The same function runs on the pinned
+    snapshot and on the live connection, so equal values prove equal inputs.
     """
     rows_left, bytes_left = _READ_PROOF_ROWS, _READ_PROOF_BYTES
     digests = {}
     try:
         schema = tuple(execute("PRAGMA schema_version").fetchone())
         for key in statements:
-            rows = [tuple(row) for row in execute(key[0], key[1]).fetchall()]
-            rows_left -= len(rows)
-            encoded = repr(rows).encode("utf-8", "surrogatepass")
-            bytes_left -= len(encoded)
-            if rows_left < 0 or bytes_left < 0:
-                return None
-            digests[key] = hashlib.sha256(encoded).digest()
+            max_rows, max_bytes = rows_left, bytes_left
+            if expected is not None:
+                max_rows, max_bytes = min(max_rows, expected[key][1]), min(max_bytes, expected[key][2])
+            cursor = execute(key[0], key[1])
+            try:
+                digest, rows, size = hashlib.sha256(), 0, 0
+                while (row := cursor.fetchone()) is not None:
+                    rows += 1
+                    size += _row_bytes(row)
+                    if rows > max_rows or size > max_bytes:
+                        return None
+                    digest.update(repr(tuple(row)).encode("utf-8", "surrogatepass"))
+            finally:
+                cursor.close()
+            rows_left -= rows
+            bytes_left -= size
+            digests[key] = (digest.digest(), rows, size)
     except sqlite3.Error:
         return None
     return schema, digests
+
+
+class _RecordingCursor(sqlite3.Cursor):
+    """A snapshot cursor whose every statement is observed by its connection."""
+
+    def execute(self, sql, parameters=()):
+        self.connection._record_read(sql, parameters)
+        return super().execute(sql, parameters)
+
+    def executemany(self, sql, parameters):
+        self.connection._poison_reads()
+        return super().executemany(sql, parameters)
+
+    def executescript(self, script):
+        self.connection._poison_reads()
+        return super().executescript(script)
+
+    def __setattr__(self, name, value):
+        if name == "row_factory":
+            self.connection._poison_reads()
+        super().__setattr__(name, value)
 
 
 class _ReadSnapshotConnection(sqlite3.Connection):
@@ -8552,50 +8593,83 @@ class _ReadSnapshotConnection(sqlite3.Connection):
         self._read_key_bytes = 0
         self._reads_complete = True
 
+    def _poison_reads(self):
+        """Anything the record cannot replay exactly makes it unusable as a proof."""
+        self._reads_complete = False
+
     def _record_read(self, sql, parameters):
         reads = self._recorded_reads
         if reads is None or not self._reads_complete:
             return
-        if not isinstance(sql, str) or not isinstance(parameters, (tuple, list)):
-            self._reads_complete = False
+        # Only plain SELECTs with positional parameters are replayed. A PRAGMA,
+        # transaction control, write or CTE could change what later statements
+        # mean, or cannot be shown read-only from its text.
+        if (not isinstance(sql, str) or not isinstance(parameters, (tuple, list))
+                or _PLAIN_SELECT.match(sql) is None):
+            self._poison_reads()
             return
         key = (sql, tuple(parameters))
         try:
             known = key in reads
         except TypeError:
-            self._reads_complete = False
+            self._poison_reads()
             return
         if not known:
             self._read_key_bytes += len(sql) + sum(len(value) if isinstance(value, (str, bytes)) else 8
                                                    for value in key[1])
             if len(reads) >= self._read_limit or self._read_key_bytes > _READ_PROOF_BYTES:
-                self._reads_complete = False
+                self._poison_reads()
                 return
             reads[key] = None
 
     def execute(self, sql, parameters=()):
-        self._record_read(sql, parameters)
-        return super().execute(sql, parameters)
+        # Connection.execute opens its own unobserved cursor; use an observed one.
+        return self.cursor().execute(sql, parameters)
 
     def executemany(self, sql, parameters):
-        self._reads_complete = False
+        self._poison_reads()
         return super().executemany(sql, parameters)
 
     def executescript(self, script):
-        self._reads_complete = False
+        self._poison_reads()
         return super().executescript(script)
 
     def cursor(self, factory=None):
-        # A cursor created directly is not observed; its reads cannot be proven.
-        self._reads_complete = False
-        return super().cursor() if factory is None else super().cursor(factory)
+        if factory is not None:
+            self._poison_reads()
+            return super().cursor(factory)
+        return super().cursor(_RecordingCursor)
+
+    def commit(self):
+        self._poison_reads()
+        return super().commit()
+
+    def rollback(self):
+        self._poison_reads()
+        return super().rollback()
+
+    def create_function(self, *args, **kwargs):
+        self._poison_reads()
+        return super().create_function(*args, **kwargs)
+
+    def create_aggregate(self, *args, **kwargs):
+        self._poison_reads()
+        return super().create_aggregate(*args, **kwargs)
+
+    def create_window_function(self, *args, **kwargs):
+        self._poison_reads()
+        return super().create_window_function(*args, **kwargs)
+
+    def create_collation(self, *args, **kwargs):
+        self._poison_reads()
+        return super().create_collation(*args, **kwargs)
 
     def read_proof(self):
         """Digest of every recorded statement's result in the pinned snapshot, or None.
 
         A later caller replays the same statements on the live database; equal
         digests mean those inputs did not change. None means the record is not
-        provably complete or exceeds the bounded proof budget.
+        provably complete, still one read-only transaction, or within budget.
         """
         if self._recorded_reads is None or not self._reads_complete or not self.in_transaction:
             return None
@@ -8604,9 +8678,11 @@ class _ReadSnapshotConnection(sqlite3.Connection):
     def __setattr__(self, name, value):
         # A changed factory can affect a fetch and restore itself before the
         # next check. SQL's authorizer does not observe Python conversion.
-        if (name in ("row_factory", "text_factory") and self._history_prefix_unchanged
-                and value is not getattr(self, name)):
-            super().__setattr__("_history_prefix_unchanged", False)
+        if name in ("row_factory", "text_factory", "isolation_level") and value is not getattr(self, name, None):
+            if self._recorded_reads is not None:
+                super().__setattr__("_reads_complete", False)
+            if self._history_prefix_unchanged:
+                super().__setattr__("_history_prefix_unchanged", False)
         super().__setattr__(name, value)
 
     def _watch_history_prefix(self):
@@ -8620,6 +8696,7 @@ class _ReadSnapshotConnection(sqlite3.Connection):
     def set_authorizer(self, callback):
         self._custom_authorizer = True
         self._history_prefix_unchanged = False
+        self._poison_reads()
         return super().set_authorizer(callback)
 
     def _observe_snapshot_statement(self, action, *_):

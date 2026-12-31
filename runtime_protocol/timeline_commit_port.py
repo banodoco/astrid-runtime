@@ -726,20 +726,21 @@ class RequestCommitPort:
         finally:
             self.__sequential_capture = None
 
-    def sequential_capture_checkpoint(self):
-        """The retained sequential proof, so an acceptance that re-prepares can offer it again."""
-        return self.__sequential_capture
+    def _validate_sequential_execution(self, prepared, source, base, continuations, history, *, retain=False):
+        """Validate the retained sequential proof, consuming it unless ``retain``.
 
-    def restore_sequential_capture(self, capture):
-        if not self.__closed:
-            self.__sequential_capture = capture
-
-    def _validate_sequential_execution(self, prepared, source, base, continuations, history):
+        An acceptance that may prepare more than once (``retain``) validates a
+        private copy and leaves the original in place; ``_accept`` and
+        ``preview`` discard it when the attempt ends. Nothing hands the proof
+        out or lets a caller put one back.
+        """
         capture = self.__sequential_capture
-        self.__sequential_capture = None
+        if not retain:
+            self.__sequential_capture = None
         if capture is None:
             return None
         from .timeline_commit_auth import validate_sequential_capture
+        capture = detached(capture) if retain else capture
         proof = validate_sequential_capture(
             self.__request, prepared, capture, source, base, continuations, history,
         )

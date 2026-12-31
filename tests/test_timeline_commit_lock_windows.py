@@ -14,17 +14,22 @@ import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
 from runtime_protocol import timeline_commit_execution as execution
 from runtime_protocol.errors import AuthorizationError, ConflictError, HeadBusyError, ProtocolError
+from runtime_protocol import store as store_module
 from runtime_protocol.store import TimelineReadSnapshot
 from runtime_protocol.timeline_commit import CommitRejected, StaleHead
-from runtime_protocol.timeline_commit_store import TimelineCommitStore
+from runtime_protocol.timeline_commit_store import _LOOKUP_ROUNDS, TimelineCommitStore
 from test_timeline_commit_acceptance import accept, context, counts, prepared, realm  # noqa: F401
 from test_timeline_commit_port import commit, request, service  # noqa: F401
 from test_timeline_commit_port import prepared as provider_prepared
+import test_timeline_commit_authentication as auth
+from test_timeline_commit_sequential_verifier import _capture
+from runtime_protocol.util import canonical_json
 from test_timeline_commit_routes import make_handler
 
 PARKED = 15  # seconds a parked step waits for its release; only a failure guard
@@ -39,21 +44,56 @@ def ordinary_reads(runtime, project):
 
 
 class Parked:
-    """Park the first call of a store method made on a ``committer`` thread."""
+    """Park the first call, on each of ``times`` distinct stores, made on a ``committer`` thread.
 
-    def __init__(self, monkeypatch, name, *, when=lambda: True):
-        self.reached, self.release = threading.Event(), threading.Event()
+    One store is one snapshot attempt, so every re-read of a request parks again.
+    ``stages[i]`` is the (reached, release) pair of the i-th attempt.
+    """
+
+    def __init__(self, monkeypatch, name, *, when=lambda: True, times=1):
+        self.stages = [(threading.Event(), threading.Event()) for _ in range(times)]
+        self.reached, self.release = self.stages[0]
+        self._stores = []
         original = getattr(TimelineCommitStore, name)
         parked = self
 
         def wrapper(store, *args, **kwargs):
             if (threading.current_thread().name.startswith("committer") and when()
-                    and not parked.reached.is_set()):
-                parked.reached.set()
-                assert parked.release.wait(PARKED), "parked step was never released"
+                    and all(store is not seen for seen in parked._stores)
+                    and len(parked._stores) < len(parked.stages)):
+                parked._stores.append(store)
+                reached, release = parked.stages[len(parked._stores) - 1]
+                reached.set()
+                assert release.wait(PARKED), "parked step was never released"
             return original(store, *args, **kwargs)
 
         monkeypatch.setattr(TimelineCommitStore, name, wrapper)
+
+
+class Ownership:
+    """Whether the live store mutex was held at each call of the named store methods."""
+
+    def __init__(self, monkeypatch, runtime, *names):
+        self.owned = []
+        for name in names:
+            original = getattr(TimelineCommitStore, name)
+
+            def wrapper(store, *args, _original=original, **kwargs):
+                self.owned.append(runtime.store._mutex._is_owned())
+                return _original(store, *args, **kwargs)
+
+            monkeypatch.setattr(TimelineCommitStore, name, wrapper)
+
+    def never_held(self):
+        return bool(self.owned) and not any(self.owned)
+
+
+def external_write(runtime, serial=[0]):
+    """A committed write from another connection: always an unattributable movement."""
+    serial[0] += 1
+    with closing(sqlite3.connect(runtime.store.db_path, isolation_level=None)) as writer:
+        writer.execute("INSERT INTO objects(digest, size, media_type, created_at) "
+                       "VALUES (?, 1, 'video/mp4', '2020-01-01T00:00:00.000Z')", (f"{serial[0]:064x}",))
 
 
 def rows_for(runtime, key):
@@ -132,16 +172,54 @@ def test_provider_failure_after_a_durable_commit_returns_the_winner(service):
     assert service.test_provider.calls == 1
 
 
-def test_unprovable_isolated_replay_falls_back_to_the_live_replay_not_a_rerun(service, monkeypatch):
+def test_replay_that_cannot_be_proven_is_unknown_and_never_verified_under_the_mutex(service, monkeypatch):
     submitted = request(service)
-    first = commit(service, submitted, key="fallback")
+    first = commit(service, submitted, key="unprovable")
+    commits, _ = service._timeline_commits()
+    commits.clear_replay_memo()
+    ownership = Ownership(monkeypatch, service, "_verify_accepted_record")
+    attempts = []
 
-    def unprovable(*args, **kwargs):
-        raise HeadBusyError("accepted commit inputs changed during verification")
+    def moving(store, row, edge, **kwargs):
+        result = original(store, row, edge, **kwargs)
+        attempts.append(True)
+        external_write(service)  # the realm moves under every attempt
+        return result
 
-    monkeypatch.setattr(TimelineCommitStore, "read_isolated", unprovable)
-    assert commit(service, submitted, key="fallback") == first
-    assert service.test_provider.calls == 1 and rows_for(service, "fallback") == 1
+    original = TimelineCommitStore._verify_accepted_record
+    monkeypatch.setattr(TimelineCommitStore, "_verify_accepted_record", moving)
+    calls = service.test_provider.calls
+    with pytest.raises(execution.CommitOutcomeUnknown) as unknown:
+        commit(service, submitted, key="unprovable")
+    assert isinstance(unknown.value.__cause__, HeadBusyError)
+    assert len(attempts) == 2 * _LOOKUP_ROUNDS and ownership.never_held()  # bounded, all off the mutex
+    monkeypatch.setattr(TimelineCommitStore, "_verify_accepted_record", original)
+    assert service.test_provider.calls == calls and rows_for(service, "unprovable") == 1
+    assert commit(service, submitted, key="unprovable") == first
+
+
+def test_replay_stays_off_the_mutex_across_every_attempt(service, monkeypatch):
+    submitted = request(service)
+    first = commit(service, submitted, key="every-attempt")
+    commits, _ = service._timeline_commits()
+    commits.clear_replay_memo()
+    ownership = Ownership(monkeypatch, service, "_verify_accepted_record")
+    parked = Parked(monkeypatch, "_verify_accepted_record", times=2)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="committer") as committer:
+        replayed = committer.submit(commit, service, submitted, key="every-attempt")
+        try:
+            for attempt, (reached, release) in enumerate(parked.stages):
+                assert reached.wait(PARKED), f"attempt {attempt} never reached its barrier"
+                with ThreadPoolExecutor(max_workers=1) as other:
+                    other.submit(ordinary_reads, service, service.test_project).result(timeout=5)
+                if attempt == 0:
+                    external_write(service)  # the first attempt cannot be proven
+                release.set()
+        finally:
+            for _, release in parked.stages:
+                release.set()
+        assert replayed.result(timeout=PARKED) == first
+    assert ownership.never_held()
 
 
 def test_unreadable_winner_is_an_unknown_outcome_and_never_reruns_the_provider(service):
@@ -361,6 +439,34 @@ class Captures:
         self.persisted += 1
 
 
+def test_acceptance_never_prepares_under_the_mutex_however_often_inputs_move(realm, monkeypatch):
+    from runtime_protocol.timeline_commit_store import _ACCEPT_ATTEMPTS
+
+    runtime, commits, project, head, _ = realm
+    ctx = context(runtime, project, head)
+    value = prepared(commits, ctx)
+    ownership = Ownership(monkeypatch, runtime, "_check_shot_destinations", "_validate")
+    parked = Parked(monkeypatch, "_check_shot_destinations", times=_ACCEPT_ATTEMPTS)
+    before = counts(runtime)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="committer") as committer:
+        blocked = committer.submit(accept, commits, ctx, value)
+        try:
+            for reached, release in parked.stages:
+                assert reached.wait(PARKED)
+                with ThreadPoolExecutor(max_workers=1) as other:
+                    other.submit(ordinary_reads, runtime, project).result(timeout=5)
+                external_write(runtime)  # every preparation is invalidated
+                release.set()
+        finally:
+            for _, release in parked.stages:
+                release.set()
+        with pytest.raises(HeadBusyError):
+            blocked.result(timeout=PARKED)
+    assert counts(runtime) == before
+    assert len(ownership.owned) == 2 * _ACCEPT_ATTEMPTS and ownership.never_held()
+    assert accept(commits, ctx, value)["data"]["status"] == "accepted"  # refused as retryable, not wedged
+
+
 def test_pure_preparation_never_touches_the_live_connection_and_live_checks_run_under_the_writer(realm):
     runtime, commits, project, head, _ = realm
     ctx = context(runtime, project, head)
@@ -401,6 +507,249 @@ def test_cas_object_replaced_after_the_read_is_refused_not_absorbed(service, mon
     with pytest.raises(HeadBusyError):
         commits.read_isolated(service.test_project, "main", prepare=lambda: None, authorize=lambda: None,
                               read=lambda reader: reader._history_object_value(stored))
+
+
+def test_over_budget_proof_and_same_project_media_never_verify_under_the_mutex(service, monkeypatch):
+    first = commit(service, request(service), key="first")
+    commits, _ = service._timeline_commits()
+    commits.clear_replay_memo()
+    ownership = Ownership(monkeypatch, service, "_verify_accepted_record")
+    parked = Parked(monkeypatch, "_verify_accepted_record", times=2)
+    # No statement fits this budget: a moved read can never be narrowed.
+    monkeypatch.setattr(store_module, "_READ_PROOF_BYTES", 1)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="committer") as committer:
+        read = committer.submit(service.get_timeline_verified_head, service.test_project, "main",
+                                authorize=lambda: None)
+        try:
+            for attempt, (reached, release) in enumerate(parked.stages):
+                assert reached.wait(PARKED)
+                with ThreadPoolExecutor(max_workers=1) as other:
+                    other.submit(ordinary_reads, service, service.test_project).result(timeout=5)
+                if attempt == 0:  # same-project media: attributed, but nothing can prove it unrelated
+                    service.ingest(service.test_project, b"same project media", media_type="video/mp4",
+                                   idempotency_key="same-project")
+                release.set()
+        finally:
+            for _, release in parked.stages:
+                release.set()
+        head = read.result(timeout=PARKED)
+    assert head["head"]["publication_id"] == first["receipt"]["receipt_id"]
+    assert all(stage[0].is_set() for stage in parked.stages)  # the movement forced a second attempt
+    assert ownership.never_held()
+
+
+def test_statement_proof_charges_its_budget_before_copying_a_row(monkeypatch):
+    class Exploding(bytes):
+        def __repr__(self):
+            raise AssertionError("an over-budget row was copied into a representation")
+
+    class Cursor:
+        def __init__(self):
+            self.rows = [(Exploding(b"x" * 4096),)]
+
+        def fetchone(self):
+            return self.rows.pop() if self.rows else None
+
+        def close(self):
+            pass
+
+    def execute(sql, parameters=()):
+        if sql.startswith("PRAGMA"):
+            return SimpleNamespace(fetchone=lambda: (1,))
+        return Cursor()
+
+    monkeypatch.setattr(store_module, "_READ_PROOF_BYTES", 1024)
+    assert store_module._statement_proof(execute, {("SELECT 1", ()): None}) is None
+
+
+def test_replay_on_the_live_database_cannot_outgrow_what_the_snapshot_saw(service):
+    with closing(sqlite3.connect(":memory:")) as database:
+        database.execute("CREATE TABLE t(v)")
+        database.executemany("INSERT INTO t VALUES (?)", [("a",), ("b",)])
+        statement = {("SELECT v FROM t ORDER BY v", ()): None}
+        proof = store_module._statement_proof(database.execute, statement)
+        database.execute("INSERT INTO t VALUES ('c')")
+        assert store_module._statement_proof(database.execute, proof[1], expected=proof[1]) is None
+
+
+# --- The statement proof is a complete, read-only witness ---------------------------------------
+
+
+@pytest.fixture
+def recording(service):
+    with service.store._read_snapshot(owner_only=False) as connection:
+        connection.record_reads()
+        yield connection
+
+
+def test_plain_selects_are_proven_and_replayable(service, recording):
+    recording.execute("SELECT 1 AS one").fetchall()
+    recording.execute("SELECT ?", (2,)).fetchall()
+    schema, digests = recording.read_proof()
+    assert set(digests) == {("SELECT 1 AS one", ()), ("SELECT ?", (2,))}
+    assert store_module._statement_proof(service.store.conn.execute, digests, expected=digests) == (schema, digests)
+
+
+@pytest.mark.parametrize("statement", [
+    "PRAGMA user_version", "PRAGMA query_only", "BEGIN", "COMMIT", "SAVEPOINT x",
+    "INSERT INTO objects(digest, size, media_type, created_at) VALUES ('d', 1, 'a', 'b')",
+    "WITH t(x) AS (SELECT 1) SELECT x FROM t", "EXPLAIN SELECT 1",
+])
+def test_non_select_statements_poison_the_proof_even_when_refused(recording, statement):
+    recording.execute("SELECT 1").fetchall()
+    assert recording.read_proof() is not None
+    try:
+        recording.execute(statement).fetchall()
+    except sqlite3.Error:
+        pass
+    assert recording.read_proof() is None
+    recording.execute("SELECT 2").fetchall()
+    assert recording.read_proof() is None  # poison is permanent for this snapshot
+
+
+@pytest.mark.parametrize("change", ["row_factory", "text_factory", "executemany", "executescript",
+                                    "foreign_cursor", "function", "authorizer"])
+def test_unobservable_changes_poison_the_proof(recording, change):
+    recording.execute("SELECT 1").fetchall()
+    if change == "row_factory":
+        recording.row_factory = None
+    elif change == "text_factory":
+        recording.text_factory = bytes
+    elif change == "executemany":
+        with pytest.raises(sqlite3.Error):
+            recording.executemany("INSERT INTO objects(digest) VALUES (?)", [("x",)])
+    elif change == "executescript":
+        with pytest.raises(sqlite3.Error):
+            recording.executescript("INSERT INTO objects(digest) VALUES ('x')")
+    elif change == "foreign_cursor":
+        recording.cursor(sqlite3.Cursor)
+    elif change == "function":
+        recording.create_function("answer", 0, lambda: 42)
+    else:
+        recording.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
+    assert recording.read_proof() is None
+
+
+def test_reads_through_a_returned_cursor_are_observed(recording):
+    cursor = recording.execute("SELECT 1 AS first")
+    cursor.execute("SELECT 2 AS second").fetchall()
+    recording.cursor().execute("SELECT 3 AS third").fetchall()
+    _, digests = recording.read_proof()
+    assert set(digests) == {("SELECT 1 AS first", ()), ("SELECT 2 AS second", ()), ("SELECT 3 AS third", ())}
+
+
+@pytest.mark.parametrize("through", ["statement", "factory", "many"])
+def test_unsupported_access_through_a_returned_cursor_poisons_the_proof(recording, through):
+    cursor = recording.execute("SELECT 1")
+    if through == "statement":
+        cursor.execute("PRAGMA user_version")
+    elif through == "factory":
+        cursor.row_factory = None
+    else:
+        with pytest.raises(sqlite3.Error):
+            cursor.executemany("INSERT INTO objects(digest) VALUES (?)", [("x",)])
+    assert recording.read_proof() is None
+
+
+def test_a_poisoned_read_keeps_the_strict_fence_for_attributed_movement(service):
+    commit(service, request(service), key="seed")
+    commits, _ = service._timeline_commits()
+    commits.clear_replay_memo()
+    calls = []
+
+    def read(reader):
+        calls.append(True)
+        reader.store.conn.execute("PRAGMA user_version").fetchall()  # unsupported access
+        if len(calls) == 1:
+            service.update_app_state("editor-state", {"zoom": 3}, 0, "state-poison", identity={"actor": "editor"})
+        return "ok"
+
+    assert commits.read_isolated(service.test_project, "main", prepare=lambda: None,
+                                 authorize=lambda: None, read=read) == "ok"
+    assert len(calls) == 2
+
+
+def test_unattributed_write_during_a_complete_read_still_forces_a_reread(service):
+    commit(service, request(service), key="seed")
+    commits, _ = service._timeline_commits()
+    commits.clear_replay_memo()
+    calls = []
+
+    def read(reader):
+        calls.append(True)
+        reader.store.conn.execute("SELECT 1").fetchall()
+        if len(calls) == 1:
+            external_write(service)
+        return "ok"
+
+    assert commits.read_isolated(service.test_project, "main", prepare=lambda: None,
+                                 authorize=lambda: None, read=read) == "ok"
+    assert len(calls) == 2
+
+
+# --- The retained sequential proof never leaves the Runtime ------------------------------------
+
+
+def test_the_port_offers_no_way_to_read_or_replace_the_retained_proof(service):
+    seen = {}
+
+    def execute(context, port):
+        seen["port"] = port
+        return port.accept(auth.candidate(context, port))
+
+    service.test_provider.action = execute
+    auth.commit(service, auth.body(service), key="no-accessors")
+    public = {name for name in dir(seen["port"]) if "sequential" in name and not name.startswith("_")}
+    assert public == {"capture_sequential_execution"}  # the validated, detaching, identity-checked entry only
+    assert not hasattr(seen["port"], "sequential_capture_checkpoint")
+    assert not hasattr(seen["port"], "restore_sequential_capture")
+
+
+def test_a_forced_reprepare_accepts_once_with_the_originally_captured_bytes(service, monkeypatch):
+    seen = {}
+
+    def execute(context, port):
+        prepared = auth.candidate(context, port)
+        capture = _capture(context, port, prepared)
+        seen["capture"], seen["original"] = capture, canonical_json(capture)
+        port.capture_sequential_execution(capture)
+        capture["prepared_digest"] = "sha256:" + "1" * 64  # mutation after capture changes nothing
+        return port.accept(prepared)
+
+    service.test_provider.action = execute
+    prepare = TimelineCommitStore._prepare_acceptance
+    attempts = []
+
+    def forcing_a_retry(store, context, prepared, inputs):
+        attempts.append(True)
+        result = prepare(store, context, prepared, inputs)
+        if len(attempts) == 1:
+            seen["capture"]["landing"]["records"] = {}  # nor does mutation during re-preparation
+            external_write(service)  # the first preparation cannot be proven
+        return result
+
+    monkeypatch.setattr(TimelineCommitStore, "_prepare_acceptance", forcing_a_retry)
+    submitted = auth.body(service)
+    result = auth.commit(service, submitted, key="forced-retry")
+    assert len(attempts) == 2 and result["data"]["status"] == "accepted"
+    assert rows_for(service, "forced-retry") == 1
+    stored = json.loads(service.store.conn.execute(
+        "SELECT metadata_json FROM timeline_commit_history WHERE publication_id=?",
+        (result["receipt"]["receipt_id"],)).fetchone()[0])["_sequential_execution"]["capture"]
+    assert stored == json.loads(seen["original"])
+
+
+def test_the_retained_proof_is_discarded_when_the_accept_ends(service):
+    def execute(context, port):
+        prepared = auth.candidate(context, port)
+        port.capture_sequential_execution(_capture(context, port, prepared))
+        outcome = port.accept(prepared)
+        source = port.revision_closure(prepared["expected_head"]["revision_id"])
+        assert port._validate_sequential_execution(prepared, source, source, {}, None, retain=True) is None
+        return outcome
+
+    service.test_provider.action = execute
+    assert auth.commit(service, auth.body(service), key="discarded")["data"]["status"] == "accepted"
 
 
 # --- Bounded, redacted lock counters -------------------------------------------------------------

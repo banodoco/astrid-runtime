@@ -120,6 +120,10 @@ class _PostReadMovement(HeadBusyError):
     """The counters moved between the released snapshot and its final sample."""
 
 
+_ACCEPT_ATTEMPTS = 3
+_LOOKUP_ROUNDS = 3  # each is itself one read plus one bounded re-read
+
+
 class _PinMoved(HeadBusyError):
     """A prepared acceptance no longer holds when the writer section starts."""
 
@@ -321,13 +325,7 @@ def _evaluation(method):
                     try:
                         self._check_history_objects(final=not current["depth"])
                     except (ConflictError, NotFoundError):
-                        # Match by name because a new-key lookup drops stale CAS proofs.
-                        if method.__name__ != "_lookup_live" or result is not None:
-                            raise
-                        # A ledger miss consumed no historical objects.
-                        # Drop stale proofs and let the new request validate
-                        # its own dependencies.
-                        self.clear_replay_memo()
+                        raise
                 self._check_history_version()
                 return result
         except BaseException:
@@ -926,8 +924,10 @@ class TimelineCommitStore:
 
         Authority, the request's scope and the key's ledger row are read under
         a short live window. The expensive authenticated replay of a winner
-        runs on a pinned snapshot outside it; only when two such reads cannot
-        be proven unmoved does the replay run under the live mutex.
+        runs only on pinned snapshots, outside the live mutex, with a bounded
+        number of re-reads; a replay that cannot be proven unmoved is refused as
+        ``HeadBusyError`` (an unknown outcome to the coordinator), never
+        verified under the live mutex.
         """
         request = context["request"]
         with self._locked():
@@ -947,32 +947,24 @@ class TimelineCommitStore:
                 "SELECT request_hash FROM command_idempotency WHERE command_kind='timeline.commit' "
                 "AND aggregate_id=? AND idempotency_key=?", (scope(context), context["idempotency_key"])).fetchone()
             if winner is None:
-                # A miss consumes no history; the live lookup is two short reads
-                # plus the usual drop of proofs whose CAS files changed.
-                return self._lookup_live(context, authorize=authorize)
+                # A miss consumes no history. Drop only the retained proofs whose
+                # CAS files changed (a stat each, never a hash) so the new
+                # request validates its own dependencies.
+                if any(not self._file_unchanged(object_id, expected)
+                       for object_id, expected in tuple(self._history_state["objects"].items())):
+                    self.clear_replay_memo()
+                return None
             if winner["request_hash"] != context["request_hash"]:
                 reject("idempotency_mismatch")
-        try:
-            return self.read_isolated(
-                request["project_id"], request["timeline_id"], prepare=lambda: None,
-                authorize=authorize, read=lambda reader: reader._lookup(context),
-            )
-        except HeadBusyError:
-            return self._lookup_live(context, authorize=authorize)
-
-    @_evaluation
-    def _lookup_live(self, context, *, authorize):
-        with self.store._mutex:
-            authorize()
-            request = context["request"]
-            row = self.conn.execute(
-                "SELECT p.realm_id FROM timelines t JOIN projects p ON p.id=t.project_id "
-                "WHERE t.id=? AND t.project_id=?",
-                (request["timeline_id"], request["project_id"]),
-            ).fetchone()
-            if row is None or row["realm_id"] != context["realm_id"]:
-                reject("authority_changed")
-            return self._lookup(context)
+        for round_ in range(_LOOKUP_ROUNDS):
+            try:
+                return self.read_isolated(
+                    request["project_id"], request["timeline_id"], prepare=lambda: None,
+                    authorize=authorize, read=lambda reader: reader._lookup(context),
+                )
+            except HeadBusyError:
+                if round_ == _LOOKUP_ROUNDS - 1:
+                    raise
 
     def _lookup(self, context):
         row = self.conn.execute("SELECT * FROM command_idempotency WHERE command_kind='timeline.commit' "
@@ -1557,8 +1549,8 @@ class TimelineCommitStore:
         """Replay the cold reader's exact statements on the live database; equal digests prove them unchanged."""
         from .store import _statement_proof
 
-        schema, statements = proof
-        return _statement_proof(self.store.conn.execute, statements) == (schema, statements)
+        schema, digests = proof
+        return _statement_proof(self.store.conn.execute, digests, expected=digests) == proof
 
     def _fence(self, pin, authorize, confirm, proof):
         """Under the live mutex: accept the pinned result only if nothing it used has moved."""
@@ -2222,8 +2214,10 @@ class TimelineCommitStore:
             history = self._inverse_stage_history(request["project_id"], request["timeline_id"], records)
             sequential = None
             if inputs is not None and hasattr(inputs, "_validate_sequential_execution"):
+                # A snapshot preparation may be repeated: it must not consume the
+                # one-shot proof. The port discards it when the accept ends.
                 sequential = inputs._validate_sequential_execution(
-                    prepared, source, base, continuations, history,
+                    prepared, source, base, continuations, history, **({"retain": True} if self._history_only else {}),
                 )
             from .timeline_commit_auth import sequential_proof_required
             if sequential is None and sequential_proof_required(prepared, source, continuations):
@@ -2547,29 +2541,28 @@ class TimelineCommitStore:
         section (BEGIN IMMEDIATE under the mutex) first proves that nothing the
         preparation used has moved, rechecks the live predicates of the
         request's captures, and writes. A preparation that cannot be proven is
-        discarded and made once more; failing that, it is made inside the
-        writer section exactly as a serialized acceptance would.
+        discarded and made again, a bounded number of times; the last failure
+        is a retryable ``head_busy``. Verification never runs in the writer
+        section.
         """
         if getattr(self._verification, "current", None) is None:
             with self.verification_scope():
                 return self.accept(context, prepared, authorize=authorize, inputs=inputs)
         context, prepared = detached(context), detached(prepared)
-        checkpoint = getattr(inputs, "sequential_capture_checkpoint", None)
-        capture = checkpoint() if checkpoint is not None else None
-        restore = getattr(inputs, "restore_sequential_capture", None)
-        for _ in range(2):
-            prepared_acceptance = self._prepare_acceptance(context, prepared, inputs)
-            if prepared_acceptance is not None:
+        with self._locked():
+            if self.store.conn.in_transaction:
+                raise ProtocolError("commit acceptance requires the outer transaction")
+        for _ in range(_ACCEPT_ATTEMPTS):
+            preparation = self._prepare_acceptance(context, prepared, inputs)
+            if preparation is not None:
                 try:
                     with self._locked("acceptance"):
-                        return self._accept_locked(context, prepared, authorize, inputs, prepared_acceptance)
+                        return self._accept_locked(context, prepared, authorize, inputs, preparation)
                 except _PinMoved:
                     pass
-            if restore is not None:
-                # The preparation consumed the one-shot sequential proof.
-                restore(capture)
-        with self._locked("acceptance"):
-            return self._accept_locked(context, prepared, authorize, inputs, None)
+        # Never prepared under the writer lock: the commit is refused as
+        # retryable and the provider's exact request can be sent again.
+        raise _head_busy("acceptance", "inputs kept moving during preparation")
 
     def _prepare_acceptance(self, context, prepared, inputs):
         """Everything pure about this acceptance, computed on a pinned snapshot; None if unpinnable."""
@@ -2662,30 +2655,29 @@ class TimelineCommitStore:
         with self.store._mutex:
             if self.conn.in_transaction:
                 raise ProtocolError("commit acceptance requires the outer transaction")
+
             def fence():
                 try:
                     self._fence(preparation.pin, authorize, None, preparation.proof)
                 except HeadBusyError as exc:
                     raise _PinMoved(*exc.args) from None
 
-            with self._accepting(fence=None if preparation is None else fence):
+            with self._accepting(fence=fence):
                 authorize()
-                if preparation is None:
-                    plan = self._acceptance_plan(context, prepared, inputs)
-                else:
-                    # Authority and the pinned view are proven current. The exact
-                    # request's winner must still be absent, whatever the plan says.
-                    if self.conn.execute(
+                # Authority and the pinned view are proven current. A winner for
+                # this exact request the preparation did not see (it planned a new
+                # write) would mean the proof was wrong: prepare again.
+                if (preparation.error is None and preparation.plan["replay"] is None
+                        and self.conn.execute(
                             "SELECT 1 FROM command_idempotency WHERE command_kind='timeline.commit' "
                             "AND aggregate_id=? AND idempotency_key=?",
-                            (scope(context), context["idempotency_key"])).fetchone() is not None \
-                            and (preparation.error is not None or preparation.plan["replay"] is None):
-                        raise _head_busy("acceptance", "request winner", _PinMoved)
-                    if preparation.error is not None:
-                        raise preparation.error
-                    plan = preparation.plan
-                    if plan["replay"] is None:
-                        self._validate_live(inputs, prepared)
+                            (scope(context), context["idempotency_key"])).fetchone() is not None):
+                    raise _head_busy("acceptance", "request winner", _PinMoved)
+                if preparation.error is not None:
+                    raise preparation.error
+                plan = preparation.plan
+                if plan["replay"] is None:
+                    self._validate_live(inputs, prepared)
                 if plan["replay"] is not None:
                     return plan["replay"]
                 candidate, execution, data = plan["candidate"], plan["execution"], plan["data"]
