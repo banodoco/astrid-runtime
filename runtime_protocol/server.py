@@ -314,6 +314,12 @@ class RuntimeHandler(BaseHTTPRequestHandler):
     timeout = 30
     MAX_BODY_BYTES = 64 * 1024 * 1024
     TIMELINE_BODY_BYTES = 1024 * 1024
+    # A refused request body is read and discarded, within these bounds, before
+    # the refusal is written. Closing a socket that still holds unread request
+    # bytes resets it, and the client then loses the 413 to EPIPE/ECONNRESET.
+    # Larger declared bodies, and clients that stall, are refused unread.
+    REFUSED_BODY_DRAIN_BYTES = 8 * 1024 * 1024
+    REFUSED_BODY_DRAIN_SECONDS = 5.0
     REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$")
 
     def setup(self):
@@ -391,8 +397,40 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         length = int(value, 10)
         maximum = self.MAX_BODY_BYTES if limit is None else limit
         if length > maximum:
+            self._drain_refused_body(length)
             raise BodyTooLargeError(f"request body exceeds {maximum} byte limit", limit=maximum, size=length)
         return length
+
+    def _drain_refused_body(self, length):
+        """Discard a declared body we will refuse, bounded in bytes and time.
+
+        Nothing is retained. The connection always closes after the refusal,
+        so a body that is too big or too slow to drain is simply left unread.
+        """
+        self.close_connection = True
+        if length > self.REFUSED_BODY_DRAIN_BYTES:
+            return
+        # Absent only for handlers driven without a socket.
+        connection = getattr(self, "connection", None)
+        deadline = time.monotonic() + self.REFUSED_BODY_DRAIN_SECONDS
+        remaining = length
+        try:
+            while remaining:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                if connection is not None:
+                    connection.settimeout(left)
+                chunk = self.rfile.read1(min(remaining, IO_CHUNK_BYTES))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            # Timed out or reset: the refusal is still attempted by the caller.
+            pass
+        finally:
+            if connection is not None:
+                connection.settimeout(self.timeout)
 
     def _binary_chunks(self):
         # Rejections/cancellations never leave unread framing on a reusable connection.
