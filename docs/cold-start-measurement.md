@@ -44,7 +44,8 @@ service_open                                            RuntimeService(root)
         event_chain  timeline_event_chain  relational_rows   deep tier only (untrusted realm)
         revision_closure  managed_outputs  catalog
         timeline_history                              accepted-history scan of every commit
-    open_connection  history_guards  admission_state
+    open_connection  history_guards  revision_page_index
+    admission_state
     deferred_history                                  only when the scan exceeded the budget
   realm_session                                        boot epoch, recovery, TEMP tables
   startup_recovery                                     CAS journals, abandoned uploads
