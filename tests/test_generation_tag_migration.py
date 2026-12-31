@@ -36,6 +36,7 @@ def _realm(root, *, old=False):
             connection.execute("ALTER TABLE parent_composition_heads DROP COLUMN publication_id")
             connection.execute("ALTER TABLE parent_composition_revisions DROP COLUMN commit_manifest_json")
             connection.execute("DROP TABLE project_document_owners")
+            connection.execute("DROP INDEX IF EXISTS idx_parent_composition_revisions_page")
             connection.execute("UPDATE runtime_schema SET version=31 WHERE id=1")
         connection.execute(
             "INSERT INTO command_idempotency(command_kind, aggregate_id, idempotency_key, request_hash, result_json, created_at) "

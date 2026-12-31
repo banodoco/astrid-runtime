@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 import unicodedata
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1143,6 +1143,8 @@ class RealmStore:
                 )
                 from .history_guards import install_history_guards
                 install_history_guards(store.conn)
+                from .timeline_catalog import install_revision_page_index
+                install_revision_page_index(store.conn)
             store.admission_report = store.integrity_report()
             if not store.admission_report.get("ok"):
                 raise RealmAdmissionError("fresh realm failed canonical admission", details=store.admission_report)
@@ -1330,6 +1332,36 @@ class RealmStore:
                              "recovery_action": HISTORY_GUARD_RECOVERY, "next_action": HISTORY_GUARD_RECOVERY},
                 ) from exc
             timing.end("history_guards")
+            timing.begin("revision_page_index")
+            from .timeline_catalog import (
+                REVISION_PAGE_INDEX_RECOVERY, RevisionPageIndexManifestError,
+                install_revision_page_index, revision_page_index_manifest,
+            )
+            try:
+                # The same two owner fences and writer transaction as the guard
+                # layer: the detached doctor already accepted the base schema,
+                # and this additive index only changes how a page is read.
+                if acquire_owner:
+                    with self._transaction():
+                        install_revision_page_index(self.conn)
+                        index_layer = revision_page_index_manifest(self.conn)
+                    self.admission_report["checks"]["revision_page_index"] = {"ok": True, **index_layer}
+                elif revision_page_index_manifest(self.conn)["version"] != 1:
+                    raise RealmAdmissionError(
+                        "revision page index layer 1 requires owning admission",
+                        details={"issues": ["revision_page_index"],
+                                 "checks": {"revision_page_index": {"ok": False, "reason": "owner_required"}},
+                                 "recovery_action": "Open the realm with Runtime ownership to install revision page index layer 1.",
+                                 "next_action": "Open the realm with Runtime ownership to install revision page index layer 1."},
+                    )
+            except RevisionPageIndexManifestError as exc:
+                raise RealmAdmissionError(
+                    "realm failed startup admission: revision_page_index",
+                    details={"issues": ["revision_page_index"],
+                             "checks": {"revision_page_index": {"ok": False, "reason": str(exc)}},
+                             "recovery_action": REVISION_PAGE_INDEX_RECOVERY, "next_action": REVISION_PAGE_INDEX_RECOVERY},
+                ) from exc
+            timing.end("revision_page_index")
             if deferred:
                 timing.begin("deferred_history")
                 # Keep the existing guard installation above under both owner
@@ -1435,8 +1467,36 @@ class RealmStore:
             with verification.boot_writes():
                 yield
 
+    def _counted_changes(self):
+        """Rows changed on the live handle, net of the credited TEMP replay writes.
+
+        The commit store's version fence samples this same quantity.
+        """
+        connection = self.conn
+        owner, credited = getattr(self, "_session_replay_changes", (None, 0))
+        return connection.total_changes - (credited if owner is connection else 0)
+
+    def _attribute_changes(self, connection, before, after):
+        """Record that every change in ``(before, after]`` was one known committed write."""
+        if after > before:
+            ledger = self.__dict__.get("_attributed_changes")
+            if ledger is None:
+                ledger = self.__dict__["_attributed_changes"] = deque(maxlen=_ATTRIBUTED_CHANGES)
+            ledger.append((id(connection), before, after))
+
+    def attributed_changes(self):
+        """The recent attributed committed writes, oldest first (call under the mutex)."""
+        return tuple(self.__dict__.get("_attributed_changes", ()))
+
     @contextmanager
-    def _transaction(self):
+    def _transaction(self, *, attributed=False):
+        """One write transaction; ``attributed`` names it as a whole, known mutation.
+
+        An attributed commit is recorded so a reader whose version fence saw
+        exactly that movement can ask whether it touched anything the reader
+        used. Nested transactions and failed or rolled-back ones record nothing,
+        so their changes stay unaccounted and the fence stays conservative.
+        """
         if not getattr(self, "_history_boot_writes", False):
             self.assert_history_write_admitted()
         # Service decorators and a few domain operations compose transactions
@@ -1466,15 +1526,19 @@ class RealmStore:
                 raise
             return
         self.conn.execute("BEGIN IMMEDIATE")
+        connection = self.conn
+        changes_before = self._counted_changes() if attributed else None
         self._idempotency_prune_pending = {}
         self._executor_seen_pending = {}
         try:
             yield
-            self.conn.commit()
+            connection.commit()
         except BaseException:
-            self.conn.rollback()
+            connection.rollback()
             raise
         else:
+            if attributed:
+                self._attribute_changes(connection, changes_before, self._counted_changes())
             self._executor_seen.update(self._executor_seen_pending)
             if self._idempotency_prune_pending:
                 self._idempotency_prune_clocks.update(self._idempotency_prune_pending)
@@ -7610,18 +7674,26 @@ class RealmStore:
             and not unexpected_tables
         )
         guard_check = None
+        index_check = None
         if schema_ok:
             from .history_guards import HISTORY_GUARD_RECOVERY, HistoryGuardManifestError, history_guard_manifest
+            from .timeline_catalog import (
+                REVISION_PAGE_INDEX_RECOVERY, RevisionPageIndexManifestError, revision_page_index_manifest,
+            )
             from .v33_manifest import canonical_manifest
             try:
                 schema_ok = canonical_manifest(self.conn)["kind"] == "U33"
                 if schema_ok:
-                    # Missing layer is a supported historical or backup shape.
-                    # Offline doctor remains read-only; owned admission installs it.
+                    # Missing layers are a supported historical or backup shape.
+                    # Offline doctor remains read-only; owned admission installs them.
                     guard_check = {"ok": True, **history_guard_manifest(self.conn)}
+                    index_check = {"ok": True, **revision_page_index_manifest(self.conn)}
             except HistoryGuardManifestError as exc:
                 schema_ok = False
                 guard_check = {"ok": False, "version": 1, "reason": str(exc)}
+            except RevisionPageIndexManifestError as exc:
+                schema_ok = False
+                index_check = {"ok": False, "version": 1, "reason": str(exc)}
             except ValidationError:
                 schema_ok = False
         found.append(not schema_ok)
@@ -8230,6 +8302,7 @@ class RealmStore:
         if fk: issues.append("foreign_keys")
         if not schema_ok: issues.append("schema")
         if guard_check is not None and not guard_check["ok"]: issues.append("history_guards")
+        if index_check is not None and not index_check["ok"]: issues.append("revision_page_index")
         if not identity_ok: issues.append("realm_identity")
         if missing or cas_read_errors: issues.append("reachable_cas")
         if corrupt: issues.append("corrupt_cas")
@@ -8242,6 +8315,8 @@ class RealmStore:
             recovery = "Repair the catalog and activation manifest, then restart the runtime."
         if guard_check is not None and not guard_check["ok"]:
             recovery = HISTORY_GUARD_RECOVERY
+        if index_check is not None and not index_check["ok"]:
+            recovery = REVISION_PAGE_INDEX_RECOVERY
         if cas_read_errors and not missing and not corrupt and issues == ["reachable_cas"]:
             recovery = "Resolve the CAS storage read timeout, then re-run doctor and restart Runtime."
         incomplete_only = history_incomplete and not issues
@@ -8279,6 +8354,7 @@ class RealmStore:
                     "unexpected_tables": unexpected_tables,
                 },
                 **({"history_guards": guard_check} if guard_check is not None else {}),
+                **({"revision_page_index": index_check} if index_check is not None else {}),
                 "realm_identity": realm_identity,
                 "reachable_cas": {"ok": cas_ok, "missing": missing, "corrupt": corrupt, "orphaned": sorted(orphaned),
                                   **({"errors": cas_read_errors} if cas_read_errors else {})},
@@ -8471,19 +8547,186 @@ class _SnapshotObjectIdentities(dict):
         return super().get(key, default)
 
 
+_ATTRIBUTED_CHANGES = 64
+_READ_PROOF_STATEMENTS = 4096
+_READ_PROOF_ROWS = 100_000
+_READ_PROOF_BYTES = 16 * 1024 * 1024
+_PLAIN_SELECT = re.compile(r"\s*SELECT[\s(*]", re.IGNORECASE)
+
+
+def _row_bytes(row):
+    """Cheap upper-ish measure of one row, taken before anything is copied or hashed."""
+    return sum(len(value) if isinstance(value, (str, bytes)) else 8 for value in row)
+
+
+def _statement_proof(execute, statements, expected=None):
+    """Digest each read-only statement's result within a bounded work budget.
+
+    Returns ``(schema_version, {statement: (digest, rows, bytes)})`` or None
+    when the work would exceed the budget. The budget is charged row by row,
+    before a row is copied into a representation, so one oversized row never
+    costs more than its single fetch. With ``expected`` (the snapshot's proof),
+    each statement is also bounded by what the snapshot saw, so a replay on the
+    live database cannot outgrow it. The same function runs on the pinned
+    snapshot and on the live connection, so equal values prove equal inputs.
+    """
+    rows_left, bytes_left = _READ_PROOF_ROWS, _READ_PROOF_BYTES
+    digests = {}
+    try:
+        schema = tuple(execute("PRAGMA schema_version").fetchone())
+        for key in statements:
+            max_rows, max_bytes = rows_left, bytes_left
+            if expected is not None:
+                max_rows, max_bytes = min(max_rows, expected[key][1]), min(max_bytes, expected[key][2])
+            cursor = execute(key[0], key[1])
+            try:
+                digest, rows, size = hashlib.sha256(), 0, 0
+                while (row := cursor.fetchone()) is not None:
+                    rows += 1
+                    size += _row_bytes(row)
+                    if rows > max_rows or size > max_bytes:
+                        return None
+                    digest.update(repr(tuple(row)).encode("utf-8", "surrogatepass"))
+            finally:
+                cursor.close()
+            rows_left -= rows
+            bytes_left -= size
+            digests[key] = (digest.digest(), rows, size)
+    except sqlite3.Error:
+        return None
+    return schema, digests
+
+
+class _RecordingCursor(sqlite3.Cursor):
+    """A snapshot cursor whose every statement is observed by its connection."""
+
+    def execute(self, sql, parameters=()):
+        self.connection._record_read(sql, parameters)
+        return super().execute(sql, parameters)
+
+    def executemany(self, sql, parameters):
+        self.connection._poison_reads()
+        return super().executemany(sql, parameters)
+
+    def executescript(self, script):
+        self.connection._poison_reads()
+        return super().executescript(script)
+
+    def __setattr__(self, name, value):
+        if name == "row_factory":
+            self.connection._poison_reads()
+        super().__setattr__(name, value)
+
+
 class _ReadSnapshotConnection(sqlite3.Connection):
     """Observe continuity of a query-only transaction for exact prefix reads."""
 
     _watching_history_prefix = False
     _history_prefix_unchanged = False
     _custom_authorizer = False
+    # Distinct (sql, parameters) statements this snapshot executed, in first-use
+    # order; None until a caller opts in with record_reads(). A statement that
+    # cannot be replayed exactly poisons the record (see read_proof).
+    _recorded_reads = None
+    _reads_complete = True
+
+    def record_reads(self, limit=_READ_PROOF_STATEMENTS):
+        """Start keeping the exact statements run on this snapshot."""
+        self._recorded_reads = {}
+        self._read_limit = limit
+        self._read_key_bytes = 0
+        self._reads_complete = True
+
+    def _poison_reads(self):
+        """Anything the record cannot replay exactly makes it unusable as a proof."""
+        self._reads_complete = False
+
+    def _record_read(self, sql, parameters):
+        reads = self._recorded_reads
+        if reads is None or not self._reads_complete:
+            return
+        # Only plain SELECTs with positional parameters are replayed. A PRAGMA,
+        # transaction control, write or CTE could change what later statements
+        # mean, or cannot be shown read-only from its text.
+        if (not isinstance(sql, str) or not isinstance(parameters, (tuple, list))
+                or _PLAIN_SELECT.match(sql) is None):
+            self._poison_reads()
+            return
+        key = (sql, tuple(parameters))
+        try:
+            known = key in reads
+        except TypeError:
+            self._poison_reads()
+            return
+        if not known:
+            self._read_key_bytes += len(sql) + sum(len(value) if isinstance(value, (str, bytes)) else 8
+                                                   for value in key[1])
+            if len(reads) >= self._read_limit or self._read_key_bytes > _READ_PROOF_BYTES:
+                self._poison_reads()
+                return
+            reads[key] = None
+
+    def execute(self, sql, parameters=()):
+        # Connection.execute opens its own unobserved cursor; use an observed one.
+        return self.cursor().execute(sql, parameters)
+
+    def executemany(self, sql, parameters):
+        self._poison_reads()
+        return super().executemany(sql, parameters)
+
+    def executescript(self, script):
+        self._poison_reads()
+        return super().executescript(script)
+
+    def cursor(self, factory=None):
+        if factory is not None:
+            self._poison_reads()
+            return super().cursor(factory)
+        return super().cursor(_RecordingCursor)
+
+    def commit(self):
+        self._poison_reads()
+        return super().commit()
+
+    def rollback(self):
+        self._poison_reads()
+        return super().rollback()
+
+    def create_function(self, *args, **kwargs):
+        self._poison_reads()
+        return super().create_function(*args, **kwargs)
+
+    def create_aggregate(self, *args, **kwargs):
+        self._poison_reads()
+        return super().create_aggregate(*args, **kwargs)
+
+    def create_window_function(self, *args, **kwargs):
+        self._poison_reads()
+        return super().create_window_function(*args, **kwargs)
+
+    def create_collation(self, *args, **kwargs):
+        self._poison_reads()
+        return super().create_collation(*args, **kwargs)
+
+    def read_proof(self):
+        """Digest of every recorded statement's result in the pinned snapshot, or None.
+
+        A later caller replays the same statements on the live database; equal
+        digests mean those inputs did not change. None means the record is not
+        provably complete, still one read-only transaction, or within budget.
+        """
+        if self._recorded_reads is None or not self._reads_complete or not self.in_transaction:
+            return None
+        return _statement_proof(super().execute, self._recorded_reads)
 
     def __setattr__(self, name, value):
         # A changed factory can affect a fetch and restore itself before the
         # next check. SQL's authorizer does not observe Python conversion.
-        if (name in ("row_factory", "text_factory") and self._history_prefix_unchanged
-                and value is not getattr(self, name)):
-            super().__setattr__("_history_prefix_unchanged", False)
+        if name in ("row_factory", "text_factory", "isolation_level") and value is not getattr(self, name, None):
+            if self._recorded_reads is not None:
+                super().__setattr__("_reads_complete", False)
+            if self._history_prefix_unchanged:
+                super().__setattr__("_history_prefix_unchanged", False)
         super().__setattr__(name, value)
 
     def _watch_history_prefix(self):
@@ -8497,6 +8740,7 @@ class _ReadSnapshotConnection(sqlite3.Connection):
     def set_authorizer(self, callback):
         self._custom_authorizer = True
         self._history_prefix_unchanged = False
+        self._poison_reads()
         return super().set_authorizer(callback)
 
     def _observe_snapshot_statement(self, action, *_):

@@ -131,13 +131,16 @@ def remove_history_guards(connection):
 def prepare_history_guard_rollback(root, *, confirmation):
     """Prepare a stopped realm/clone for a guard-unaware previous Runtime.
 
-    Only an exact U33 image with absent or exact layer 1 is eligible. The
-    existing admission and lifetime fences prevent removing live protection.
-    Incomplete v33 activation must use its existing recovery route first.
+    Only an exact U33 image with absent or exact additive layers is eligible.
+    The existing admission and lifetime fences prevent removing live
+    protection. The revision page index layer goes with the guard layer: a
+    previous Runtime rejects both additional schema objects. Incomplete v33
+    activation must use its existing recovery route first.
     """
     import sqlite3
     from .errors import ConflictError
     from .sqlite_uri import sqlite_file_uri
+    from .timeline_catalog import remove_revision_page_index, revision_page_index_manifest
     from .upgrade import _owner_fence, _safe_realm_root, inspect_canonical_schema
     from .v33_lifecycle import activation
     from .v33_manifest import canonical_manifest
@@ -162,14 +165,17 @@ def prepare_history_guard_rollback(root, *, confirmation):
             live = canonical_manifest(connection, expected_realm_id=identity["realm_id"])
             if any(live[key] != identity[key] for key in ("version", "kind", "fingerprint", "realm_id")):
                 raise ConflictError("realm schema changed before history guard rollback")
-            changed = remove_history_guards(connection)
+            removed_guards = remove_history_guards(connection)
+            removed_index = remove_revision_page_index(connection)
+            changed = removed_guards or removed_index
             if changed:
                 connection.commit()
             else:
                 connection.rollback()
             return {"ok": True, "changed": changed, "realm_id": live["realm_id"],
                     "schema_version": live["version"], "fingerprint": live["fingerprint"],
-                    "history_guard_layer": 0}
+                    "history_guard_layer": 0,
+                    "revision_page_index_layer": revision_page_index_manifest(connection)["version"]}
         except BaseException:
             connection.rollback()
             raise

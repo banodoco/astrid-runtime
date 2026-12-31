@@ -538,10 +538,15 @@ def _verified_mutation(function):
     return wrapped
 
 
-def _durable_mutation(function=None, *, reap_task_lifetimes=False):
-    """Keep a project mutation and its idempotency receipt atomic."""
+def _durable_mutation(function=None, *, reap_task_lifetimes=False, attributed=False):
+    """Keep a project mutation and its idempotency receipt atomic.
+
+    ``attributed`` records the commit for the timeline version fence (see
+    ``RealmStore._transaction``); only whole, self-contained mutations opt in.
+    """
     if function is None:
-        return lambda target: _durable_mutation(target, reap_task_lifetimes=reap_task_lifetimes)
+        return lambda target: _durable_mutation(
+            target, reap_task_lifetimes=reap_task_lifetimes, attributed=attributed)
     @wraps(function)
     def wrapped(self, *args, **kwargs):
         with self.store._mutex:
@@ -551,7 +556,7 @@ def _durable_mutation(function=None, *, reap_task_lifetimes=False):
                 # Runtime-owned terminal deadline transition.
                 self.store.reap_overdue_leases()
             try:
-                with self.store._transaction():
+                with self.store._transaction(attributed=attributed):
                     result = function(self, *args, **kwargs)
             except Exception:
                 # A CAS publication is journaled before its destination is
@@ -3264,7 +3269,13 @@ class RuntimeService:
         return result
 
     def list_project_parent_composition_revisions(self, project_id, timeline_id, *, cursor=None, limit=PAGE_DEFAULT_LIMIT):
-        """List immutable canonical history for one project timeline."""
+        """List immutable canonical history for one project timeline.
+
+        The page is one bounded SQL keyset over the additive covering index,
+        with the same descending ``(created_at, id)`` order, opaque cursor and
+        head flag as before. Only the page columns are projected: an edit-time
+        poll never materializes ``payload_json`` or ``commit_manifest_json``.
+        """
         project = self.store.get_project(project_id)
         timeline = self.store.conn.execute(
             "SELECT 1 FROM timelines WHERE id=? AND project_id=?", (timeline_id, project["id"])
@@ -3276,26 +3287,42 @@ class RuntimeService:
             (timeline_id, project["id"]),
         ).fetchone()
         current_head = head["revision_id"] if head else None
+        scope = f"parent-composition-history:{project['id']}:{timeline_id}"
+        limit, decoded = _page_args(cursor, limit)
+        if decoded is not None and decoded.get("s") != scope:
+            raise InvalidRequestError("cursor does not belong to this collection")
+        after = None
+        if decoded is not None:
+            key = decoded["k"]
+            # Both key columns are declared TEXT; any other shape is refused
+            # rather than compared with SQLite's cross-type ordering.
+            if len(key) != 2 or not all(isinstance(part, str) for part in key):
+                raise InvalidRequestError("cursor is invalid")
+            after = (key[0], key[1])
+        sql = ("SELECT id, project_id, timeline_id, content_digest, created_at "
+               "FROM parent_composition_revisions WHERE project_id=? AND timeline_id=?")
+        args = [project["id"], timeline_id]
+        if after is not None:
+            sql += " AND (created_at, id) < (?, ?)"
+            args += [after[0], after[1]]
         rows = self.store.conn.execute(
-            "SELECT * FROM parent_composition_revisions WHERE project_id=? AND timeline_id=? ORDER BY created_at DESC, id DESC",
-            (project["id"], timeline_id),
+            sql + " ORDER BY created_at DESC, id DESC LIMIT ?", (*args, limit + 1)
         ).fetchall()
-        return _page_rows(
-            rows,
-            scope=f"parent-composition-history:{project['id']}:{timeline_id}",
-            cursor=cursor,
-            limit=limit,
-            key_fn=lambda row: (row["created_at"], row["id"]),
-            resource_fn=lambda row: {
-                "revision_id": row["id"],
-                "project_id": row["project_id"],
-                "timeline_id": row["timeline_id"],
-                "content_digest": row["content_digest"],
-                "created_at": row["created_at"],
-                "is_current_head": row["id"] == current_head,
-            },
-            skip_after=lambda key, after: key >= after,
-        )
+        selected = rows[:limit]
+        return {
+            "items": [
+                {
+                    "revision_id": row["id"],
+                    "project_id": row["project_id"],
+                    "timeline_id": row["timeline_id"],
+                    "content_digest": row["content_digest"],
+                    "created_at": row["created_at"],
+                    "is_current_head": row["id"] == current_head,
+                }
+                for row in selected
+            ],
+            "next_cursor": _page_cursor(scope, (selected[-1]["created_at"], selected[-1]["id"])) if len(rows) > limit else None,
+        }
 
     def register_timeline_commit_provider(self, provider):
         from .timeline_commit_port import validate_provider
@@ -5195,7 +5222,7 @@ class RuntimeService:
             raise ConflictError("app-state authority mismatch",
                                 details={"reason": "app_state_authority_mismatch"})
 
-    @_durable_mutation
+    @_durable_mutation(attributed=True)
     def update_app_state(self, key, content, expected_version, idempotency_key, *,
                          identity, expected_authority=None, _listener=None):
         actor = self._app_state_target(key, identity)
@@ -6261,7 +6288,7 @@ class RuntimeService:
                     data.discard()  # Drop the staging link before receipt/stat proofs.
                     with self.cas.open(data.digest) as published:
                         self._verified_cas_objects[data.digest] = file_identity(os.fstat(published.fileno()))
-                    with self.store._transaction():
+                    with self.store._transaction(attributed=True):
                         timestamp = now()
                         self.store.conn.execute(
                             "INSERT OR IGNORE INTO objects(digest, size, media_type, original_name, created_at) VALUES (?, ?, ?, ?, ?)",
