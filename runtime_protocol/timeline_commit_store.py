@@ -101,11 +101,61 @@ def _same_store_version(before, after, *, allow_checkpoint=False):
     return True
 
 
-def _replays_from_accepted_records(request, prepared, source, base, continuations, history):
+def _recorder_abi(records):
+    """The recorder that produced these records: physical bindings mean ABI 2."""
+    return 2 if any("physical_ref" in binding
+                    for record in records["commands"] for binding in record["bindings"]) else 1
+
+
+def _accepted_result(context, prepared, candidate):
+    """The stored accepted result, which is the replay reader's only other input."""
+    request, previous = context["request"], prepared["expected_head"]
+    base = {"revision_id": request["base_revision_id"], "publication_id": request["base_publication_id"]}
+    modern = _is_v2_request(request, prepared["records"])
+    data = {"status": ("accepted" if previous == base else ("merged" if modern else "rebased")),
+            "base_revision_id": base["revision_id"],
+            "base_publication_id": base["publication_id"], "previous_revision_id": previous["revision_id"],
+            "previous_publication_id": previous["publication_id"],
+            "accepted_revision_id": candidate["canonical_document"]["parent_revision"]["revision_id"],
+            "rebased_onto": None if previous == base else previous, **candidate,
+            "publisher": context["publisher"],
+            **{k: request[k] for k in _METADATA if k in request}}
+    if modern:
+        data["merge_mode"] = _effective_merge_mode(request)
+        data.setdefault("label", "Timeline edit")
+    if modern and "steps" in prepared["records"]:
+        data["steps"] = prepared["records"]["steps"]
+    return data
+
+
+def _history_row_metadata(request, data, recorder_abi):
+    """The history row's metadata: the replay projection minus its result half."""
+    return {**_history_metadata(request, data), "recorder_abi": recorder_abi}
+
+
+def _accepted_replay_projection(metadata, data):
+    """The exact request one stored accepted row replays from.
+
+    A reader holds only that row, so it rebuilds the request from
+    ``metadata_json``, the accepted ``commands`` and the base revision and
+    publication ids.  ``steps`` is deliberately absent: only the provider's
+    authoritative ``records`` carry steps, and ``validate_bindings`` and
+    ``validate_step`` read ``request["steps"]``, so a probe handed the
+    caller's raw request judges a different projection than the reader
+    rebuilds.  Both the write-side retention gate and ``_verify_accepted_replay``
+    call this one helper, so the two sides can never disagree.
+    """
+    return {**metadata, "commands": data["commands"],
+            "base_revision_id": data["base_revision_id"],
+            "base_publication_id": data["base_publication_id"]}
+
+
+def _replays_from_accepted_records(projection, prepared, source, base, continuations, history):
     """Whether the accepted records alone replay this batch.
 
-    The request-private ``_sequential_execution`` row is retained for exactly
-    the batches the old ABI cannot replay on its own: the moved-head
+    ``projection`` is ``_accepted_replay_projection``'s value, never the raw
+    request.  The request-private ``_sequential_execution`` row is retained for
+    exactly the batches the old ABI cannot replay on its own: the moved-head
     staged-alias case, whose input binding names a physical revision outside
     ``images(source)``, is refused with "provider alias is outside its
     authenticated boundary". Asking the same no-proof validator that
@@ -117,7 +167,7 @@ def _replays_from_accepted_records(request, prepared, source, base, continuation
     from .timeline_commit_auth import validate
 
     try:
-        validate(request, prepared, source, base, continuations, history, sequential=None)
+        validate(projection, prepared, source, base, continuations, history, sequential=None)
     except CommitRejected:
         return False
     return True
@@ -1123,8 +1173,7 @@ class TimelineCommitStore:
 
     def _accepted_replay(self, row, edge, data, metadata, records, previous, events, *, allow_archived):
         base = {"revision_id": data["base_revision_id"], "publication_id": data["base_publication_id"]}
-        replay_request = {**metadata, "commands": data["commands"],
-                          "base_revision_id": base["revision_id"], "base_publication_id": base["publication_id"]}
+        replay_request = _accepted_replay_projection(metadata, data)
         source = self.revision_closure(edge["project_id"], edge["timeline_id"], previous["revision_id"],
                                        allow_archived=allow_archived)
         continuations = self._binding_continuations(
@@ -1984,6 +2033,9 @@ class TimelineCommitStore:
         commands = records["commands"]
         if not commands or [r["ordinal"] for r in commands] != list(range(len(commands))):
             reject("invalid_records", status=422)
+        candidate = {"canonical_document": document, "document_digest": prepared["document_digest"],
+                     "commands": [r["command"] for r in commands], "id_map": prepared["id_map"],
+                     "provider_version": prepared["provider_version"], "compiler_version": prepared["compiler_version"]}
         recorded_steps = records.get("steps")
         requested_steps = request.get("steps")
         execution = None
@@ -2016,21 +2068,23 @@ class TimelineCommitStore:
             # Retain the request-private proof row exactly for the batches whose
             # accepted records alone cannot replay (the moved-head staged-alias
             # case), so a same-head atomic batch still writes no row
-            # proportional to the whole document. ``sequential is None`` already
-            # replays by definition: the no-proof validator below just ran.
+            # proportional to the whole document. The probe below asks the
+            # reader's own projection, built from the metadata and result this
+            # acceptance is about to store, so the two sides cannot disagree.
             from .timeline_commit_auth import sequential_proof_required
             required = sequential_proof_required(prepared, source, continuations)
             if sequential is None and required:
                 reject("sequential_proof_unavailable", "moved-head staged physical input requires private sequential proof")
             validate(request, prepared, source, base, continuations, history, sequential=sequential)
-            if sequential is not None and not _replays_from_accepted_records(
-                    request, prepared, source, base, continuations, history):
-                execution = {"capture": sequential["retained_capture"], "prepared": prepared}
+            if sequential is not None:
+                accepted = _accepted_result(context, prepared, candidate)
+                if not _replays_from_accepted_records(
+                        _accepted_replay_projection(
+                            _history_row_metadata(request, accepted, _recorder_abi(records)), accepted),
+                        prepared, source, base, continuations, history):
+                    execution = {"capture": sequential["retained_capture"], "prepared": prepared}
         elif any("physical_ref" in binding for record in commands for binding in record["bindings"]):
             reject("invalid_records", "physical bindings require authoritative steps", status=422)
-        for record in commands:
-            if any(write["cause"] >= len(commands) for write in record["derived_writes"]):
-                reject("invalid_records", status=422)
         undo_seqs = [self.history_entry(request["project_id"], request["timeline_id"], publication_id)["receipt"]["project_seq"][0]
                      for publication_id in records["undo_of"]]
         if undo_seqs != sorted(set(undo_seqs)):
@@ -2050,9 +2104,7 @@ class TimelineCommitStore:
             reject("dependency_unavailable", "request-private dependency captures required")
         allocations = self._materializations(context, prepared, inputs)
         self._check_inherited_allocations(request["project_id"], request["timeline_id"], records, allocations)
-        return {"canonical_document": document, "document_digest": prepared["document_digest"],
-                "commands": [r["command"] for r in commands], "id_map": prepared["id_map"],
-                "provider_version": prepared["provider_version"], "compiler_version": prepared["compiler_version"]}, execution
+        return candidate, execution
 
     def _materializations(self, context, prepared, inputs):
         if has_materialization(prepared):
@@ -2338,9 +2390,7 @@ class TimelineCommitStore:
                 # Validation has accepted these exact records. Physical bindings
                 # identify the v2 recorder; native coverage completeness is not
                 # a separate submit-time obligation.
-                recorder_abi = 2 if any("physical_ref" in binding
-                                       for record in prepared["records"]["commands"]
-                                       for binding in record["bindings"]) else 1
+                recorder_abi = _recorder_abi(prepared["records"])
                 request, previous = context["request"], prepared["expected_head"]
                 from .timeline_commit_reference_projection import (
                     ReferenceProjectionError,
@@ -2365,21 +2415,7 @@ class TimelineCommitStore:
                                "store_reference_projection_prepare_history"
                                if exc.reason == "history_unavailable" else None
                            ))
-                base = {"revision_id": request["base_revision_id"], "publication_id": request["base_publication_id"]}
-                modern = _is_v2_request(request, prepared["records"])
-                data = {"status": ("accepted" if previous == base else ("merged" if modern else "rebased")),
-                        "base_revision_id": base["revision_id"],
-                        "base_publication_id": base["publication_id"], "previous_revision_id": previous["revision_id"],
-                        "previous_publication_id": previous["publication_id"],
-                        "accepted_revision_id": candidate["canonical_document"]["parent_revision"]["revision_id"],
-                        "rebased_onto": None if previous == base else previous, **candidate,
-                        "publisher": context["publisher"],
-                        **{k: request[k] for k in _METADATA if k in request}}
-                if modern:
-                    data["merge_mode"] = _effective_merge_mode(request)
-                    data.setdefault("label", "Timeline edit")
-                if modern and "steps" in prepared["records"]:
-                    data["steps"] = prepared["records"]["steps"]
+                data = _accepted_result(context, prepared, candidate)
                 self._verification.current["accepting"] = True
                 self._persist_closure(candidate["canonical_document"])
                 result = self._publish(context, data, previous, prepared["records"], prepared["semantic_events"],
@@ -2552,7 +2588,7 @@ class TimelineCommitStore:
         request = context["request"]
         project_id, timeline_id = request["project_id"], request["timeline_id"]
         revision_id = data["canonical_document"]["parent_revision"]["revision_id"]
-        metadata = {**_history_metadata(request, data), "recorder_abi": recorder_abi}
+        metadata = _history_row_metadata(request, data, recorder_abi)
         if execution is not None:
             metadata[_PRIVATE_EXECUTION] = execution
         event_ids = []
