@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import sqlite3
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,7 +13,7 @@ import test_timeline_commit_authentication as auth
 
 from runtime_protocol.errors import RuntimeErrorBase
 from runtime_protocol.timeline_commit import CommitRejected, StaleHead
-from runtime_protocol.timeline_commit_auth import validate, validate_sequential_capture
+from runtime_protocol.timeline_commit_auth import sequential_proof_required, validate, validate_sequential_capture
 from runtime_protocol.timeline_commit_validation import digest
 
 service = auth.service
@@ -54,6 +55,22 @@ def _capture(context, port, prepared):
     }
 
 
+def _pin_required_proof(monkeypatch):
+    """Pin the gate's own question instead of re-deriving it.
+
+    The store retains the request-private row exactly when the accepted records
+    alone cannot replay the batch, which it decides by asking the no-proof
+    validator ``_replays_from_accepted_records``.  The fixtures below assert
+    the retained row, its replay revalidation and its damage detection, not the
+    discriminator itself, so they pin that refusal.  The moved-head capture
+    reaches the retention path through the real gate in
+    ``test_moved_head_capture_retains_the_row_its_replay_needs``.
+    """
+    from runtime_protocol import timeline_commit_store
+
+    monkeypatch.setattr(timeline_commit_store, "_replays_from_accepted_records", lambda *_, **__: False)
+
+
 def _provider_with_capture(service, mutate=None):
     def execute(context, port):
         prepared = auth.candidate(context, port)
@@ -66,15 +83,23 @@ def _provider_with_capture(service, mutate=None):
     service.test_provider.action = execute
 
 
-def test_private_sequential_carrier_accepts_authenticated_candidate(service):
+def test_private_sequential_carrier_accepts_authenticated_candidate(service, monkeypatch):
+    _pin_required_proof(monkeypatch)
     _provider_with_capture(service)
-    result = auth.commit(service, auth.body(service), key="sequential-private-positive")
+    submitted = auth.body(service)
+    result = auth.commit(service, submitted, key="sequential-private-positive")
     assert result["data"]["status"] == "accepted"
+    retained = json.loads(service.store.conn.execute(
+        "SELECT metadata_json FROM timeline_commit_history WHERE publication_id=?",
+        (result["receipt"]["receipt_id"],),
+    ).fetchone()[0])["_sequential_execution"]
+    assert retained["capture"]["context"]["request"] == submitted
 
 
-def test_private_sequential_history_survives_restart_and_exact_retry(service):
+def test_private_sequential_history_survives_restart_and_exact_retry(service, monkeypatch):
     from runtime_protocol.service import RuntimeService
 
+    _pin_required_proof(monkeypatch)
     _provider_with_capture(service)
     submitted = auth.body(service)
     result = auth.commit(service, submitted)
@@ -104,10 +129,11 @@ def test_private_sequential_history_survives_restart_and_exact_retry(service):
     "realm_id", "publisher", "idempotency_key", "request_hash", "invocation", "request",
     "prepared", "original_input", "original_effect", "landing", "replay_map",
 ])
-def test_private_sequential_history_revalidates_retained_facts(service, damage):
+def test_private_sequential_history_revalidates_retained_facts(service, monkeypatch, damage):
     from runtime_protocol.errors import ProtocolError
     from runtime_protocol.util import canonical_json
 
+    _pin_required_proof(monkeypatch)
     _provider_with_capture(service)
     submitted = auth.body(service)
     result = auth.commit(service, submitted)
@@ -350,6 +376,112 @@ def test_moved_history_replays_authenticated_original_and_landing(captured_seque
         edge["metadata_json"] = canonical_json(metadata)
         with pytest.raises(ProtocolError, match="accepted commit record is corrupt"):
             store._verify_accepted(row, edge)
+
+
+def _packet_continuations(packet):
+    continuations = {}
+    for entry in packet["history"]["items"]:
+        for record in (entry["records"] or {}).get("commands", []):
+            for binding in record["bindings"]:
+                if binding.get("key") == "commit.materialization":
+                    continuations.setdefault(binding["physical_ref"], set()).add(binding["successor"])
+    return continuations
+
+
+def test_moved_head_capture_retains_the_row_its_replay_needs(captured_sequence, monkeypatch, tmp_path):
+    """The moved-head batch keeps its private row, and the row is what replays.
+
+    ``sequential_proof_required`` does not name this real capture, but the old
+    ABI refuses its accepted records: retaining the row on the predicate alone
+    accepted the batch and then failed every later read with ``accepted commit
+    record is corrupt``.
+    """
+    from runtime_protocol.timeline_commit_store import TimelineCommitStore, _history_metadata
+    from runtime_protocol.util import canonical_json
+
+    packet = captured_sequence
+    prepared, request, capture = packet["prepared"], packet["request"], packet["capture"]
+    continuations = _packet_continuations(packet)
+    proof = validate_sequential_capture(request, prepared, capture, packet["head_document"],
+                                        packet["source"], continuations)
+    proof["retained_capture"] = capture
+    assert prepared["expected_head"]["publication_id"] != request["base_publication_id"]
+    assert sequential_proof_required(prepared, packet["head_document"], continuations) is False
+    with pytest.raises(CommitRejected, match="outside its authenticated boundary"):
+        validate(request, prepared, packet["head_document"], packet["source"], continuations, None,
+                 sequential=None)
+
+    connection = sqlite3.connect(tmp_path / "realm.sqlite3")
+    connection.row_factory = sqlite3.Row
+    connection.executescript("""
+        CREATE TABLE projects (id TEXT, realm_id TEXT);
+        CREATE TABLE timelines (id TEXT, project_id TEXT, version INTEGER, archived_at TEXT);
+        CREATE TABLE timeline_events (id INTEGER, timeline_id TEXT, kind TEXT, payload_json TEXT,
+                                      previous_hash TEXT, event_hash TEXT, created_at TEXT);
+    """)
+    connection.execute("INSERT INTO projects VALUES (?, ?)",
+                       (request["project_id"], capture["context"]["realm_id"]))
+    connection.execute("INSERT INTO timelines VALUES (?, ?, 1, NULL)",
+                       (request["timeline_id"], request["project_id"]))
+    store = TimelineCommitStore(
+        SimpleNamespace(conn=connection, db_path=tmp_path / "realm.sqlite3", _mutex=threading.RLock()),
+        validate_prepared=lambda _: None, validate_event=lambda _: None)
+    closures = {value["parent_revision"]["revision_id"]: value for value in
+                (packet["source"], packet["head_document"], prepared["canonical_document"])}
+    monkeypatch.setattr(store, "revision_closure", lambda project, timeline, revision, **kw: closures[revision])
+    monkeypatch.setattr(store, "_binding_continuations", lambda *args, **kw: continuations)
+    monkeypatch.setattr(store, "_inverse_stage_history", lambda *args, **kw: {})
+    monkeypatch.setattr(store, "_validate_closure", lambda document: None)
+    port = SimpleNamespace(_validate_sequential_execution=lambda *args, **kw: proof,
+                           validate=lambda _: [])
+    candidate, execution = store._validate(capture["context"], prepared, port)
+    assert candidate["document_digest"] == prepared["document_digest"]
+    assert execution is not None, "the moved-head batch must retain its private proof row"
+    assert execution == {"capture": capture, "prepared": prepared}
+
+    # Replay, as a restart performs it: the retained row is the only reason
+    # this read passes, and its absence is what the read refuses.
+    previous, document, records = prepared["expected_head"], prepared["canonical_document"], prepared["records"]
+    publisher = capture["context"]["publisher"]
+    data = {key: value for key, value in prepared.items() if key not in {"records", "semantic_events", "expected_head"}}
+    data.update(status="merged", base_revision_id=request["base_revision_id"],
+                base_publication_id=request["base_publication_id"], previous_revision_id=previous["revision_id"],
+                previous_publication_id=previous["publication_id"], rebased_onto=previous,
+                accepted_revision_id=document["parent_revision"]["revision_id"], publisher=publisher,
+                commands=[record["command"] for record in records["commands"]], steps=records["steps"],
+                label=records["label"], merge_mode=records["merge_mode"])
+    data.update({key: request[key] for key in ("source", "rationale", "group_id")})
+    metadata = _history_metadata(request, data)
+    metadata["_sequential_execution"] = execution
+    event = {"timeline_id": request["timeline_id"], "kind": "timeline.commit.accepted",
+             "payload": {"project_id": request["project_id"], "timeline_id": request["timeline_id"],
+                         "previous": previous, "revision_id": data["accepted_revision_id"],
+                         "publisher": publisher, "intent": "recorded", "records_digest": digest(records)},
+             "previous_hash": "", "created_at": "2026-10-23T00:00:00Z"}
+    connection.execute("INSERT INTO timeline_events VALUES (1, ?, ?, ?, '', ?, ?)",
+                       (event["timeline_id"], event["kind"], canonical_json(event["payload"]),
+                        digest(event)[7:], event["created_at"]))
+    edge = {"project_id": request["project_id"], "timeline_id": request["timeline_id"], "intent": "recorded",
+            "publication_id": "accepted-sequence", "project_seq": 1,
+            "previous_revision_id": previous["revision_id"], "previous_publication_id": previous["publication_id"],
+            "revision_id": data["accepted_revision_id"], "publisher": publisher,
+            "provider_version": data["provider_version"], "compiler_version": data["compiler_version"],
+            "records_json": canonical_json(records), "metadata_json": canonical_json(metadata)}
+    row = {"command_kind": "timeline.commit", "txn_id": edge["publication_id"],
+           "aggregate_id": canonical_json([request["project_id"], request["timeline_id"]]),
+           "primary_stream_id": request["timeline_id"], "first_project_seq": 1, "last_project_seq": 1,
+           "resulting_stream_seq": 1, "event_ids_json": '["1"]', "result_json": canonical_json(data),
+           "request_hash": capture["context"]["request_hash"],
+           "idempotency_key": capture["context"]["idempotency_key"]}
+    replay = (row, edge, data, metadata, {**metadata, "commands": data["commands"],
+              "base_revision_id": request["base_revision_id"],
+              "base_publication_id": request["base_publication_id"]},
+              {"records": records, "expected_head": previous, "canonical_document": document},
+              packet["source"], packet["head_document"], continuations, {})
+    store._verify_accepted_replay(*replay)
+    with pytest.raises(ValueError, match="historical sequential proof is missing"):
+        store._verify_accepted_replay(*replay[:3], {key: value for key, value in metadata.items()
+                                                    if key != "_sequential_execution"}, *replay[4:])
 
 
 @pytest.mark.parametrize("damage", ["omitted", "duplicate", "future", "owner", "terminal",
@@ -661,3 +793,116 @@ def test_public_three_products_scope_forgery_refuses_without_write(three_product
     assert error.value.details is not None
     assert error.value.details["reason"] == "invalid_records"
     assert list(runtime.store.conn.iterdump()) == before
+
+
+def _retention_probes(monkeypatch, observed):
+    """Record every retention probe's exact projection and its verdict."""
+    from runtime_protocol import timeline_commit_store
+    from runtime_protocol.util import canonical_json
+
+    decided = timeline_commit_store._replays_from_accepted_records
+
+    def probe(projection, *args, **kwargs):
+        verdict = decided(projection, *args, **kwargs)
+        observed.append((canonical_json(projection), verdict))
+        return verdict
+
+    monkeypatch.setattr(timeline_commit_store, "_replays_from_accepted_records", probe)
+
+
+def _reader_projection(metadata, data):
+    """What a reader rebuilds from one stored accepted row, and nothing else."""
+    return {**{key: value for key, value in metadata.items() if key != "_sequential_execution"},
+            "commands": data["commands"], "base_revision_id": data["base_revision_id"],
+            "base_publication_id": data["base_publication_id"]}
+
+
+def test_staged_step_read_gate_and_replay_probe_one_projection(service, monkeypatch, captured_sequence, tmp_path):
+    """The write gate and the read replay probe one projection on both paths.
+
+    ``validate_step`` and ``validate_bindings`` read ``request["steps"]``,
+    which no reader can rebuild from the stored row, so a gate handed the raw
+    request decides a different question than the replay.  Both batches below
+    carry staged step reads in the request only.  The same-head atomic batch
+    elides the private row and still replays; the moved-head capture retains
+    the row its replay needs; either way the two sides ask the same bytes.
+    """
+    from runtime_protocol.timeline_commit_store import TimelineCommitStore, _history_metadata
+    from runtime_protocol.util import canonical_json
+
+    observed = []
+    _retention_probes(monkeypatch, observed)
+
+    def execute(context, port):
+        prepared = auth.candidate(context, port)
+        prepared["records"]["merge_mode"] = "atomic"
+        prepared["records"]["steps"][0]["dependencies"] = [{"kind": "scope", "ref": "parent", "path": []}]
+        port.capture_sequential_execution(_capture(context, port, prepared))
+        return port.accept(prepared)
+
+    # (a) Same-head atomic: the gate elides the private row, and the stored row
+    # alone replays, so the read side must probe the very same projection.
+    service.test_provider.action = execute
+    submitted = auth.body(service)
+    submitted["merge"] = "atomic"
+    result = auth.commit(service, submitted)
+    publication = result["receipt"]["receipt_id"]
+    assert result["data"]["merge_mode"] == "atomic"
+    metadata = json.loads(service.store.conn.execute(
+        "SELECT metadata_json FROM timeline_commit_history WHERE publication_id=?",
+        (publication,)).fetchone()[0])
+    data = json.loads(service.store.conn.execute(
+        "SELECT result_json FROM command_idempotency WHERE txn_id=?", (publication,)).fetchone()[0])
+    reader = _reader_projection(metadata, data)
+    assert "steps" in submitted and "steps" not in reader
+    assert canonical_json(submitted) != canonical_json(reader)
+    assert "_sequential_execution" not in metadata, "a same-head atomic batch writes no private row"
+    assert observed and observed[0] == (canonical_json(reader), True)
+    service.list_timeline_commits(service.test_project, "main", authorize=lambda: None)
+    assert {projection for projection, _ in observed} == {canonical_json(reader)}
+    assert [verdict for _, verdict in observed] == [True] * len(observed)
+
+    # (b) Moved head: the gate retains the private row, and the reader
+    # rebuilding that same projection refuses the accepted records alone.
+    request, prepared, capture = (captured_sequence["request"], captured_sequence["prepared"],
+                                  captured_sequence["capture"])
+    continuations = _packet_continuations(captured_sequence)
+    proof = validate_sequential_capture(request, prepared, capture, captured_sequence["head_document"],
+                                        captured_sequence["source"], continuations)
+    proof["retained_capture"] = capture
+    connection = sqlite3.connect(tmp_path / "realm.sqlite3")
+    connection.row_factory = sqlite3.Row
+    store = TimelineCommitStore(
+        SimpleNamespace(conn=connection, db_path=tmp_path / "realm.sqlite3", _mutex=threading.RLock()),
+        validate_prepared=lambda _: None, validate_event=lambda _: None)
+    closures = {value["parent_revision"]["revision_id"]: value for value in
+                (captured_sequence["source"], captured_sequence["head_document"], prepared["canonical_document"])}
+    monkeypatch.setattr(store, "revision_closure", lambda project, timeline, revision, **kw: closures[revision])
+    monkeypatch.setattr(store, "_binding_continuations", lambda *args, **kw: continuations)
+    monkeypatch.setattr(store, "_inverse_stage_history", lambda *args, **kw: {})
+    monkeypatch.setattr(store, "_validate_closure", lambda document: None)
+    port = SimpleNamespace(_validate_sequential_execution=lambda *args, **kw: proof, validate=lambda _: [])
+    observed.clear()
+    candidate, execution = store._validate(capture["context"], prepared, port)
+    records, previous = prepared["records"], prepared["expected_head"]
+    data = {key: value for key, value in prepared.items() if key not in {"records", "semantic_events", "expected_head"}}
+    data.update(status="merged", base_revision_id=request["base_revision_id"],
+                base_publication_id=request["base_publication_id"],
+                previous_revision_id=previous["revision_id"], previous_publication_id=previous["publication_id"],
+                rebased_onto=previous, accepted_revision_id=prepared["canonical_document"]["parent_revision"]["revision_id"],
+                publisher=capture["context"]["publisher"], commands=candidate["commands"],
+                label=records["label"], merge_mode=records["merge_mode"],
+                **{key: request[key] for key in ("source", "rationale", "group_id")})
+    reader = {**_history_metadata(request, data), "recorder_abi": 2 if any(
+        "physical_ref" in binding for record in records["commands"] for binding in record["bindings"]) else 1,
+              "commands": candidate["commands"], "base_revision_id": request["base_revision_id"],
+              "base_publication_id": request["base_publication_id"]}
+    assert "steps" in request and "steps" not in reader
+    assert execution is not None, "the moved-head capture retains the row its replay needs"
+    assert observed == [(canonical_json(reader), False)]
+    with pytest.raises(ValueError, match="historical sequential proof is missing"):
+        store._verify_accepted_replay(None, None, data, _history_metadata(request, data), reader,
+                                      {"records": records, "expected_head": previous,
+                                       "canonical_document": prepared["canonical_document"]},
+                                      captured_sequence["source"], captured_sequence["head_document"],
+                                      continuations, {})

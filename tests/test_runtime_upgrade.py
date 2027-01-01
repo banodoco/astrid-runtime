@@ -40,6 +40,8 @@ def _walk_back_to_v27(connection):
     connection.execute("PRAGMA foreign_keys=OFF")
     _remove_timeline_commit_schema(connection)
     connection.execute("DROP INDEX IF EXISTS idx_generations_gen")
+    # The revision page index layer belongs to U33 alone, so no earlier layout carries it.
+    connection.execute("DROP INDEX IF EXISTS idx_parent_composition_revisions_page")
     connection.execute("DROP TABLE user_app_state")
     connection.execute("ALTER TABLE timelines DROP COLUMN name")
     connection.execute("DROP INDEX IF EXISTS idx_tasks_retention")
@@ -296,6 +298,8 @@ def _canonical_fixture(root, version):
     try:
         if version < 32:
             connection.execute("DROP INDEX IF EXISTS idx_generations_gen")
+        if version < 33:
+            connection.execute("DROP INDEX IF EXISTS idx_parent_composition_revisions_page")
         if version < 28:
             _walk_back_to_v27(connection)  # also drops user_app_state and timelines.name
         else:
@@ -415,10 +419,14 @@ R18_U33_FINGERPRINT = "6ed4d1f145aa5fd8d9691b8b7d072f4e176ad857d4dda586f72b4a64c
 def _unpinned_canonical_digest(connection):
     """canonical_manifest's digest of an inventory it refuses to classify."""
     from runtime_protocol.history_guards import TIMELINE_HISTORY_TRIGGER_SQL, history_guard_manifest
+    from runtime_protocol.timeline_catalog import REVISION_PAGE_INDEX_SQL, revision_page_index_manifest
     from runtime_protocol.v33_manifest import _FORMAT, _objects
 
     ignored = tuple(TIMELINE_HISTORY_TRIGGER_SQL) if history_guard_manifest(connection)["version"] == 1 else ()
-    data = {"format_id": _FORMAT, "version": 33, "objects": _objects(connection, ignored_guards=ignored)}
+    ignored_indexes = (tuple(REVISION_PAGE_INDEX_SQL)
+                       if revision_page_index_manifest(connection)["version"] == 1 else ())
+    data = {"format_id": _FORMAT, "version": 33,
+            "objects": _objects(connection, ignored_guards=ignored, ignored_indexes=ignored_indexes)}
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
