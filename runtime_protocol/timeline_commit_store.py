@@ -1992,11 +1992,17 @@ class TimelineCommitStore:
                 sequential = inputs._validate_sequential_execution(
                     prepared, source, base, continuations, history,
                 )
+            # The Runtime's own predicate names the moved-head staged-alias case
+            # that cannot use the old ABI; every other batch replays from its
+            # accepted records alone.  Retain a request-private proof row only
+            # when the predicate requires one, so a same-head batch stops writing
+            # a row proportional to the whole document.
             from .timeline_commit_auth import sequential_proof_required
-            if sequential is None and sequential_proof_required(prepared, source, continuations):
+            required = sequential_proof_required(prepared, source, continuations)
+            if sequential is None and required:
                 reject("sequential_proof_unavailable", "moved-head staged physical input requires private sequential proof")
             validate(request, prepared, source, base, continuations, history, sequential=sequential)
-            if sequential is not None:
+            if required:
                 execution = {"capture": sequential["retained_capture"], "prepared": prepared}
         elif any("physical_ref" in binding for record in commands for binding in record["bindings"]):
             reject("invalid_records", "physical bindings require authoritative steps", status=422)
