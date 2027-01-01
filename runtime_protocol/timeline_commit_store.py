@@ -101,6 +101,28 @@ def _same_store_version(before, after, *, allow_checkpoint=False):
     return True
 
 
+def _replays_from_accepted_records(request, prepared, source, base, continuations, history):
+    """Whether the accepted records alone replay this batch.
+
+    The request-private ``_sequential_execution`` row is retained for exactly
+    the batches the old ABI cannot replay on its own: the moved-head
+    staged-alias case, whose input binding names a physical revision outside
+    ``images(source)``, is refused with "provider alias is outside its
+    authenticated boundary". Asking the same no-proof validator that
+    ``_verify_accepted_replay`` asks keeps the write side in step with the
+    read side; ``sequential_proof_required`` names only one way a batch can
+    need the row, so it can neither retain nor elide one by itself.
+    """
+    from .timeline_commit import CommitRejected
+    from .timeline_commit_auth import validate
+
+    try:
+        validate(request, prepared, source, base, continuations, history, sequential=None)
+    except CommitRejected:
+        return False
+    return True
+
+
 def _head_busy(site, moved, error=HeadBusyError):
     """The retryable refusal for inputs that moved while a request verified them."""
     _LOGGER.warning("accepted commit inputs changed during verification at %s: moved %s", site, moved)
@@ -1168,10 +1190,9 @@ class TimelineCommitStore:
                 metadata[_PRIVATE_EXECUTION], row, edge, data, prepared, original, source,
                 continuations, history,
             )
-        else:
-            from .timeline_commit_auth import sequential_proof_required
-            if sequential_proof_required(prepared, source, continuations):
-                raise ValueError("historical sequential proof is missing")
+        elif not _replays_from_accepted_records(replay_request, prepared, source, original,
+                                               continuations, history):
+            raise ValueError("historical sequential proof is missing")
         validate(replay_request, prepared, source, original, continuations, history, sequential=sequential)
 
     def _historical_sequential(self, execution, row, edge, data, accepted, base, source, continuations, history):
@@ -1992,17 +2013,18 @@ class TimelineCommitStore:
                 sequential = inputs._validate_sequential_execution(
                     prepared, source, base, continuations, history,
                 )
-            # The Runtime's own predicate names the moved-head staged-alias case
-            # that cannot use the old ABI; every other batch replays from its
-            # accepted records alone.  Retain a request-private proof row only
-            # when the predicate requires one, so a same-head batch stops writing
-            # a row proportional to the whole document.
+            # Retain the request-private proof row exactly for the batches whose
+            # accepted records alone cannot replay (the moved-head staged-alias
+            # case), so a same-head atomic batch still writes no row
+            # proportional to the whole document. ``sequential is None`` already
+            # replays by definition: the no-proof validator below just ran.
             from .timeline_commit_auth import sequential_proof_required
             required = sequential_proof_required(prepared, source, continuations)
             if sequential is None and required:
                 reject("sequential_proof_unavailable", "moved-head staged physical input requires private sequential proof")
             validate(request, prepared, source, base, continuations, history, sequential=sequential)
-            if required:
+            if sequential is not None and not _replays_from_accepted_records(
+                    request, prepared, source, base, continuations, history):
                 execution = {"capture": sequential["retained_capture"], "prepared": prepared}
         elif any("physical_ref" in binding for record in commands for binding in record["bindings"]):
             reject("invalid_records", "physical bindings require authoritative steps", status=422)
