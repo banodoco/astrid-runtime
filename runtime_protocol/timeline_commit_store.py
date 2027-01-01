@@ -84,7 +84,16 @@ def _same_store_version(before, after, *, allow_checkpoint=False):
     for index, (old, new) in enumerate(zip(before[3], after[3])):
         if old is None or new is None:
             if old is not new:
-                return False
+                # A DB-only fresh copy lazily gains WAL/SHM sidecars on
+                # first access, and the baseline sample stats the files
+                # before its own data_version pragma creates them. An
+                # empty WAL (or any SHM, whose size never counts) appearing
+                # with unchanged counters cannot hide a committed write.
+                if not (allow_checkpoint and old is None and index in (1, 2)
+                        and new[-2] in (0, after[4])
+                        and (sys.platform == "win32" or not new[-1] & 0o022)
+                        and (index == 2 or new[2] == 0)):
+                    return False
             continue
         # Device/inode and owner/mode remain trust boundaries. SQLite may
         # rewrite DB bytes while checkpointing, and WAL can be reset in place.
@@ -181,6 +190,33 @@ def _head_busy(site, moved, error=HeadBusyError):
 
 class _PostReadMovement(HeadBusyError):
     """The counters moved between the released snapshot and its final sample."""
+
+
+def _receipt_rowids(connection, noted):
+    """Note in one pass where the receipt of each accepted publication sits, or None if several carry its id.
+
+    txn_id has no index and SQLite stores it behind a whole document, so one
+    lookup by txn_id alone reads every receipt in the realm. Any write drops
+    what is noted here, our own commits included. So a rowid is only used on
+    the exact table it was read from, and never vouches for one of several.
+    SQLite compares the ids, as it does in that lookup. Reading them here would
+    let one damaged receipt, of any command, stop everyone else's.
+    """
+    if not noted:
+        found = {}
+        for publication_id, rowid in connection.execute(
+                "SELECT publication_id, command_idempotency.rowid FROM command_idempotency "
+                "CROSS JOIN timeline_commit_history ON publication_id=txn_id"):
+            found[publication_id] = None if publication_id in found else rowid
+        noted.update(found)
+    return noted
+
+
+def _receipts(connection, publication_id, rowid):
+    """The receipts of one publication, first where it was noted. Only the full lookup may find none or several."""
+    query = "SELECT * FROM command_idempotency WHERE txn_id=?"
+    noted = [] if rowid is None else connection.execute(query + " AND rowid=?", (publication_id, rowid)).fetchall()
+    return noted or connection.execute(query, (publication_id,)).fetchall()
 
 
 def request_identity(context):
@@ -457,7 +493,8 @@ class TimelineCommitStore:
         with self.store._mutex:
             self._replay_memo.clear()
             self._history_state = {key: {} for key in
-                                   ("records", "entries", "closures", "heads", "chains", "chain_tails", "events", "objects")}
+                                   ("records", "entries", "closures", "heads", "chains", "chain_tails", "events", "objects",
+                                    "receipts")}
             self._replay_generation += 1
 
     def _physical_version(self):
@@ -768,6 +805,7 @@ class TimelineCommitStore:
                 # The mutex and SQLite write transaction fence this phase;
                 # rollback or any exception discards every provisional value.
                 self._history_state["heads"].clear()
+                self._history_state["receipts"].clear()
             else:
                 self.clear_replay_memo()
             self._replay_store_version = version
@@ -810,6 +848,7 @@ class TimelineCommitStore:
                 self.clear_replay_memo()
             self._replay_store_version = committed
             self._history_state["heads"].clear()
+            self._history_state["receipts"].clear()
         finally:
             self._acceptance_transaction = False
             self._verification.current["accepting"] = False
@@ -824,8 +863,13 @@ class TimelineCommitStore:
         self._verification.current = current
         try:
             yield
-        except BaseException:
-            self.clear_replay_memo()
+        except BaseException as exc:
+            # A refusal (CommitRejected) accepted nothing, so proofs verified
+            # before it remain fenced by the store version on the next read.
+            # Every other failure still discards all retained proofs.
+            from .timeline_commit import CommitRejected
+            if not isinstance(exc, CommitRejected):
+                self.clear_replay_memo()
             raise
         finally:
             current["verified"].clear()
@@ -950,6 +994,10 @@ class TimelineCommitStore:
         self._verify_accepted(row, edge, allow_archived=True)
         return self._envelope(row, edge["project_id"])
 
+    def _receipt(self, publication_id):
+        rowid = _receipt_rowids(self.store.conn, self._history_state["receipts"]).get(publication_id)
+        return next(iter(_receipts(self.conn, publication_id, rowid)), None)
+
     @_evaluation
     def _verify_accepted(self, row, edge, *, allow_archived=False, selected_head=False):
         from .timeline_commit import CommitRejected
@@ -994,7 +1042,7 @@ class TimelineCommitStore:
                 node = traversal["pending"].popleft()
                 traversal["current"] = node
                 ledger, history, archived = traversal["nodes"][node]
-                live_ledger = self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=?", (node[2],)).fetchone()
+                live_ledger = self._receipt(node[2])
                 live_history = self.conn.execute("SELECT * FROM timeline_commit_history WHERE publication_id=?", (node[2],)).fetchone()
                 if (live_ledger is None or live_history is None
                         or dict(live_ledger) != dict(ledger) or dict(live_history) != dict(history)):
@@ -1218,10 +1266,17 @@ class TimelineCommitStore:
             rows = self._history_prefix_rows("history",
                 "SELECT * FROM timeline_commit_history WHERE project_id=? AND timeline_id=? "
                 "AND project_seq>? AND project_seq<=? ORDER BY project_seq", (*scope, low, ordinal))
-            ledgers = {row["txn_id"]: dict(row) for row in self._history_prefix_rows("receipt",
-                "SELECT * FROM command_idempotency WHERE txn_id IN (SELECT publication_id "
-                "FROM timeline_commit_history WHERE project_id=? AND timeline_id=? AND project_seq>? AND project_seq<=?)",
-                (*scope, low, ordinal))}
+            query = ("SELECT * FROM command_idempotency WHERE txn_id IN (SELECT publication_id "
+                     "FROM timeline_commit_history WHERE project_id=? AND timeline_id=? AND project_seq>? AND project_seq<=?)")
+            parameters = (*scope, low, ordinal)
+            noted = _receipt_rowids(self.store.conn, self._history_state["receipts"])
+            rowids = [noted.get(row["publication_id"]) for row in rows]
+            receipts = [] if None in rowids else self._history_prefix_rows(
+                "receipt", query + " AND rowid IN (SELECT value FROM json_each(?))", (*parameters, json.dumps(rowids)))
+            if len(receipts) != len(rows):
+                # One is missing, doubled or no longer where it was noted. Look at them all.
+                receipts = self._history_prefix_rows("receipt", query, parameters)
+            ledgers = {row["txn_id"]: dict(row) for row in receipts}
             for row in rows:
                 chains[(*scope, row["project_seq"])] = previous
                 # Hash the actual stored JSON strings, including legacy rows;
@@ -1480,12 +1535,11 @@ class TimelineCommitStore:
                 reject("history_unavailable", diagnostic_reason="store_head_revision_mismatch")
             from .timeline_catalog import verify_catalog_tail
             from .timeline_commit_baseline import _shot_projection, _text_bindings
-            ledger = self.conn.execute("SELECT resulting_stream_seq, last_project_seq FROM command_idempotency WHERE txn_id=?",
-                                       (row["publication_id"],)).fetchone()
+            ledger = self._receipt(row["publication_id"])
             try:
                 events = self._event_prefix(project_id, timeline_id)
-                catalog = verify_catalog_tail(self.conn, project_id, timeline_id, events, ledger[0], ledger[1],
-                                              legacy=entry["intent"] == "legacy_unknown")
+                catalog = verify_catalog_tail(self.conn, project_id, timeline_id, events, ledger["resulting_stream_seq"],
+                                              ledger["last_project_seq"], legacy=entry["intent"] == "legacy_unknown")
                 if catalog:
                     document = self.revision_closure(project_id, timeline_id, row["revision_id"])
                     if entry["intent"] == "recorded" and document != entry["receipt"]["result"]["canonical_document"]:
@@ -1541,7 +1595,7 @@ class TimelineCommitStore:
             if row is None:
                 reject("history_unavailable", diagnostic_reason="store_history_entry_missing")
             assert row is not None
-            ledger = self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=?", (publication_id,)).fetchone()
+            ledger = self._receipt(publication_id)
             if ledger is None or ledger["first_project_seq"] != row["project_seq"]:
                 reject("history_unavailable", diagnostic_reason="store_history_ledger_mismatch")
             assert ledger is not None
@@ -1756,11 +1810,15 @@ class TimelineCommitStore:
                 if actual != (expected if expected else (None, None)):
                     raise ValueError("history ancestry mismatch")
                 previous[key] = (edge["publication_id"], edge["revision_id"])
-                ledger = self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=?", (edge["publication_id"],)).fetchall()
+                rowid = _receipt_rowids(self.conn, self._history_state["receipts"]).get(edge["publication_id"])
+                ledger = _receipts(self.conn, edge["publication_id"], rowid)
                 if len(ledger) != 1 or ledger[0]["first_project_seq"] != edge["project_seq"]:
                     raise ValueError("history receipt missing or ambiguous")
                 if edge["intent"] == "recorded":
-                    self._verify_accepted(ledger[0], edge)
+                    # An archived timeline's accepted history is still part of
+                    # the realm and must still verify; archiving it must not
+                    # turn its commits into "corrupt" records at startup.
+                    self._verify_accepted(ledger[0], edge, allow_archived=True)
                     self._verify_inputs(json.loads(ledger[0]["result_json"])["canonical_document"])
                 elif edge["records_json"] is not None or ledger[0]["command_kind"] != "parent_composition.publish":
                     raise ValueError("invented legacy provenance")
@@ -2168,7 +2226,8 @@ class TimelineCommitStore:
             row = self.conn.execute("SELECT project_id FROM project_shots WHERE id=?", (image["shot_id"],)).fetchone()
             if row is not None:
                 if row["project_id"] != project:
-                    reject("destination_occupied")
+                    reject("destination_occupied",
+                           f"destination_occupied: conflicting shot id: {image['shot_id']}")
                 occupied.add(image["shot_id"])
         allocations = self._materializations(context, prepared, inputs)
         if not writes and not claims:
@@ -2179,7 +2238,8 @@ class TimelineCommitStore:
         for shot in fresh:
             for row in self.conn.execute("SELECT project_id FROM shot_revisions WHERE shot_id=?", (shot,)):
                 if row["project_id"] != project:
-                    reject("destination_occupied")
+                    reject("destination_occupied",
+                           f"destination_occupied: conflicting shot id: {shot}")
                 occupied.add(shot)
         heads = {shot: self.conn.execute("SELECT revision_id FROM shot_revision_heads WHERE shot_id=? AND project_id=?",
                                         (shot, project)).fetchone() for shot in occupied}
@@ -2202,7 +2262,8 @@ class TimelineCommitStore:
             requested = [p for c in command_leaves(context["request"]["commands"])
                          if c["op"] == "timeline.inverse" for p in c["args"]["publications"]]
             if requested != prepared["records"]["undo_of"]:
-                reject("destination_occupied")
+                reject("destination_occupied",
+                       "destination_occupied: conflicting shot id(s): " + ", ".join(sorted(occupied)))
 
             def edges(value):
                 return {o["occurrence_id"]: (o["shot_id"], o["shot_revision_id"])
@@ -2255,7 +2316,9 @@ class TimelineCommitStore:
                             authorized.add(shot)
                 cursor = previous
             if occupied or remaining:
-                reject("destination_occupied")
+                reject("destination_occupied",
+                       ("destination_occupied: conflicting shot id(s): " + ", ".join(sorted(occupied))
+                        if occupied else "destination_occupied"))
         destinations, fresh_items = {}, set()
         old_items = {s["shot_id"]: {i.get("item_id", i.get("id")) for i in s["payload"].get("items", [])}
                      for s in current["shot_revisions"]}
@@ -2324,7 +2387,8 @@ class TimelineCommitStore:
                 shot = root_identity(ref)[1]
                 if (self.conn.execute("SELECT 1 FROM project_shots WHERE id=?", (shot,)).fetchone()
                         or self.conn.execute("SELECT 1 FROM shot_revisions WHERE shot_id=?", (shot,)).fetchone()):
-                    reject("destination_occupied")
+                    reject("destination_occupied",
+                           f"destination_occupied: conflicting shot id: {shot}")
             elif kind == "item":
                 if (self.conn.execute("SELECT 1 FROM shot_items WHERE id=?", (ref,)).fetchone()
                         or self.conn.execute("SELECT 1 FROM shot_revisions s, json_each(s.payload_json, '$.items') i "
@@ -2386,10 +2450,12 @@ class TimelineCommitStore:
                     return replay
                 if context["request"].get("dry_run", False):
                     reject("dry_run_accept", status=422)
-                self._check_context(context)
-                self._check_head(context, prepared["expected_head"])
-                self._check_shot_destinations(context, prepared, inputs)
-                candidate, execution = self._validate(context, prepared, inputs)
+                from .timeline_commit_execution import commit_stage
+                with commit_stage("runtime_checks"):
+                    self._check_context(context)
+                    self._check_head(context, prepared["expected_head"])
+                    self._check_shot_destinations(context, prepared, inputs)
+                    candidate, execution = self._validate(context, prepared, inputs)
                 # Validation has accepted these exact records. Physical bindings
                 # identify the v2 recorder; native coverage completeness is not
                 # a separate submit-time obligation.
@@ -2400,29 +2466,31 @@ class TimelineCommitStore:
                     prepare_reference_projection,
                 )
                 reference_projection = None
-                try:
-                    previous_document = self.revision_closure(
-                        request["project_id"], request["timeline_id"], previous["revision_id"]
-                    )
-                    timeline = self.conn.execute(
-                        "SELECT version FROM timelines WHERE id=? AND project_id=?",
-                        (request["timeline_id"], request["project_id"]),
-                    ).fetchone()
-                    reference_projection = prepare_reference_projection(
-                        self.conn, candidate["canonical_document"], previous_document,
-                        next_version=int(timeline["version"]) + 1,
-                    )
-                except ReferenceProjectionError as exc:
-                    reject(exc.reason, exc.message, status=exc.status,
-                           diagnostic_reason=(
-                               "store_reference_projection_prepare_history"
-                               if exc.reason == "history_unavailable" else None
-                           ))
+                with commit_stage("base_load"):
+                    try:
+                        previous_document = self.revision_closure(
+                            request["project_id"], request["timeline_id"], previous["revision_id"]
+                        )
+                        timeline = self.conn.execute(
+                            "SELECT version FROM timelines WHERE id=? AND project_id=?",
+                            (request["timeline_id"], request["project_id"]),
+                        ).fetchone()
+                        reference_projection = prepare_reference_projection(
+                            self.conn, candidate["canonical_document"], previous_document,
+                            next_version=int(timeline["version"]) + 1,
+                        )
+                    except ReferenceProjectionError as exc:
+                        reject(exc.reason, exc.message, status=exc.status,
+                               diagnostic_reason=(
+                                   "store_reference_projection_prepare_history"
+                                   if exc.reason == "history_unavailable" else None
+                               ))
                 data = _accepted_result(context, prepared, candidate)
                 self._verification.current["accepting"] = True
-                self._persist_closure(candidate["canonical_document"])
-                result = self._publish(context, data, previous, prepared["records"], prepared["semantic_events"],
-                                       recorder_abi=recorder_abi, execution=execution)
+                with commit_stage("store_write"):
+                    self._persist_closure(candidate["canonical_document"])
+                    result = self._publish(context, data, previous, prepared["records"], prepared["semantic_events"],
+                                           recorder_abi=recorder_abi, execution=execution)
                 from .timeline_commit_reference_projection import (
                     apply_reference_projection,
                 )
@@ -2606,7 +2674,9 @@ class TimelineCommitStore:
         seq = self.conn.execute("SELECT COUNT(*) FROM timeline_events WHERE timeline_id=?", (timeline_id,)).fetchone()[0]
         publication_id = self.store._record_command_receipt("timeline.commit", scope(context), context["idempotency_key"], context["request_hash"],
             data, project_id=project_id, event_ids=event_ids, primary_stream_id=timeline_id, resulting_stream_seq=seq)
-        ledger = self.conn.execute("SELECT * FROM command_idempotency WHERE txn_id=?", (publication_id,)).fetchone()
+        ledger = self.conn.execute("SELECT * FROM command_idempotency WHERE command_kind='timeline.commit' "
+                                   "AND aggregate_id=? AND idempotency_key=?",
+                                   (scope(context), context["idempotency_key"])).fetchone()
         self.conn.execute("INSERT INTO timeline_commit_history VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (publication_id, project_id, timeline_id, revision_id, previous["publication_id"] if previous else None,
              previous["revision_id"], "recorded", canonical_json(records),

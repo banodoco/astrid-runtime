@@ -9,6 +9,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "packages" / "python"))
 from astrid_runtime_client import ApiError, WorkspaceClient  # noqa: E402
+from http_helpers import client_receiving_authority
 from runtime_protocol.errors import ValidationError
 from runtime_protocol.daemon import RuntimeDaemon
 from runtime_protocol.service import RuntimeService, _canonical_managed_output_filename
@@ -309,7 +310,7 @@ def test_generated_http_export_replay_conflict_and_durable_event(tmp_path: Path)
             )
         assert unsafe_name.value.status == 409
 
-        events, _ = client.list_run_events(task["run"]["id"])
+        events, _ = client.list_run_events(task["run"]["id"], expected_authority=client_receiving_authority(client))
         exported_events = [event for event in events if event.event_type == "managed_output.exported"]
         assert len(exported_events) == 2
         assert exported_events[0].payload["export_id"] == result["export_id"]

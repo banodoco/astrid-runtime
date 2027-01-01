@@ -1306,10 +1306,13 @@ def test_update_request_makes_temporary_folder_owner_only_not_validate_only(tmp_
         world.stop()
 
 OBSERVED_OPERATION_ID = "3" * 32
-# Generated from the versioned contract after I18 added the stuck-task and
-# stop-confirmation schemas. Update status sits outside the contract, so
-# observed_job must leave this schema digest unchanged.
-BASE_SCHEMA_DIGEST = "sha256:b5c178e460975878651bbacd35813e0338dab26599d8c2c964b2a27ca30c3e61"
+# Generated from the versioned contract after Plan 80 (IP-2) added the
+# cloneProjectMedia route and its schemas to workspace-v1.yaml, re-pinning the
+# OpenAPI document and its schemas on top of Plan 35 (S35-2b3-runtime), which
+# made expected_authority mandatory on the bound enumeration and lifecycle-event
+# reads. Update status sits outside the contract, so observed_job must leave this
+# schema digest unchanged.
+BASE_SCHEMA_DIGEST = "sha256:5ccd314a0125039ad7261b51efd03b114a4a56c98c853e2ce00d527fb4409407"
 
 
 def _observed(state="failed", **fields):

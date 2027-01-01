@@ -21,8 +21,8 @@ import threading
 import time
 import traceback
 
-from runtime_protocol import platform
-from runtime_protocol.errors import AuthorizationError, ConflictError
+from runtime_protocol import linux_process_binding, platform
+from runtime_protocol.errors import AuthorizationError, ConflictError, InvalidRequestError
 from runtime_protocol.lifecycle import assert_interruption_safe
 from .identity import normalize_startup_identity
 from .paths import INSTALL_RECORD_OWNER, _install_record_path
@@ -40,7 +40,8 @@ _STATUS_REASONS = frozenset({"busy", "autostart-off", "unsupported-service-manag
 _SETTLED_REFUSAL_REASONS = frozenset({"windows-upgrade-unsupported"})
 # GET /v1/update/status may also say these; a helper or POST refusal may not.
 # "source" is the POST refusal's own reason; "none" means the Runtime can update.
-_REPORTED_REASONS = _STATUS_REASONS | {"needs-repair", "managed-elsewhere", "source"}
+# "local-launcher" is status-only too: POST keeps refusing a source Runtime with source.
+_REPORTED_REASONS = _STATUS_REASONS | {"needs-repair", "managed-elsewhere", "source", "local-launcher"}
 
 
 class UpdateRefusal(ConflictError):
@@ -109,6 +110,27 @@ def _assert_autostart_supported(selected, *, post=False):
 _SELF_UPDATE_ACTIONS = frozenset({"availability", "reconcile", "prepare", "accept", "launch"})
 
 
+# Pack management v1 is one fixed JSON operation served beside the installer
+# update routes. It dispatches to its own helper in the selected installation,
+# which owns the transaction; the Runtime only validates the envelope, requires
+# change permission at the door and cancels locally.
+PACK_MANAGEMENT_VERSION = 1
+PACK_MANAGEMENT_HELPER = "astrid.installer.pack_management"
+_PACK_MANAGEMENT_ACTIONS = frozenset({"view", "choices", "preview", "commit", "cancel"})
+_PACK_MANAGEMENT_SELECTION_ACTIONS = frozenset({"preview", "commit"})
+# The fixed envelope: exactly these fields, per action, and nothing else.
+_PACK_MANAGEMENT_FIELDS = {
+    "view": frozenset({"version", "action"}),
+    "choices": frozenset({"version", "action"}),
+    "preview": frozenset({"version", "action", "revision", "selected", "declined", "restored"}),
+    "commit": frozenset({"version", "action", "revision", "selected", "declined", "restored", "identities", "review", "attempt_id"}),
+    "cancel": frozenset({"version", "action", "attempt_id"}),
+}
+_PACK_MANAGEMENT_ATTEMPT_ID = re.compile(r"[0-9a-f]{32}")
+_PACK_MANAGEMENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~:-]{0,255}")
+_PACK_MANAGEMENT_IDENTITIES = 64
+
+
 # Status reuses the helper's availability answer for this long when nothing changes, and
 # re-observes a possibly dead worker at most this often while an update job is unresolved.
 _AVAILABILITY_TTL = 300.0
@@ -171,6 +193,39 @@ def _availability_fingerprint(home, key):
     return (key, tuple(_stat_signature(path) for path in files)), unresolved
 
 
+def _parent_command_line():
+    """The command line of the process that started this one, or None where it cannot be read."""
+    if sys.platform == "linux":
+        return linux_process_binding.parent_command_line()
+    if sys.platform == "darwin":
+        try:
+            # ps prints one command line, so a path with a space reads as several words. The
+            # launcher's own arguments are plain words, which is all _launcher_command reads.
+            listing = subprocess.run(["/bin/ps", "-ww", "-o", "command=", "-p", str(os.getppid())],
+                                     stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                     timeout=10, check=True).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return listing.split() or None
+    # Windows publishes no parent command line this can read; ownership stays unproven there.
+    return None
+
+
+def _launcher_command(argv):
+    """Whether `argv` is the dev:local launcher's command that starts or restarts the Runtime.
+
+    astrid-app scripts/dev-local-workspace.mjs (runtimeCommand) runs `astrid-runtime up
+    --profile astrid --data-root <root> [--source-manifest <file>] --hosted-origin <origin>
+    --json`, and `restart` carries the same arguments. A service manager's `run`, Pinokio's
+    start and a terminal `astrid-runtime up --profile astrid` never carry that combination.
+    """
+    if not argv:
+        return False
+    profile_astrid = any(argv[index:index + 2] == ["--profile", "astrid"] for index in range(len(argv) - 1))
+    return (profile_astrid and {"--data-root", "--hosted-origin", "--json"} <= set(argv)
+            and bool({"up", "restart"} & set(argv)))
+
+
 class UpdateAdmission:
     def __init__(self, daemon, launcher=None):
         self.daemon = daemon
@@ -181,6 +236,10 @@ class UpdateAdmission:
         # The last helper answer and the install state it was read from. Status polls reuse
         # it while that state is unchanged, so a steady poll starts no helper (UR-R2.4).
         self._availability_cache = None
+        # The launcher starts the Runtime through `astrid-runtime up`, a CLI that exits once the
+        # owner is ready, so its command line is readable only while this daemon starts. A poll
+        # never re-reads it: the parent is gone by then, and no file or environment flag stands in.
+        self._launcher_started = _launcher_command(_parent_command_line())
 
     def status(self):
         """Project update availability without admitting or reconciling an update."""
@@ -224,6 +283,10 @@ class UpdateAdmission:
             available = False
             candidate = refusal.details.get("reason")
             reason = "managed-elsewhere" if candidate == "pinokio" else candidate
+            if candidate == "source" and self._launcher_started:
+                # POST keeps the source refusal; only GET names the launcher that owns this
+                # Runtime, so the App asks for npm run update instead of the hosted Update now.
+                reason = "local-launcher"
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             available = False
         if available and _installer_lock_held(home):
@@ -412,6 +475,22 @@ class UpdateAdmission:
             finally:
                 platform.unlock_file(stream.fileno())
 
+    def pack_management_installation(self):
+        """The selected installation's (python, agent, runtime) when it carries the
+        pack-management helper, else None.
+
+        Reads only the selection and install records, starts nothing and never
+        raises: an unreadable or helper-less installation simply omits support.
+        """
+        try:
+            selection = self._selection(allow_pending=True, require_autostart=False)
+        except (UpdateRefusal, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return None
+        python, agent, runtime = selection[2:5]
+        if python is None or not _pack_management_helper_path(agent).is_file():
+            return None
+        return python, agent, runtime
+
     def request(self):
         if not self._lock.acquire(blocking=False):
             raise UpdateRefusal("update-busy", "An update request is already being prepared.")
@@ -590,6 +669,177 @@ def update_admission(daemon):
     return daemon.update_admission
 
 
+class PackManagementRefusal(ConflictError):
+    """A pack-management v1 operation the selected installation cannot serve."""
+
+    def __init__(self, reason, message):
+        super().__init__(message, details={"reason": reason})
+
+
+def _pack_management_helper_path(agent):
+    # The managed helper entry beside astrid/installer/update_job.py in the
+    # selected installation's Agent checkout.
+    return Path(agent) / "astrid" / "installer" / "pack_management.py"
+
+
+def _pack_management_ids(value, field):
+    if not isinstance(value, list) or len(value) > _PACK_MANAGEMENT_IDENTITIES:
+        raise InvalidRequestError(f"pack management {field} must be a bounded list of ids")
+    ids = []
+    for item in value:
+        if not isinstance(item, str) or not _PACK_MANAGEMENT_ID.fullmatch(item):
+            raise InvalidRequestError(f"pack management {field} must contain ids only")
+        ids.append(item)
+    if len(set(ids)) != len(ids):
+        raise InvalidRequestError(f"pack management {field} must not repeat an id")
+    return ids
+
+
+def _pack_management_identities(value):
+    if not isinstance(value, dict) or len(value) > _PACK_MANAGEMENT_IDENTITIES:
+        raise InvalidRequestError("pack management identities must be a bounded object")
+    for pack_id, identity in value.items():
+        if (not isinstance(pack_id, str) or not _PACK_MANAGEMENT_ID.fullmatch(pack_id)
+                or not isinstance(identity, str) or not identity or len(identity) > 256):
+            raise InvalidRequestError("pack management identities must map pack ids to staged identities")
+    return dict(value)
+
+
+def _pack_management_review(value):
+    """Pass the bounded staged decision through intact. The Agent re-stages it."""
+    fields = {"commit", "release", "source", "decision", "roots", "staged", "removed", "dependents"}
+    if not isinstance(value, dict) or set(value) != fields:
+        raise InvalidRequestError("pack management requires the complete staged review")
+    for field in ("commit", "release", "source", "decision"):
+        pattern = r"[a-f0-9]{40}" if field == "commit" else r"[a-f0-9]{64}"
+        if not isinstance(value[field], str) or not re.fullmatch(pattern, value[field]):
+            raise InvalidRequestError(f"pack management review has invalid {field}")
+    review = dict(value)
+    for field in ("roots", "removed", "dependents"):
+        review[field] = _pack_management_ids(value[field], field)
+    review["staged"] = _pack_management_identities(value["staged"])
+    if any(not re.fullmatch(r"[a-f0-9]{64}", digest) for digest in review["staged"].values()):
+        raise InvalidRequestError("pack management review has an invalid staged digest")
+    if not review["roots"] or not set(review["roots"]).issubset(review["staged"]):
+        raise InvalidRequestError("pack management review is missing a staged root")
+    return review
+
+
+def _pack_management_payload(body):
+    """Validate the fixed pack-management v1 request envelope."""
+    if not isinstance(body, dict):
+        raise InvalidRequestError("pack management request must be a JSON object")
+    if type(body.get("version")) is not int or body["version"] != PACK_MANAGEMENT_VERSION:
+        raise InvalidRequestError("pack management version must be 1")
+    action = body.get("action")
+    if action not in _PACK_MANAGEMENT_ACTIONS:
+        raise InvalidRequestError("pack management action must be view, choices, preview, commit or cancel")
+    if set(body) - _PACK_MANAGEMENT_FIELDS[action]:
+        raise InvalidRequestError("pack management request has an unexpected field")
+    payload = {"version": PACK_MANAGEMENT_VERSION, "action": action}
+    if action in _PACK_MANAGEMENT_SELECTION_ACTIONS:
+        revision = body.get("revision")
+        if type(revision) is not int or revision < 0:
+            raise InvalidRequestError("pack management revision must be a non-negative integer")
+        payload["revision"] = revision
+        payload["selected"] = _pack_management_ids(body.get("selected"), "selected")
+        payload["declined"] = _pack_management_ids(body.get("declined"), "declined")
+        if "restored" in body:
+            payload["restored"] = _pack_management_ids(body["restored"], "restored")
+    if action == "commit":
+        payload["identities"] = _pack_management_identities(body.get("identities"))
+        payload["review"] = _pack_management_review(body.get("review"))
+    if action == "commit" or action == "cancel":
+        # The Agent helper's own contract: 32 lowercase hex, forwarded unchanged.
+        attempt_id = body.get("attempt_id")
+        if not isinstance(attempt_id, str) or not _PACK_MANAGEMENT_ATTEMPT_ID.fullmatch(attempt_id):
+            raise InvalidRequestError("pack management attempt_id must be 32 lowercase hex characters")
+        payload["attempt_id"] = attempt_id
+    return payload
+
+
+def _run_pack_management_helper(python, agent, runtime, payload):
+    """Run one pack-management action in the selected installation's Python.
+
+    A staged install runs its installed package. Prepending the checkout
+    shadows site-packages and prevents Agent from authenticating its own
+    version-owned release manifest. Never fall back to source in that case.
+    """
+    prefix = Path(python).parent.parent
+    if prefix.name == "py" and prefix.parent.parent.name == "versions":
+        script = (
+            "import sys; from pathlib import Path; "
+            "prefix = Path(sys.prefix); "
+            "prefix == Path(sys.executable).parent.parent or sys.exit(1); "
+            f"import {PACK_MANAGEMENT_HELPER} as helper; "
+            "Path(helper.__file__).resolve().is_relative_to(prefix) or sys.exit(1); "
+            "helper.main()"
+        )
+    else:
+        # Legacy checkout-only installations have no version-owned Python package.
+        script = ("import sys; sys.path[:0]=sys.argv[1:3]; "
+                  f"from {PACK_MANAGEMENT_HELPER} import main; main()")
+    env = {key: value for key, value in os.environ.items()
+           if key not in {"ASTRID_INSTALL_MANIFEST_URL", "PYTHONPATH", "PYTHONHOME"}}
+    try:
+        # The helper's bounded runtime is the authority: 300 seconds, however
+        # much shorter the caller's own request timeout (the client's is 30).
+        result = subprocess.run([str(python), "-I", "-B", "-c", script, str(agent), str(runtime)],
+                                input=json.dumps(payload), text=True, capture_output=True,
+                                timeout=300, env=env)
+    except (OSError, subprocess.SubprocessError):
+        # A selected interpreter that cannot start, or a helper that overruns,
+        # is an installation that cannot serve pack management: refuse cleanly
+        # rather than surfacing an internal error.
+        raise PackManagementRefusal(
+            "helper-unavailable", "Pack management is unavailable in this installation.") from None
+    try:
+        value = json.loads(result.stdout)
+    except (TypeError, json.JSONDecodeError):
+        raise PackManagementRefusal("helper-unavailable", "Pack management is unavailable in this installation.") from None
+    if result.returncode:
+        reason = value.get("reason") if isinstance(value, dict) else None
+        message = value.get("message") if isinstance(value, dict) else None
+        raise PackManagementRefusal(reason or "refused", message or "Pack management was refused.")
+    if not isinstance(value, dict):
+        raise PackManagementRefusal("helper-unavailable", "Pack management is unavailable in this installation.")
+    return value
+
+
+class PackManagementAdmission:
+    """Pack management v1 for the door: one fixed JSON operation.
+
+    The Runtime validates the envelope and cancels locally; the selected
+    installation's Python owns the view, the add/remove preview and the commit.
+    No installer record, pack inventory entry, lease or project element is
+    written here.
+    """
+
+    def __init__(self, daemon):
+        self.daemon = daemon
+
+    def request(self, body):
+        payload = _pack_management_payload(body)
+        if payload["action"] == "cancel":
+            # Cancellation is local: an attempt holds nothing durable to release.
+            return {"version": PACK_MANAGEMENT_VERSION, "cancelled": True,
+                    "attempt_id": payload["attempt_id"]}
+        installation = self._installation()
+        if installation is None:
+            raise PackManagementRefusal("helper-unavailable", "Pack management is unavailable in this installation.")
+        return _run_pack_management_helper(*installation, payload)
+
+    def _installation(self):
+        admission = getattr(self.daemon, "update_admission", None)
+        return admission.pack_management_installation() if admission is not None else None
+
+
+def pack_management_admission(daemon):
+    if daemon is None:
+        raise AuthorizationError("pack management owner context is unavailable")
+    return PackManagementAdmission(daemon)
+
+
 _JOB_STATES = {"accepted", "launching", "active", "updated", "rolled_back", "failed", "recovery-needed"}
 def _read_bounded_object(path):
     try:
@@ -669,18 +919,18 @@ def read_update_status(home=None, *, available=False, reason=None, self_update=F
     the Agent's availability reply is applied read-only; nothing is written.
 
     State recovery-needed says what POST /v1/update says for the same cause, never a policy
-    reason such as autostart-off. A source or Pinokio Runtime keeps source or managed-elsewhere,
-    which POST refuses with before any recovery. Otherwise: busy with remediation M1 (wait while another request holds
-    the update lock), as the route normalizes a recovery refusal; or needs-repair where
-    install.json, the journal or the selection is unreadable or mismatched, which POST
-    refuses as selection-or-inputs-invalid.
+    reason such as autostart-off. A source, launcher-started or Pinokio Runtime keeps source,
+    local-launcher or managed-elsewhere, which POST refuses with before any recovery.
+    Otherwise: busy with remediation M1 (wait while another request holds the update lock), as
+    the route normalizes a recovery refusal; or needs-repair where install.json, the journal or
+    the selection is unreadable or mismatched, which POST refuses as selection-or-inputs-invalid.
     """
     result = dict(_read_update_status(home, available=available, observed_job=observed_job))
     cause = result.pop("_cause", None)
     result["self_update"] = self_update is True
     if result.get("state") == "recovery-needed":
-        if reason in {"source", "managed-elsewhere"}:
-            # POST refuses a source or Pinokio Runtime by identity, before any recovery.
+        if reason in {"source", "managed-elsewhere", "local-launcher"}:
+            # POST refuses a source or launcher-owned Runtime by identity, before any recovery.
             result["reason"] = reason
         elif cause == "unreadable" or selection_unreadable:
             result["reason"] = "needs-repair"

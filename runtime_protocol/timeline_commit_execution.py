@@ -38,6 +38,14 @@ _TIMING_FIELDS = (
     "service_admission",
     "initial_replay_lookup",
     "provider_commit",
+    "base_load",
+    "runtime_checks",
+    "store_write",
+    "delta_gate",
+    "compile_evaluate",
+    "document_build",
+    "reader_check",
+    "records",
     "port_store_accept",
     "close",
     "durable_reconciliation",
@@ -163,6 +171,8 @@ class CommitTiming:
             return {"unattributed": 0}
         origin, end = self._origin_ns, self._ended_ns
         priority = (
+            "delta_gate", "compile_evaluate", "document_build", "reader_check", "records",
+            "store_write", "runtime_checks", "base_load",
             "port_store_accept", "close", "durable_reconciliation",
             "initial_replay_lookup", "provider_commit", "service_admission",
             "wire_response", "handler",
@@ -256,6 +266,26 @@ class CommitTiming:
 
 def current_commit_timing():
     return _COMMIT_TIMING.get()
+
+
+@contextmanager
+def commit_stage(name):
+    """Time one inner commit stage under the request-local record.
+
+    The Runtime records its own stages and the Agent provider records its five
+    through the same helper: ``delta_gate``, ``compile_evaluate``,
+    ``document_build``, ``reader_check`` and ``records``.
+
+    A no-op when no timing record is active (direct service callers) or the
+    name is not a fixed timing field, so instrumentation never changes the
+    commit contract.
+    """
+    timing = _COMMIT_TIMING.get()
+    if timing is None:
+        yield
+        return
+    with timing.stage(name):
+        yield
 
 
 def start_commit_timing(request_id=None):
@@ -670,8 +700,6 @@ class CommitExecutionCoordinator:
                     raise ProtocolError("provider returned an invalid preview")
             elif outcome.get("details", {}).get("status") not in {"conflict", "refused", "invalid"}:
                 raise ProtocolError("provider returned an invalid commit failure")
-            else:
-                self.commit_store.clear_replay_memo()
             return outcome
 
 

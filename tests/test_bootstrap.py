@@ -80,6 +80,7 @@ class FakeBoundary:
         self.next_pid = 41001
         self.restart_calls = 0
         self.live_identity = dict(NATIVE_IDENTITY)
+        self.live_manifest = None
         self.live_instance_id = None
         self.identity_observations = []
         self.healthy = True
@@ -125,7 +126,7 @@ class FakeBoundary:
 
     def owner_startup_identity(self, *, endpoint, instance_id):
         self.identity_observations.append("identity")
-        return {
+        health = {
             "runtime_instance_id": self.live_instance_id or instance_id,
             "identity": (
                 dict(self.live_identity)
@@ -133,6 +134,9 @@ class FakeBoundary:
                 else self.live_identity
             ),
         }
+        if self.live_manifest is not None:
+            health["loaded_manifest"] = dict(self.live_manifest)
+        return health
 
     def validate_owner(self, **kwargs):
         return self.valid_owner
@@ -963,12 +967,13 @@ class BootstrapTests(unittest.TestCase):
 
     def _assert_identity_refusal_preserves_state(
         self, *, case_name, path, source_profile, expected_identity, observed_identity,
-        bad_instance_id=None,
+        bad_instance_id=None, live_manifest=None, observed_manifest=None,
     ):
         case_root = Path(self.temp.name) / case_name
         self.paths = RuntimePaths.sandbox(case_root)
         self.boundary = FakeBoundary()
         self.boundary.live_identity = dict(expected_identity)
+        self.boundary.live_manifest = live_manifest
         self.config = BootstrapConfig(source_profile=source_profile)
         self._configure()
         bootstrap(self.paths, self.boundary, self.config)
@@ -986,6 +991,7 @@ class BootstrapTests(unittest.TestCase):
             self.boundary.restart_calls,
         )
         self.boundary.live_identity = observed_identity
+        self.boundary.live_manifest = observed_manifest
         if bad_instance_id is not None:
             self.boundary.live_instance_id = bad_instance_id
         with self.assertRaises(BootstrapError) as caught:
@@ -1001,9 +1007,12 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(
             str(caught.exception),
             identity_refusal_message(self.paths.app_support, known(expected_identity),
-                                     known(observed_identity)),
+                                     known(observed_identity),
+                                     caught.exception.details.get("changed_files")),
         )
-        self.assertEqual(caught.exception.details, {"code": "identity_mismatch"})
+        self.assertEqual(
+            {key: value for key, value in caught.exception.details.items() if key != "changed_files"},
+            {"code": "identity_mismatch"})
         self.assertEqual(before, {file: file.read_bytes() for file in files})
         self.assertEqual(
             side_effect_counts,
@@ -1086,39 +1095,66 @@ class BootstrapTests(unittest.TestCase):
                                          len(self.boundary.provisions), len(self.boundary.handshakes),
                                          self.boundary.restart_calls))
 
-    def test_source_identity_fields_are_compared_for_up_and_connect(self):
-        with patch.dict(os.environ):
-            os.environ.pop("ASTRID_INSTALL_RELEASE", None)
-            os.environ.pop("ASTRID_INSTALL_MANAGED_BY", None)
-            runtime = Path(self.temp.name) / "source-runtime"
-            agent = Path(self.temp.name) / "source-agent"
-            self._git_checkout(runtime)
-            self._git_checkout(agent)
-            (agent / "untracked.txt").write_text("dirty", encoding="utf-8")
-            source_profile = SourceProfile(
-                profile="astrid", runtime_checkout=str(runtime), source_checkout=str(agent),
-                capability_digest="caps-v1",
-            )
-            from astrid_runtime.identity import requested_startup_identity
+    def _source_identity_manifest_fixture(self):
+        import hashlib
+        os.environ.pop("ASTRID_INSTALL_RELEASE", None)
+        os.environ.pop("ASTRID_INSTALL_MANAGED_BY", None)
+        runtime = Path(self.temp.name) / "source-runtime"
+        agent = Path(self.temp.name) / "source-agent"
+        self._git_checkout(runtime)
+        self._git_checkout(agent)
+        (agent / "untracked.txt").write_text("dirty", encoding="utf-8")
+        source_profile = SourceProfile(
+            profile="astrid", runtime_checkout=str(runtime), source_checkout=str(agent),
+            capability_digest="caps-v1",
+        )
+        from astrid_runtime.identity import requested_startup_identity
 
-            expected = requested_startup_identity(source_profile)
-            changed_runtime_head = {**expected, "runtime_head": "f" * 40}
-            changed_agent_head = {**expected, "agent_head": "e" * 40}
-            changed_dirty = {**expected, "dirty": False}
-            changed_hash = {**expected, "dirty_hash": "a" * 64}
-            cases = (
-                ("runtime_head", changed_runtime_head),
-                ("agent_head", changed_agent_head),
-                ("dirty", changed_dirty),
-                ("dirty_hash", changed_hash),
+        expected = requested_startup_identity(source_profile)
+        digest = hashlib.sha256(b"baseline").hexdigest()
+        manifest = {"runtime:tracked.txt": digest, "agent:tracked.txt": digest}
+        return source_profile, expected, manifest, digest
+
+    def test_source_identity_is_the_loaded_file_manifest_for_up_and_connect(self):
+        with patch.dict(os.environ):
+            source_profile, expected, manifest, _ = self._source_identity_manifest_fixture()
+            # Whole-tree fields are no longer part of the source match.
+            drifted = (
+                {**expected, "runtime_head": "f" * 40}, {**expected, "agent_head": "e" * 40},
+                {**expected, "dirty": False}, {**expected, "dirty_hash": "a" * 64},
             )
             for path in ("up", "connect"):
-                for name, observed in cases:
-                    with self.subTest(path=path, field=name):
+                for index, observed in enumerate(drifted):
+                    with self.subTest(path=path, drift=index):
+                        self.paths = RuntimePaths.sandbox(Path(self.temp.name) / f"drift-{path}-{index}")
+                        self.boundary = FakeBoundary()
+                        self.boundary.live_identity = dict(expected)
+                        self.boundary.live_manifest = manifest
+                        self.config = BootstrapConfig(source_profile=source_profile)
+                        self._configure()
+                        bootstrap(self.paths, self.boundary, self.config)
+                        self.boundary.live_identity = observed
+                        {"up": bootstrap, "connect": connect}[path](self.paths, self.boundary, self.config)
+
+    def test_source_identity_fields_are_compared_for_up_and_connect(self):
+        # Preserve the baseline test ID for the refusal half of the source identity
+        # contract; the compared fields are now the loaded-file manifest.
+        with patch.dict(os.environ):
+            source_profile, expected, manifest, digest = self._source_identity_manifest_fixture()
+            cases = (
+                ("no-manifest", None),
+                ("empty-manifest", {}),
+                ("changed-loaded-file", {**manifest, "runtime:tracked.txt": "0" * 64}),
+                ("missing-loaded-file", {**manifest, "agent:gone.txt": digest}),
+            )
+            for path in ("up", "connect"):
+                for name, observed_manifest in cases:
+                    with self.subTest(path=path, manifest=name):
                         self._assert_identity_refusal_preserves_state(
                             case_name=f"source-{path}-{name}", path=path,
                             source_profile=source_profile, expected_identity=expected,
-                            observed_identity=observed,
+                            observed_identity=expected, live_manifest=manifest,
+                            observed_manifest=observed_manifest,
                         )
 
     def test_first_launch_writes_catalog_discovery_without_synthesizing_activation(self):

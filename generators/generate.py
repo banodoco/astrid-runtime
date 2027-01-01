@@ -148,9 +148,25 @@ def render_python_client(manifest_path: Path = MANIFEST) -> str:
 def render_typescript_client() -> str:
     """Render contract response guards and resource operations into the TS client."""
     source = _regular(TYPESCRIPT_CLIENT_OUTPUT, "TypeScript client").decode("utf-8")
-    generation_query_method = '  async listGenerations(projectId: string, cursor?: string, limit = 50, filters: { kind?: string; model?: string; target?: string; tag?: string } = {}): Promise<Page<Generation>> { const query = new URLSearchParams({ limit: String(limit) }); if (cursor) query.set("cursor", cursor); for (const name of ["kind", "model", "target", "tag"] as const) { const value = filters[name]; if (value !== undefined) query.set(name, value); } return this.page((await this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/generations?${query}`)).body) }'
+    clip_types = (
+        'export interface ClipRenderRequest { project: string; revision: string; clip: string; quality?: "full" | "preview" }\n'
+        'export interface ClipRenderResult { project_id: string; timeline_id: string; revision_id: string; clip: string; phase: "check" | "copy" | "complete"; task: Task; copy: { task_id: string; attempt_id: string; current: boolean; render_identity: string; outputs: { clip_copy: ManagedOutput; contact_sheet: ManagedOutput } } | null }'
+    )
+    for declaration in clip_types.splitlines():
+        prefix = declaration.split(' {', 1)[0] + ' '
+        if prefix in source:
+            source = '\n'.join(declaration if line.startswith(prefix) else line for line in source.split('\n'))
+        else:
+            source = source.replace('export interface Task {', declaration + '\nexport interface Task {', 1)
+    for method, route in (("requestClipRender", "/v1/clip-renders"), ("lookupClipRender", "/v1/clip-renders/lookup")):
+        generated = f'  async {method}(input: ClipRenderRequest, idempotencyKey: string): Promise<MutationResult<ClipRenderResult>> {{ return this.mutation<ClipRenderResult>((await this.request("POST", "{route}", new TextEncoder().encode(JSON.stringify(input)), {{ "Content-Type": "application/json", "Idempotency-Key": idempotencyKey }})).body) }}'
+        if f'  async {method}(' in source:
+            source = '\n'.join(generated if line.startswith(f'  async {method}(') else line for line in source.split('\n'))
+        else:
+            source = source.replace('  async admitTask(', generated + '\n  async admitTask(', 1)
+    generation_query_method = '  async listGenerations(projectId: string, cursor?: string, limit = 50, filters: { kind?: string; model?: string; target?: string; tag?: string } = {}, expectedAuthority?: AppStateAuthority): Promise<Page<Generation>> { const query = new URLSearchParams({ limit: String(limit) }); if (cursor) query.set("cursor", cursor); for (const name of ["kind", "model", "target", "tag"] as const) { const value = filters[name]; if (value !== undefined) query.set(name, value); } if (expectedAuthority !== undefined) query.set("expected_authority", JSON.stringify(expectedAuthority)); return this.page((await this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/generations?${query}`)).body) }'
     source = '\n'.join(generation_query_method if line.startswith('  async listGenerations(') else line for line in source.split('\n'))
-    task_query_method = '  async listProjectTasks(projectId: string, cursor?: string, limit = 50, kind?: "root_generation", order?: "admitted_desc"): Promise<Page<Task>> { return this.page((await this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/tasks?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}${kind !== undefined ? `&kind=${encodeURIComponent(kind)}` : ""}${order !== undefined ? `&order=${encodeURIComponent(order)}` : ""}`)).body) }'
+    task_query_method = '  async listProjectTasks(projectId: string, cursor?: string, limit = 50, kind?: "root_generation", order?: "admitted_desc", expectedAuthority?: AppStateAuthority): Promise<Page<Task>> { return this.page((await this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/tasks?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}${kind !== undefined ? `&kind=${encodeURIComponent(kind)}` : ""}${order !== undefined ? `&order=${encodeURIComponent(order)}` : ""}&${this.authorityQuery(expectedAuthority)}`)).body) }'
     source = '\n'.join(task_query_method if line.startswith('  async listProjectTasks(') else line for line in source.split('\n'))
     abandon_types = ('export interface TaskAbandonRequest { expected_task_version: number; attempt_id: string; lease_id: string; fence: number; runtime_epoch: number; execution_binding: NonNullable<Task["execution_binding"]>; reason: string }\n'
         'export interface TaskAbandonResult { task_id: string; run_id: string; attempt_id: string; disposition: "lost"; reason: string; remote_stop_confirmed: false; billing_stop_confirmed: false; task: Task }')
@@ -257,12 +273,21 @@ def render_typescript_client() -> str:
     snapshot_type = 'export interface RecoverableSnapshotRequest { lease_id: string; fence: number; runtime_epoch: number; revision: number; output: DerivedInputDescriptor }'
     if "export interface RecoverableSnapshotRequest " not in source:
         source = source.replace("export interface ObjectLocation", snapshot_type + "\nexport interface ObjectLocation", 1)
+    grant_types = "export type GrantKind = \"pack\" | \"model\" | \"node\";\nexport interface GrantStatus { grant_id: string; state: \"absent\" | \"approved\" | \"revoked\"; authorized: boolean; generation: number }\nexport interface GrantRecord { grant_id: string; kind: GrantKind; subject: string; digest: string; state: \"approved\" | \"revoked\"; generation: number; approved_at: string | null; revoked_at: string | null }\n"
+    if "export type GrantKind " not in source:
+        source = source.replace("export interface AppStateResource ", grant_types + "export interface AppStateResource ", 1)
+    grant_methods = "  private grantStatus(value: unknown): GrantStatus {\n    if (!value || typeof value !== \"object\" || Array.isArray(value)) throw new Error(\"invalid grant status\");\n    const v = value as Record<string, unknown>;\n    if (Object.keys(v).length !== 4 || typeof v.grant_id !== \"string\" || !/^(pack|model|node)-[0-9a-f]{24}$/.test(v.grant_id) || ![\"absent\", \"approved\", \"revoked\"].includes(v.state as string) || typeof v.authorized !== \"boolean\" || v.authorized !== (v.state === \"approved\") || !Number.isSafeInteger(v.generation) || (v.generation as number) < 0 || (v.generation === 0) !== (v.state === \"absent\")) throw new Error(\"invalid or unrepresentable grant status\");\n    return v as unknown as GrantStatus;\n  }\n  private grantRecord(value: unknown): GrantRecord {\n    if (!value || typeof value !== \"object\" || Array.isArray(value)) throw new Error(\"invalid grant record\");\n    const v = value as Record<string, unknown>;\n    if (Object.keys(v).length !== 8 || ![\"pack\", \"model\", \"node\"].includes(v.kind as string) || typeof v.subject !== \"string\" || [...v.subject].length < 1 || [...v.subject].length > 96 || typeof v.digest !== \"string\" || !/^sha256:[0-9a-f]{64}$/.test(v.digest) || ![\"approved\", \"revoked\"].includes(v.state as string) || [v.approved_at, v.revoked_at].some(x => x !== null && typeof x !== \"string\")) throw new Error(\"invalid grant record\");\n    const status = this.grantStatus({grant_id: v.grant_id, state: v.state, generation: v.generation, authorized: v.state === \"approved\"});\n    if (!status.grant_id.startsWith(v.kind + \"-\")) throw new Error(\"invalid grant kind\");\n    return v as unknown as GrantRecord;\n  }\n  async listGrants(kind?: GrantKind): Promise<GrantRecord[]> {\n    const query = kind === undefined ? \"\" : \"?\" + new URLSearchParams({kind});\n    const value = this.json<{items: unknown[]}>((await this.request(\"GET\", \"/v1/grants\" + query)).body);\n    if (!value || Object.keys(value).length !== 1 || !Array.isArray(value.items)) throw new Error(\"invalid grant list\");\n    return value.items.map(item => this.grantRecord(item));\n  }\n  async getGrantStatus(kind: GrantKind, subject: string, digest: string): Promise<GrantStatus> {\n    return this.grantStatus(this.json((await this.request(\"GET\", \"/v1/grants/status?\" + new URLSearchParams({kind, subject, digest}))).body));\n  }\n  private async grantMutation(path: string, payload: Record<string, unknown>, idempotencyKey: string): Promise<GrantRecord> {\n    return this.grantRecord(this.json((await this.request(\"POST\", path, new TextEncoder().encode(JSON.stringify(payload)), {\"Content-Type\": \"application/json\", \"Idempotency-Key\": idempotencyKey})).body));\n  }\n  async approveGrant(kind: GrantKind, subject: string, digest: string, idempotencyKey: string): Promise<GrantRecord> {\n    return this.grantMutation(\"/v1/grants/approve\", {kind, subject, digest}, idempotencyKey);\n  }\n  async revokeGrant(grantId: string, idempotencyKey: string): Promise<GrantRecord> {\n    return this.grantMutation(\"/v1/grants/\" + encodeURIComponent(grantId) + \"/revoke\", {}, idempotencyKey);\n  }\n  async reapproveGrant(grantId: string, idempotencyKey: string): Promise<GrantRecord> {\n    return this.grantMutation(\"/v1/grants/\" + encodeURIComponent(grantId) + \"/reapprove\", {}, idempotencyKey);\n  }\n"
+    if "  async getGrantStatus(" not in source:
+        source = source.replace("  async getUserAppState(", grant_methods + "  async getUserAppState(", 1)
     app_state_types = 'export interface AppStateResource { scope: "user"; actor_id: string; key: string; content: Record<string, unknown> | null; version: number; created_at: string | null; updated_at: string | null }\n'
     if "export interface AppStateResource " not in source:
         anchor = "export type PreferenceScope"
         if anchor not in source:
             raise SystemExit("TypeScript client is missing the app-state type insertion point")
         source = source.replace(anchor, app_state_types + anchor, 1)
+    authority_type = 'export interface AppStateAuthority { readonly actor_id: string; readonly realm_id: string; readonly runtime_instance_id: string; readonly runtime_session_id: string }\n'
+    if "export interface AppStateAuthority " not in source:
+        source = source.replace("export interface AppStateResource ", authority_type + "export interface AppStateResource ", 1)
     app_state_methods = '''  private appStateResource(value: unknown, key: string): AppStateResource {
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid app-state resource");
     const v = value as Record<string, unknown>;
@@ -271,11 +296,12 @@ def render_typescript_client() -> str:
     if (v.scope !== "user" || typeof v.actor_id !== "string" || !v.actor_id || v.key !== key || !(content === null || (typeof content === "object" && !Array.isArray(content))) || !Number.isInteger(v.version) || (v.version as number) < 0 || (content === null) !== (v.version === 0) || [v.created_at, v.updated_at].some(item => item !== null && typeof item !== "string")) throw new Error("invalid app-state resource ownership, content or version");
     return v as unknown as AppStateResource;
   }
-  async getUserAppState(key: string): Promise<AppStateResource> {
-    return this.appStateResource(this.json((await this.request("GET", `/v1/app-state/user/${encodeURIComponent(key)}`)).body), key);
+  async getUserAppState(key: string, expectedAuthority?: AppStateAuthority): Promise<AppStateResource> {
+    return this.appStateResource(this.json((await this.request("GET", `/v1/app-state/user/${encodeURIComponent(key)}${expectedAuthority !== undefined ? `?expected_authority=${encodeURIComponent(JSON.stringify(expectedAuthority))}` : ""}`)).body), key);
   }
-  async updateUserAppState(key: string, content: Record<string, unknown>, expectedVersion: number, idempotencyKey: string): Promise<AppStateResource> {
-    const value = this.json<Record<string, unknown>>((await this.request("PUT", `/v1/app-state/user/${encodeURIComponent(key)}`, new TextEncoder().encode(JSON.stringify({ content, expected_version: expectedVersion })), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey })).body);
+  async updateUserAppState(key: string, content: Record<string, unknown>, expectedVersion: number, idempotencyKey: string, expectedAuthority?: AppStateAuthority): Promise<AppStateResource> {
+    if (key.startsWith("ext.") && expectedAuthority === undefined) throw new Error("expected_authority is required for extension app-state");
+    const value = this.json<Record<string, unknown>>((await this.request("PUT", `/v1/app-state/user/${encodeURIComponent(key)}`, new TextEncoder().encode(JSON.stringify({ content, expected_version: expectedVersion, ...(expectedAuthority === undefined ? {} : { expected_authority: expectedAuthority }) })), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey })).body);
     if (!value || typeof value !== "object" || !("data" in value) || value.receipt !== null) throw new Error("invalid app-state mutation: data and null receipt are required");
     return this.appStateResource(value.data, key);
   }
@@ -285,12 +311,43 @@ def render_typescript_client() -> str:
         if anchor not in source:
             raise SystemExit("TypeScript client is missing the handshake insertion point")
         source = source.replace(anchor, app_state_methods + anchor, 1)
+    else:
+        # Replace the existing GET and PUT methods. Other operations (including
+        # grants projected immediately before app-state) retain their positions.
+        read = app_state_methods[app_state_methods.index("  async getUserAppState("):app_state_methods.index("  async updateUserAppState(")]
+        source, count = re.subn(r"(?ms)^  async getUserAppState\(.*?^  }\n",
+                                lambda _match: read, source)
+        if count != 1:
+            raise SystemExit("TypeScript app-state read projection is missing or ambiguous")
+        mutation = app_state_methods[app_state_methods.index("  async updateUserAppState("):]
+        source, count = re.subn(r"(?ms)^  async updateUserAppState\(.*?^  }\n",
+                                lambda _match: mutation, source)
+        if count != 1:
+            raise SystemExit("TypeScript app-state mutation projection is missing or ambiguous")
     snapshot_method = '  async publishRecoverableSnapshot(attemptId: string, body: RecoverableSnapshotRequest, idempotencyKey: string): Promise<MutationResult<ManagedOutput>> { return this.mutation<ManagedOutput>((await this.request("POST", `/v1/attempts/${encodeURIComponent(attemptId)}/recoverable-snapshots`, new TextEncoder().encode(JSON.stringify(body)), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey })).body) }'
     if "  async publishRecoverableSnapshot(" not in source:
         source = source.replace("  async issueChildAuthority(", snapshot_method + "\n  async issueChildAuthority(", 1)
     source = source.replace(
         'export interface GenerationVariant { variant_id: string; generation_id: string; object_id?: string | null; variant_type: string; metadata: Record<string, unknown>; thumbnail?: { object_id: string; source_object_id: string; recipe_version: number } | null; viewed_at?: string | null; created_at: string }',
         'export interface ThumbnailDescriptor { object_id: string; source_object_id: string; recipe_version: number; selection?: { kind: "variant" | "source_frame"; source_time_seconds?: number } }\nexport interface GenerationVariant { variant_id: string; generation_id: string; object_id?: string | null; variant_type: string; metadata: Record<string, unknown>; thumbnail?: ThumbnailDescriptor | null; viewed_at?: string | null; created_at: string }',
+        1,
+    )
+    clone_types = ('export interface MediaCloneIdentity { dev: number; ino: number; size: number; mtime_ns: number }\n'
+        'export interface MediaCloneRequest { path: string; identity: MediaCloneIdentity; media_type: string; original_name?: string; expected_digest?: string; width?: number; height?: number; duration_seconds?: number }')
+    if "export interface MediaCloneRequest " not in source:
+        anchor = "export interface ChildAuthorityChild"
+        if anchor not in source:
+            raise SystemExit("TypeScript client is missing the media-clone type insertion point")
+        source = source.replace(anchor, clone_types + "\n" + anchor, 1)
+    clone_method = '  async cloneProjectMedia(projectId: string, body: MediaCloneRequest, idempotencyKey: string): Promise<MutationResult<MediaImportOperation>> { return this.mutation<MediaImportOperation>((await this.request("POST", `/v1/projects/${encodeURIComponent(projectId)}/media-imports/clones`, new TextEncoder().encode(JSON.stringify(body)), { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey }, [200, 201])).body) }'
+    if "  async cloneProjectMedia(" not in source:
+        anchor = "  async getProjectMediaImport("
+        if anchor not in source:
+            raise SystemExit("TypeScript client is missing the media-import insertion point")
+        source = source.replace(anchor, clone_method + "\n" + anchor, 1)
+    source = source.replace(
+        'export interface MediaImportOperation { provider: "runtime"; project: string; import_operation_id: string; status: "pending" | "completed"; task_id: string | null; generation_id: string | null; variant_id: string | null; asset_id: string; entry: { object_id: string; media_type: string; size: number; filename: string | null }; provenance?: Record<string, unknown>; actor_id?: string; filename?: string | null; mime_type?: string; size?: number; width?: number | null; height?: number | null; duration_seconds?: number | null }',
+        'export interface MediaImportOperation { provider: "runtime"; project: string; import_operation_id: string; status: "pending" | "completed"; task_id: string | null; generation_id: string | null; variant_id: string | null; asset_id: string; entry: { object_id: string; media_type: string; size: number; filename: string | null }; provenance?: Record<string, unknown>; actor_id?: string; filename?: string | null; mime_type?: string; size?: number; width?: number | null; height?: number | null; duration_seconds?: number | null; transfer?: "cloned" }',
         1,
     )
     get_method = '  async getSourceFrameThumbnail(projectId: string, sourceObjectId: string, sourceTimeSeconds: number, recipeVersion = 1): Promise<Record<string, unknown> | null> { const query = `source_object_id=${encodeURIComponent(sourceObjectId)}&source_time_seconds=${sourceTimeSeconds.toFixed(6)}&recipe_version=${recipeVersion}`; return this.json<{ thumbnail: Record<string, unknown> | null }>((await this.request("GET", `/v1/projects/${encodeURIComponent(projectId)}/thumbnails/source-frame?${query}`)).body).thumbnail }'
@@ -327,9 +384,9 @@ def validate_typescript_client(manifest_path: Path = MANIFEST) -> None:
             + (f"; extra={extra}" if extra else "")
         )
     required_fragments = (
-        "async listDocuments(projectId: string, cursor?: string, limit = 50, kind?: string)",
+        "async listDocuments(projectId: string, cursor?: string, limit = 50, kind?: string, expectedAuthority?: AppStateAuthority)",
         "kind=${encodeURIComponent(kind)}",
-        'async listEvents(cursor?: string, limit = 50, aggregateId?: string, from?: "latest")',
+        'async listEvents(cursor?: string, limit = 50, aggregateId?: string, from?: "latest", expectedAuthority?: AppStateAuthority)',
         "from=${encodeURIComponent(from)}",
         "actual_target?: ExecutionTarget",
         "verification?: ExecutionBindingVerification",

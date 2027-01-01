@@ -13,16 +13,23 @@ import threading
 import time
 import traceback
 import uuid
+from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from .errors import RuntimeErrorBase, AuthorizationError, BodyTooLargeError, ConflictError, ForbiddenError, NotFoundError, ProtocolError, InvalidRequestError, RetiredRouteError
+from .errors import RuntimeErrorBase, AuthorizationError, BodyTooLargeError, CapabilityUnavailableError, ConflictError, ForbiddenError, NotFoundError, ProtocolError, InvalidRequestError, RetiredRouteError, ValidationError
 from .service import PROJECT_ELEMENTS_PREFIX, reject_retired_timeline_writer, validate_idempotency_key
 from .cas import IO_CHUNK_BYTES
 from .store import PACK_ID_RE, PACK_DIGEST_RE, pack_asset_path
 
 REPLY_PIECE_BYTES = 64 * 1024
+# A started /v1/objects body waits at most this long for the reader to make
+# progress (per send, never for the whole transfer). It must outlive the
+# door idle timeout (60 s): media readers pause while buffered. It must
+# stay finite: a reader that never resumes is cut off, releasing the
+# handler thread, the socket and the CAS stream.
+OBJECT_STALL_TIMEOUT_SECONDS = 300.0
 
 
 PROJECT_ID_TEXT = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
@@ -116,6 +123,35 @@ def _validate_finite_json(value):
     if isinstance(value, dict):
         for child in value.values():
             _validate_finite_json(child)
+
+
+def _expected_authority_values(query):
+    """Decode the one JSON object a bound read carries, or None when absent."""
+    values = query.get("expected_authority")
+    if values is None:
+        return None
+    if len(values) != 1:
+        raise ProtocolError("expected_authority query parameter must occur once")
+    try:
+        expected = json.loads(values[0], object_pairs_hook=_reject_duplicate_json_keys,
+                              parse_constant=_reject_non_finite_json)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise ProtocolError("expected_authority must be a JSON object") from exc
+    if not isinstance(expected, dict):
+        raise ProtocolError("expected_authority must be a JSON object")
+    return expected
+
+
+def _expected_authority_parameter(query):
+    """Decode the one JSON object an enumeration or lifecycle-event read requires.
+
+    An omitted condition is refused like a malformed one; it never becomes an
+    ordinary authenticated read.
+    """
+    expected = _expected_authority_values(query)
+    if expected is None:
+        raise ProtocolError("expected_authority query parameter is required")
+    return expected
 
 
 DOCUMENT_PIN = ("document_id", "version", "content_digest")
@@ -221,9 +257,22 @@ class _ReplyWriter:
     propagates unchanged.
     """
 
+    @staticmethod
+    def _checked_timeout(timeout):
+        value = float(timeout)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("reply timeout must be a finite positive number of seconds")
+        return value
+
     def __init__(self, sock, timeout):
         self._sock = sock
-        self._timeout = timeout or 30
+        self._timeout = self._checked_timeout(timeout or 30)
+
+    def set_timeout(self, timeout):
+        """Set the per-progress write timeout; return the previous value."""
+        previous = self._timeout
+        self._timeout = self._checked_timeout(timeout)
+        return previous
 
     def write(self, data):
         view = memoryview(data)
@@ -342,7 +391,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         length = int(value, 10)
         maximum = self.MAX_BODY_BYTES if limit is None else limit
         if length > maximum:
-            raise BodyTooLargeError(f"request body exceeds {maximum} byte limit")
+            raise BodyTooLargeError(f"request body exceeds {maximum} byte limit", limit=maximum, size=length)
         return length
 
     def _binary_chunks(self):
@@ -375,7 +424,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                     return
                 total += size
                 if total > maximum:
-                    raise BodyTooLargeError(f"request body exceeds {maximum} byte limit")
+                    raise BodyTooLargeError(f"request body exceeds {maximum} byte limit", limit=maximum)
                 remaining = size
                 while remaining:
                     chunk = self.rfile.read(min(remaining, IO_CHUNK_BYTES))
@@ -599,13 +648,36 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             if self.command != "HEAD":
                 stream.seek(start)
                 remaining = length
-                while remaining:
-                    chunk = stream.read(min(remaining, IO_CHUNK_BYTES))
-                    if not chunk:
-                        self.close_connection = True
-                        return
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
+                # A started file response must outlive the idle timeout: media
+                # readers pause while buffered, longer than the idle bound.
+                # The wait is still bounded per send/progress by the stall
+                # timeout, on both the socket and the reply writer, so a
+                # reader that never resumes is cut off and the handler
+                # thread, socket and stream are released. The idle timeout
+                # returns for the next request on a kept-alive socket.
+                stall_timeout = OBJECT_STALL_TIMEOUT_SECONDS
+                # An in-process transport may drive the handler without a socket
+                # (object.__new__), so a missing connection is not an error; the
+                # stall bound still applies to the reply writer below.
+                connection = getattr(self, "connection", None)
+                previous_timeout = connection.gettimeout() if connection is not None else None
+                set_timeout = getattr(self.wfile, "set_timeout", None)
+                previous_reply_timeout = set_timeout(stall_timeout) if callable(set_timeout) else None
+                if connection is not None:
+                    connection.settimeout(stall_timeout)
+                try:
+                    while remaining:
+                        chunk = stream.read(min(remaining, IO_CHUNK_BYTES))
+                        if not chunk:
+                            self.close_connection = True
+                            return
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+                finally:
+                    if connection is not None:
+                        connection.settimeout(previous_timeout)
+                    if callable(set_timeout) and previous_reply_timeout is not None:
+                        set_timeout(previous_reply_timeout)
         finally:
             stream.close()
 
@@ -667,6 +739,17 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         return (self.command == "POST" and len(path) == 4 and path[:2] == ["v1", "projects"]
                 and path[3] in ("objects", "media-imports"))
 
+    def _is_media_clone_import(self):
+        """The clone route's JSON body is small, but its clone and hash are not.
+
+        It is deliberately not binary I/O (the request body is JSON), yet the
+        file read and hash must stay outside the shared SQLite writer.
+        """
+        path = [unquote(x) for x in urlsplit(getattr(self, "path", "")).path.split("/") if x]
+        return (getattr(self, "command", None) == "POST"
+                and len(path) == 5 and path[:2] == ["v1", "projects"]
+                and path[3] == "media-imports" and path[4] == "clones")
+
     def _is_timeline_commit(self):
         path = [unquote(x) for x in urlsplit(getattr(self, "path", "")).path.split("/") if x]
         if getattr(self, "command", None) != "POST" or path[:2] != ["v1", "projects"]:
@@ -685,9 +768,6 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 and path[3] == "timelines" and path[5] in ("commits", "verified-head"))
 
     def _error(self, exc):
-        commits = getattr(self.runtime, "_timeline_commit_store", None)
-        if commits is not None:
-            commits.clear_replay_memo()
         if isinstance(exc, RuntimeErrorBase):
             payload = exc.as_dict()
             payload["request_id"] = self._request_id()
@@ -714,6 +794,27 @@ class RuntimeHandler(BaseHTTPRequestHandler):
 
     def _require_update_context(self):
         raise AuthorizationError("updates require the trusted browser door")
+
+    def _require_pack_management_context(self):
+        raise AuthorizationError("pack management requires the trusted browser door")
+
+    def _advertised_handshake(self, value):
+        """Add pack management v1 only while the selected installation carries its helper.
+
+        The capability is a property of the selected installation, not of this
+        Runtime build, so an installation without the helper omits support
+        instead of offering an operation it cannot serve.
+        """
+        from .door import PACK_MANAGEMENT_CAPABILITY
+        daemon = getattr(self.server, "daemon_runtime", None)
+        admission = getattr(daemon, "update_admission", None)
+        probe = getattr(admission, "pack_management_installation", None)
+        if not callable(probe) or probe() is None:
+            return value
+        capabilities = list(value.get("capabilities") or [])
+        if PACK_MANAGEMENT_CAPABILITY not in capabilities:
+            capabilities.append(PACK_MANAGEMENT_CAPABILITY)
+        return {**value, "capabilities": capabilities}
 
     @staticmethod
     def _update_operation_id(value):
@@ -814,6 +915,87 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         # remains 202 and its body is relayed without a route-added field.
         return self._send(202, result)
 
+    def _pack_management_route(self):
+        """One pack-management v1 operation, dispatched to the selected installation.
+
+        The Runtime validates the fixed envelope and requires change permission;
+        the selected installation's Python owns the transaction. Nothing here
+        writes installer records, pack inventory, leases or project elements.
+        """
+        self.close_connection = True
+        self._require_pack_management_context()
+        if self.path != "/v1/packs/management" or self.command != "POST":
+            raise ProtocolError("exact pack management path and method required; no parameters")
+        if any(self._header_values(name) for name in ("Transfer-Encoding", "Content-Encoding", "Trailer")):
+            raise ProtocolError("pack management requests do not accept encoded or ambiguous framing")
+        from astrid_runtime.update import pack_management_admission
+        admission = pack_management_admission(self.server.daemon_runtime)
+        return self._send(200, admission.request(self._strict_json_body("pack management request")))
+
+    def _clip_render(self, *, lookup_only=False):
+        """One bounded step of the installed SDK's clip request orchestration."""
+        if urlsplit(self.path).query:
+            raise ProtocolError("clip render does not accept a query string")
+        for scope in ("tasks:write", "tasks:read", "projects:read", "objects:read"):
+            self._identity(scope)
+        body = self._project_mutation_body()
+        key = self._idempotency_key()
+        daemon = getattr(self.server, "daemon_runtime", None)
+        if getattr(daemon, "authoring_profile", None) != "astrid":
+            raise CapabilityUnavailableError("clip rendering requires the installed Astrid host profile")
+        # Like the selected authoring provider, this fixed import is confined
+        # to the explicit Astrid profile. Neutral Runtime never imports Agent.
+        from astrid.sdk.invocation import invoke_host_clip_render
+        from astrid.sdk.exceptions import AstridSDKError
+
+        runtime = self.runtime
+        with runtime.store._mutex, runtime.store._transaction():
+            runtime._assert_mutation_admitted()
+            snapshot, authority = runtime.store.freeze_clip_render_request(body)
+
+            def show(task_id):
+                return runtime._task_resource(runtime.task(task_id))
+
+            def listing(project, **kwargs):
+                page = runtime.list_project_tasks(project, **kwargs)
+                return page["items"], page.get("next_cursor")
+
+            client = SimpleNamespace(
+                tasks=SimpleNamespace(show=show, list=listing, list_managed_outputs=runtime.managed_outputs),
+                media=SimpleNamespace(read_bytes=lambda digest: runtime.object(digest)[1]),
+            )
+            receipt = None
+
+            def submit(capability, inputs, stage_key):
+                nonlocal receipt
+                if capability not in {"rendering.clip_check", "rendering.clip_copy"}:
+                    raise ValidationError("clip provider selected an unsupported capability")
+                registered = runtime.store.conn.execute(
+                    "SELECT definition_digest FROM capabilities WHERE id=?", (capability,),
+                ).fetchone()
+                if registered is None:
+                    raise CapabilityUnavailableError("clip renderer host is unavailable")
+                admitted = runtime.create_task({
+                    "project": authority["project_id"], "capability_id": capability,
+                    "capability_digest": registered["definition_digest"],
+                    "input_object_ids": authority["input_object_ids"],
+                    "idempotency_key": stage_key, "spec": {"inputs": inputs},
+                }, enforce_readiness=True)
+                receipt = runtime.committed_receipt("task.create", authority["project_id"], stage_key,
+                                                    project_id=authority["project_id"])
+                return runtime._task_resource(admitted)
+
+            stage_key = ("clip-lookup-" if lookup_only else "clip-render-") + hashlib.sha256(key.encode()).hexdigest()
+            try:
+                result = invoke_host_clip_render(
+                    client, snapshot=snapshot, authority=authority, clip=body["clip"], submit=submit,
+                    idempotency_key=stage_key, lookup_only=lookup_only,
+                    **({"quality": body["quality"]} if "quality" in body else {}),
+                )
+            except AstridSDKError as exc:
+                raise ValidationError(str(exc)) from exc
+            return self._send(200, {"data": result, "receipt": receipt})
+
     def _route(self):
         path = [unquote(x) for x in urlsplit(self.path).path.split("/") if x]
         method = self.command
@@ -859,6 +1041,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 )
                 health["identity"] = getattr(daemon, "startup_identity", None)
                 health["services"] = daemon.service_status()
+                if self._is_owner_identity_probe():
+                    loaded = getattr(daemon, "loaded_manifest", None)
+                    if loaded is not None:
+                        health["loaded_manifest"] = loaded
             return self._send(200, health)
         if path == ["v1", "credentials"] and method == "POST":
             self._identity("credentials:provision")
@@ -880,11 +1066,11 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             body = self._body()
             body["authenticated_actor"] = identity["actor"]
             body["authenticated_scopes"] = identity.get("scopes", [])
-            value = self.runtime.handshake(body)
-            return self._send(200, value)
+            return self._send(200, self._advertised_handshake(self.runtime.handshake(body)))
         if path == ["v1", "handshake"] and method == "GET":
             identity = self._identity("handshake")
-            return self._send(200, self.runtime.handshake({"authenticated_actor": identity["actor"], "authenticated_scopes": identity.get("scopes", []), "requested_scopes": []}))
+            value = self.runtime.handshake({"authenticated_actor": identity["actor"], "authenticated_scopes": identity.get("scopes", []), "requested_scopes": []})
+            return self._send(200, self._advertised_handshake(value))
         if path == ["v1", "realm"] and method == "GET":
             self._identity("projects:read")
             owner_probe = self._is_owner_identity_probe()
@@ -902,7 +1088,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             from astrid_runtime.diagnostics import diagnostics_report
             from astrid_runtime.paths import RuntimePaths
             paths = RuntimePaths.current(data_root=self.runtime.support_root.parent if self.runtime.support_root else None)
-            support = self.runtime.doctor()
+            support = self.runtime.support_report()
             daemon = getattr(self.server, "daemon_runtime", None)
             # The running owner's startup snapshot names the live release; the
             # selection record only names what the installer last selected.
@@ -959,20 +1145,75 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             if set(body) != {"content", "expected_version"}:
                 raise ProtocolError("preferences require only content and expected_version")
             return self._send(200, self.runtime.update_preferences(path[2], body["content"], body["expected_version"], self._idempotency_key(), project_id, identity=identity))
+        # User grant authority is the authenticated actor, never a request field.
+        if path[:2] == ["v1", "grants"]:
+            identity = self._identity("projects:read" if method == "GET" else "projects:write")
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            if path == ["v1", "grants"] and method == "GET":
+                if set(query) - {"kind"} or any(len(v) != 1 for v in query.values()):
+                    raise ProtocolError("grant list accepts only one optional kind")
+                grants = self.runtime.list_grants(query.get("kind", [None])[0], identity=identity)
+                return self._send(200, {"items": [{k: v for k, v in grant.items() if k != "credential_ref"} for grant in grants]})
+            if path == ["v1", "grants", "status"] and method == "GET":
+                if set(query) != {"kind", "subject", "digest"} or any(len(v) != 1 for v in query.values()):
+                    raise ProtocolError("grant status requires kind, subject and digest")
+                return self._send(200, self.runtime.grant_status(query["kind"][0], query["subject"][0], query["digest"][0], identity=identity))
+            if method == "POST" and (path == ["v1", "grants", "approve"] or
+                    (len(path) == 4 and path[3] in ("revoke", "reapprove"))):
+                if urlsplit(self.path).query:
+                    raise ProtocolError("grant mutations accept no query parameters")
+                body = self._strict_json_body("grant mutation")
+                key = self._commit_idempotency_key()
+                if path == ["v1", "grants", "approve"]:
+                    if set(body) != {"kind", "subject", "digest"}:
+                        raise ProtocolError("grant approval requires only kind, subject and digest")
+                    result = self.runtime.approve_grant(body["kind"], body["subject"], body["digest"], key, identity=identity)
+                else:
+                    if body:
+                        raise ProtocolError("grant state transition accepts no body fields")
+                    action = self.runtime.revoke_grant if path[3] == "revoke" else self.runtime.reapprove_grant
+                    result = action(path[2], key, identity=identity)
+                return self._send(200, {k: v for k, v in result.items() if k != "credential_ref"})
+            raise NotFoundError("grant route not found")
         if len(path) == 4 and path[:3] == ["v1", "app-state", "user"] and method in ("GET", "PUT"):
             identity = self._identity("projects:read" if method == "GET" else "projects:write")
+            if method == "GET":
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                if set(query) - {"expected_authority"}:
+                    raise ProtocolError("app-state reads accept only expected_authority")
+                expected_authority = _expected_authority_values(query)
+                return self._send(200, self.runtime.get_app_state(
+                    path[3], identity=identity, expected_authority=expected_authority, _listener=self.server,
+                ))
             if urlsplit(self.path).query:
                 raise ProtocolError("app-state accepts no query parameters")
-            if method == "GET":
-                return self._send(200, self.runtime.get_app_state(path[3], identity=identity))
-            body = self._project_mutation_body()
-            if set(body) != {"content", "expected_version"}:
-                raise ProtocolError("app-state requires only content and expected_version")
-            return self._send(200, self.runtime.update_app_state(path[3], body["content"], body["expected_version"], self._idempotency_key(), identity=identity))
-        if path == ["v1", "projects", "selection"] and method in ("GET", "PUT"):
+            if path[3].startswith("ext."):
+                body = self._strict_json_body("extension app-state mutation")
+                if set(body) != {"content", "expected_version", "expected_authority"}:
+                    raise ProtocolError("extension app-state requires content, expected_version and expected_authority")
+                return self._send(200, self.runtime.update_app_state(
+                    path[3], body["content"], body["expected_version"], self._idempotency_key(),
+                    identity=identity, expected_authority=body["expected_authority"], _listener=self.server,
+                ))
+            body = self._strict_json_body("app-state mutation")
+            if not {"content", "expected_version"} <= set(body) or set(body) - {"content", "expected_version", "expected_authority"}:
+                raise ProtocolError("app-state requires content and expected_version with optional expected_authority")
+            if "expected_authority" in body and not isinstance(body["expected_authority"], dict):
+                raise ProtocolError("expected_authority must be a JSON object")
+            return self._send(200, self.runtime.update_app_state(
+                path[3], body["content"], body["expected_version"], self._idempotency_key(),
+                identity=identity, expected_authority=body.get("expected_authority"), _listener=self.server,
+            ))
+        if path == ["v1", "projects", "selection"] and method in ("GET", "PUT", "DELETE"):
             identity = self._identity("projects:read" if method == "GET" else "projects:write")
             if method == "GET":
                 return self._send(200, self.runtime.current_project(identity["actor"]))
+            if method == "DELETE":
+                body_declared = self._header_values("Content-Length") or self._header_values("Transfer-Encoding")
+                if urlsplit(self.path).query or (body_declared and self._raw_body()):
+                    raise ProtocolError("selection clear accepts no query parameters or request body")
+                self.runtime.clear_project_selection(identity["actor"], idempotency_key=self._idempotency_key())
+                return self._send(204, body=b"")
             body = self._project_mutation_body()
             if not isinstance(body, dict) or not body.get("project"):
                 raise ProtocolError("project is required")
@@ -985,8 +1226,24 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             return self._send(200, {"data": value, "receipt": self.runtime.committed_receipt("project.select", aggregate_id, key, project_id=project_id)})
         if len(path) == 6 and path[:2] == ["v1", "projects"] and path[3] == "timelines" and path[5] == "commit" and method == "POST":
             return self._timeline_commit(path[2], path[4], path)
+        def read_history(identity, reader):
+            # Enumeration and lifecycle-event reads bind the frozen authority
+            # before any lookup; an omitted condition is refused, never an
+            # ordinary authenticated read.
+            expected = _expected_authority_parameter(parse_qs(urlsplit(self.path).query, keep_blank_values=True))
+            return self.runtime._read_with_history_authority(identity, expected, self.server, reader)
+
+        def read_history_optional(identity, reader):
+            # The generation-history reads (S35-2dR) keep the contract their own
+            # proof pins: a supplied condition is verified before disclosure and
+            # an absent one reads as before.
+            expected = _expected_authority_values(parse_qs(urlsplit(self.path).query, keep_blank_values=True))
+            if expected is None:
+                return reader()
+            return self.runtime._read_with_history_authority(identity, expected, self.server, reader)
+
         if len(path) == 4 and path[:2] == ["v1", "projects"] and path[3] == "timelines":
-            self._identity("projects:read" if method == "GET" else "projects:write")
+            identity = self._identity("projects:read" if method == "GET" else "projects:write")
             if method == "POST":
                 body = self._project_mutation_body()
                 if set(body) - {"timeline_id", "name"}:
@@ -999,7 +1256,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 return self._send(201, self.runtime.create_timeline(path[2], body.get("timeline_id", ""), name=body.get("name"), idempotency_key=key))
             if method == "GET":
                 query = parse_qs(urlsplit(self.path).query)
-                return self._send(200, self.runtime.list_timelines(path[2], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0]))
+                return self._send(200, read_history(identity, lambda: self.runtime.list_timelines(path[2], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0])))
         if len(path) == 5 and path[:2] == ["v1", "projects"] and path[3] == "timelines":
             if path[4] == "import" and method == "POST":
                 self._identity("projects:write")
@@ -1023,10 +1280,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                     path[2], path[4], authorize=authorize,
                 ))
             query = parse_qs(raw_query, keep_blank_values=True)
-            read_history = getattr(self.runtime, "list_timeline_commits_isolated", None)
-            if not callable(read_history):
-                read_history = self.runtime.list_timeline_commits
-            return self._send(200, read_history(
+            read_commits = getattr(self.runtime, "list_timeline_commits_isolated", None)
+            if not callable(read_commits):
+                read_commits = self.runtime.list_timeline_commits
+            return self._send(200, read_commits(
                 path[2], path[4], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0],
                 authorize=authorize,
             ))
@@ -1162,10 +1419,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 raise ProtocolError("Idempotency-Key header is required")
             return self._send(200, self.runtime.archive_reference(path[2], self._body(), idempotency_key=key) if path[3] == "archive" else self.runtime.recover_reference(path[2], self._body(), idempotency_key=key))
         if path == ["v1", "projects"]:
-            self._identity("projects:read" if method == "GET" else "projects:write")
+            identity = self._identity("projects:read" if method == "GET" else "projects:write")
             if method == "GET":
                 query = parse_qs(urlsplit(self.path).query)
-                return self._send(200, self.runtime.list_projects(cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0]))
+                return self._send(200, read_history(identity, lambda: self.runtime.list_projects(cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0])))
             if method == "POST":
                 body = self._project_mutation_body()
                 key = self.headers.get("Idempotency-Key")
@@ -1177,20 +1434,36 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         if len(path) >= 3 and path[:2] == ["v1", "projects"]:
             selector = path[2]
             if len(path) == 3:
-                self._identity("projects:read" if method == "GET" else "projects:write")
+                identity = self._identity("projects:read" if method == "GET" else "projects:write")
                 if method == "GET":
-                    return self._send(200, self.runtime._project_resource(self.runtime.get_project(selector)))
+                    return self._send(200, read_history_optional(identity, lambda: self.runtime._project_resource(self.runtime.get_project(selector))))
                 if method == "PATCH":
                     key = self.headers.get("Idempotency-Key")
                     if not key:
                         raise ProtocolError("Idempotency-Key header is required")
                     value = self.runtime.update_project(selector, self._body(), idempotency_key=key)
                     return self._send(200, self.runtime._project_resource(value))
+            if (len(path) == 4 and path[3] == "documents"
+                    or len(path) == 5 and path[3] == "documents" and method in ("GET", "PATCH")):
+                identity = self._identity("projects:read" if method == "GET" else "projects:write")
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                self.runtime._reject_document_authority_fields(query)
+                expected_authority = None
+                if "expected_authority" in query:
+                    values = query["expected_authority"]
+                    if method != "GET" or len(values) != 1:
+                        raise ProtocolError("expected_authority query parameter is only for reads and must occur once")
+                    try:
+                        expected_authority = json.loads(values[0], object_pairs_hook=_reject_duplicate_json_keys,
+                                                        parse_constant=_reject_non_finite_json)
+                    except (ValueError, json.JSONDecodeError) as exc:
+                        raise ProtocolError("expected_authority must be a JSON object") from exc
+                    if not isinstance(expected_authority, dict):
+                        raise ProtocolError("expected_authority must be a JSON object")
             if len(path) == 4 and path[3] == "documents":
-                self._identity("projects:read" if method == "GET" else "projects:write")
                 if method == "GET":
                     query = parse_qs(urlsplit(self.path).query)
-                    return self._send(200, self.runtime.list_documents(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], kind=query.get("kind", [None])[0]))
+                    return self._send(200, self.runtime.list_documents(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], kind=query.get("kind", [None])[0], identity=identity, expected_authority=expected_authority, _listener=self.server))
                 if method == "POST":
                     body = self._body()
                     if isinstance(body, dict) and (
@@ -1199,19 +1472,18 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                         or body.get("kind") == "timeline.composition"
                     ):
                         self.runtime._require_timeline_command()
-                    return self._send(201, self.runtime.create_document(selector, body, idempotency_key=self._idempotency_key()))
+                    return self._send(201, self.runtime.create_document(selector, body, idempotency_key=self._idempotency_key(), identity=identity, _listener=self.server))
             if len(path) == 5 and path[3] == "documents" and method in ("GET", "PATCH"):
-                self._identity("projects:read" if method == "GET" else "projects:write")
                 if path[4].startswith("timeline:"):
                     raise RetiredRouteError(
                         "timeline-document reads and CAS writes are retired; use inspectTimeline and canonical publication",
                         details={"replacement": "POST /v1/projects/{project_id}/timelines/{timeline_id}/inspect"},
                     )
-                if method == "GET": return self._send(200, self.runtime.get_document(selector, path[4]))
+                if method == "GET": return self._send(200, self.runtime.get_document(selector, path[4], identity=identity, expected_authority=expected_authority, _listener=self.server))
                 body = self._body()
                 if isinstance(body, dict) and "timeline_id" in body:
                     self.runtime._require_timeline_command()
-                return self._send(200, self.runtime.update_document(selector, path[4], body, idempotency_key=self._idempotency_key()))
+                return self._send(200, self.runtime.update_document(selector, path[4], body, idempotency_key=self._idempotency_key(), identity=identity, _listener=self.server))
             if len(path) == 4 and path[3] == "media-imports" and method == "POST":
                 identity = self._identity("projects:write")
                 key = self._idempotency_key()
@@ -1229,15 +1501,35 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                         idempotency_key=key,
                     )
                 return self._send(201, result)
+            if len(path) == 5 and path[3] == "media-imports" and path[4] == "clones" and method == "POST":
+                # A local path in, a staged clone out. Deliberately not binary
+                # I/O: the body is JSON and no request bytes are the media.
+                identity = self._identity("projects:write")
+                body = self._body()
+                if not isinstance(body, dict):
+                    raise InvalidRequestError("clone import body must be a JSON object")
+                return self._send(201, self.runtime.import_media_clone(
+                    selector,
+                    path=body.get("path"),
+                    identity=body.get("identity"),
+                    media_type=body.get("media_type"),
+                    original_name=body.get("original_name"),
+                    expected_digest=body.get("expected_digest"),
+                    actor_id=identity["actor"],
+                    width=body.get("width"),
+                    height=body.get("height"),
+                    duration_seconds=body.get("duration_seconds"),
+                    idempotency_key=self._idempotency_key(),
+                ))
             if len(path) == 5 and path[3] == "media-imports" and method == "GET":
                 self._identity("projects:read")
                 return self._send(200, self.runtime.get_media_import(selector, path[4]))
             if len(path) == 4 and path[3] == "generations":
-                self._identity("projects:read" if method == "GET" else "projects:write")
+                identity = self._identity("projects:read" if method == "GET" else "projects:write")
                 if method == "GET":
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                     filters = {name: query[name][0] for name in ("kind", "model", "target", "tag") if name in query}
-                    return self._send(200, self.runtime.list_generations(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], **filters))
+                    return self._send(200, read_history_optional(identity, lambda: self.runtime.list_generations(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], **filters)))
                 if method == "POST": return self._send(201, self.runtime.create_generation(selector, self._body(), idempotency_key=self._idempotency_key()))
             if len(path) == 4 and path[3] == "objects":
                 # Project association is control-plane mutation.  A worker may
@@ -1259,12 +1551,13 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 self._identity("objects:read")
                 return self._send(200, self.runtime.object_location(selector, path[4]))
             if len(path) == 4 and path[3] in ("tasks", "runs") and method == "GET":
-                self._identity("tasks:read")
+                identity = self._identity("tasks:read")
                 query = parse_qs(urlsplit(self.path).query)
                 filters = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                 task_query = {key: filters[key][0] for key in ("kind", "order") if key in filters}
-                value = self.runtime.list_project_tasks(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], **task_query) if path[3] == "tasks" else self.runtime.list_project_runs(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0])
-                return self._send(200, value)
+                if path[3] == "tasks":
+                    return self._send(200, read_history(identity, lambda: self.runtime.list_project_tasks(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], **task_query)))
+                return self._send(200, self.runtime.list_project_runs(selector, cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0]))
             if len(path) == 4 and path[3] in ("shots", "references") and method == "GET":
                 self._identity("projects:read")
                 query = parse_qs(urlsplit(self.path).query)
@@ -1401,6 +1694,8 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             resource = self.runtime._task_resource(value)
             project_id = value["run"].get("project_id") or "unscoped"
             return self._send(201, {"data": resource, "receipt": self.runtime.committed_receipt("task.create", project_id, body.get("idempotency_key"), project_id=project_id)})
+        if path in (["v1", "clip-renders"], ["v1", "clip-renders", "lookup"]) and method == "POST":
+            return self._clip_render(lookup_only=len(path) == 3)
         if path == ["v1", "delegated-tasks"] and method == "POST":
             identity = self._identity("worker:execute")
             key = self._idempotency_key()
@@ -1425,9 +1720,8 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         if len(path) == 3 and path[:2] == ["v1", "tasks"]:
             task_id = path[2]
             if method == "GET":
-                self._identity("tasks:read")
-                value = self.runtime.task(task_id)
-                return self._send(200, self.runtime._task_resource(value))
+                identity = self._identity("tasks:read")
+                return self._send(200, read_history_optional(identity, lambda: self.runtime._task_resource(self.runtime.task(task_id))))
         if len(path) == 4 and path[:2] == ["v1", "tasks"] and path[3] == "managed-outputs" and method == "GET":
             self._identity("tasks:read")
             return self._send(200, self.runtime.managed_output_page(path[2]))
@@ -1478,16 +1772,18 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 value = self.runtime.cancel_task_canonical(task_id, body, idempotency_key=key, identity=identity)
                 task = self.runtime.store.get_task(task_id)
                 return self._send(200, value)
-            self._identity("tasks:write")
+            identity = self._identity("tasks:write")
             if method == "POST" and action == "retry":
                 key = self._idempotency_key()
                 value = self.runtime.retry_task(task_id, self._body(), idempotency_key=key)
                 task = self.runtime.store.get_task(task_id)
                 return self._send(200, value)
             if method == "GET" and action == "events":
-                task = self.runtime.store.get_task(task_id)
                 query = parse_qs(urlsplit(self.path).query)
-                return self._send(200, self.runtime.events_page(task["run"]["id"], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0]))
+                def task_events():
+                    task = self.runtime.store.get_task(task_id)
+                    return self.runtime.events_page(task["run"]["id"], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0])
+                return self._send(200, read_history(identity, task_events))
         if len(path) == 5 and path[:2] == ["v1", "tasks"] and path[3:] == ["remote-activation", "revoke"] and method == "POST":
             identity = self._identity("admin")
             body = self._project_mutation_body()
@@ -1537,10 +1833,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             self._identity("projects:write")
             return self._send(200, self.runtime.mark_generation_variants_viewed(path[2], idempotency_key=self._idempotency_key()))
         if len(path) == 4 and path[:2] == ["v1", "generations"] and path[3] == "variants":
-            self._identity("projects:read" if method == "GET" else "projects:write")
+            identity = self._identity("projects:read" if method == "GET" else "projects:write")
             if method == "GET":
                 query = parse_qs(urlsplit(self.path).query)
-                return self._send(200, self.runtime.list_variants(path[2], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0]))
+                return self._send(200, read_history_optional(identity, lambda: self.runtime.list_variants(path[2], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0])))
             if method == "POST": return self._send(201, self.runtime.create_variant(path[2], self._body(), idempotency_key=self._idempotency_key()))
         if len(path) == 3 and path[:2] == ["v1", "variants"] and method == "GET":
             self._identity("projects:read"); return self._send(200, self.runtime.get_variant(path[2]))
@@ -1551,9 +1847,9 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             self._identity("projects:write")
             return self._send(200, self.runtime.mark_variant_viewed(path[2], idempotency_key=self._idempotency_key()))
         if len(path) == 4 and path[:2] == ["v1", "runs"] and path[3] == "events" and method == "GET":
-            self._identity("tasks:read")
+            identity = self._identity("tasks:read")
             query = parse_qs(urlsplit(self.path).query)
-            return self._send(200, self.runtime.events_page(path[2], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0]))
+            return self._send(200, read_history(identity, lambda: self.runtime.events_page(path[2], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0])))
         if len(path) == 4 and path[:2] == ["v1", "runs"] and path[3] in ("cancel", "retry") and method == "POST":
             self._identity("tasks:write")
             key = self.headers.get("Idempotency-Key")
@@ -1564,9 +1860,9 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 return self._send(200, self.runtime.cancel_run(path[2], body, idempotency_key=key))
             return self._send(200, self.runtime.retry_run(path[2], body, idempotency_key=key))
         if path == ["v1", "events"] and method == "GET":
-            self._identity("tasks:read")
+            identity = self._identity("tasks:read")
             query = parse_qs(urlsplit(self.path).query)
-            return self._send(200, self.runtime.events_page(query.get("aggregate_id", [None])[0], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], from_=query.get("from", [None])[0]))
+            return self._send(200, read_history(identity, lambda: self.runtime.events_page(query.get("aggregate_id", [None])[0], cursor=query.get("cursor", [None])[0], limit=query.get("limit", [50])[0], from_=query.get("from", [None])[0])))
         if path == ["v1", "capabilities"] and method == "GET":
             # Capability discovery is part of task admission, not worker
             # control. Astrid's scoped product actor must be able to resolve
@@ -1660,6 +1956,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
         timing = token = None
         dispatch_started_ns = time.monotonic_ns()
         store_lock_wait_ns = 0
+        store_lock_held_ns = 0
         wire_started = False
         if self._is_timeline_commit():
             from .timeline_commit_execution import start_commit_timing
@@ -1674,6 +1971,10 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 if urlsplit(getattr(self, "path", "")).path.startswith("/v1/update"):
                     # Admission and network preparation never hold the shared SQLite writer.
                     self._update_route()
+                elif urlsplit(getattr(self, "path", "")).path == "/v1/packs/management":
+                    # Pack management dispatches to the selected installation's
+                    # Python and never holds the shared SQLite writer.
+                    self._pack_management_route()
                 elif self._is_task_settlement_control():
                     self._task_settlement_control()
                 elif self._is_local_worker_control():
@@ -1695,7 +1996,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                     # These readers own their live admission and finalization.
                     # Verification and response assembly run on a pinned reader.
                     self._route()
-                elif self._is_remote_credential_control() or self._is_binary_io() or self._is_timeline_commit():
+                elif self._is_remote_credential_control() or self._is_binary_io() or self._is_timeline_commit() or self._is_media_clone_import():
                     # Both routes own short store sections. Transfer, hashing,
                     # and daemon actor ownership must stay outside this lock.
                     if self._is_timeline_commit():
@@ -1711,8 +2012,12 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                     self._prefetch_body()
                     lock_started_ns = time.monotonic_ns()
                     with self.runtime.store._mutex:
-                        store_lock_wait_ns = max(0, time.monotonic_ns() - lock_started_ns)
-                        self._route()
+                        lock_acquired_ns = time.monotonic_ns()
+                        store_lock_wait_ns = max(0, lock_acquired_ns - lock_started_ns)
+                        try:
+                            self._route()
+                        finally:
+                            store_lock_held_ns = max(0, time.monotonic_ns() - lock_acquired_ns)
             finally:
                 self._defer_response = False
             if self._pending_response is not None:
@@ -1763,9 +2068,9 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 from .timeline_commit_execution import finish_commit_timing
                 finish_commit_timing(timing, token)
             elapsed_ns = max(0, time.monotonic_ns() - dispatch_started_ns)
-            self._log_slow_request(elapsed_ns, store_lock_wait_ns)
+            self._log_slow_request(elapsed_ns, store_lock_wait_ns, store_lock_held_ns)
 
-    def _log_slow_request(self, elapsed_ns, store_lock_wait_ns):
+    def _log_slow_request(self, elapsed_ns, store_lock_wait_ns, store_lock_held_ns=0):
         """Emit bounded timing diagnostics without affecting request handling."""
         try:
             if store_lock_wait_ns <= _REQUEST_SLOW_THRESHOLD_NS and elapsed_ns <= _REQUEST_SLOW_THRESHOLD_NS:
@@ -1778,6 +2083,7 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 "path": request_path,
                 "total_ms": min(_REQUEST_LOG_MAX_MS, int(round(elapsed_ns / 1_000_000))),
                 "store_lock_wait_ms": min(_REQUEST_LOG_MAX_MS, int(round(store_lock_wait_ns / 1_000_000))),
+                "store_lock_held_ms": min(_REQUEST_LOG_MAX_MS, int(round(store_lock_held_ns / 1_000_000))),
             }
             if isinstance(public_id, str):
                 record["request_id_sha256"] = hashlib.sha256(public_id.encode("utf-8", "replace")).hexdigest()

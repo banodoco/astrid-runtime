@@ -80,6 +80,8 @@ def parser() -> argparse.ArgumentParser:
     _read_args(status)
     restart_cmd = sub.add_parser("restart", help="restart the selected runtime owner")
     _profile_args(restart_cmd)
+    # None means "not given": restart keeps the hosted origin the Runtime was started with.
+    restart_cmd.set_defaults(hosted_origin=None)
     down_cmd = sub.add_parser("down", help="stop the selected runtime owner after lifecycle reconciliation")
     _profile_args(down_cmd)
     doc = sub.add_parser("doctor", help="read-only support-state diagnostics")
@@ -252,6 +254,21 @@ def _paths(args: argparse.Namespace) -> RuntimePaths:
     return RuntimePaths.current(home, data_root=getattr(args, "data_root", None))
 
 
+def _hosted_origin_for_restart(args: argparse.Namespace, paths: RuntimePaths) -> str:
+    """The hosted origin restart uses: an explicit flag, else the one the Runtime recorded.
+
+    A Runtime started with ``--hosted-origin off`` records no door, so it stays off. With no
+    discovery record at all (the Runtime is stopped: shutdown removes the file), restart is a
+    plain start and uses the default, as before.
+    """
+    if args.hosted_origin is not None:
+        return args.hosted_origin
+    discovery = _read_support_json(paths.discovery_path)
+    if discovery is None:
+        return DEFAULT_HOSTED_ORIGIN
+    return str(discovery.get("door_origin") or "off")
+
+
 def _config(args: argparse.Namespace, paths: RuntimePaths) -> BootstrapConfig:
     manifest = getattr(args, "source_manifest", None)
     if manifest is None:
@@ -262,10 +279,14 @@ def _config(args: argparse.Namespace, paths: RuntimePaths) -> BootstrapConfig:
     return BootstrapConfig(profile=getattr(args, "profile", "astrid"), display_name=getattr(args, "display_name", "Astrid Workspace"), source_manifest=manifest, door=door)
 
 
-def _emit_ready(result: BootstrapResult, *, json_mode: bool) -> None:
-    """The bootstrap result, then the one line a person needs: the page to open."""
+def _emit_ready(result: BootstrapResult, *, json_mode: bool, hosted_origin: str | None = None) -> None:
+    """The bootstrap result, then the one line a person needs: the page to open.
+
+    ``hosted_origin`` is the requested hosted origin, or ``"off"`` when the
+    run-from-source setup has no hosted page; then no hosted page is named.
+    """
     _emit(result, json_mode=json_mode)
-    if not json_mode and result.door_origin:
+    if not json_mode and result.door_origin and hosted_origin != "off":
         print(f"\nOpen {result.door_origin}")
 
 
@@ -666,6 +687,8 @@ def main(argv: list[str] | None = None, *, managed_launch: dict | None = None) -
             _emit(result, json_mode=args.json)
             return 0
         if args.command in {"restart", "down"}:
+            if args.command == "restart":
+                args.hosted_origin = _hosted_origin_for_restart(args, paths)
             config = _config(args, paths)
             boundary = LocalRuntimeBoundary()
             if args.command == "down":
@@ -698,7 +721,7 @@ def main(argv: list[str] | None = None, *, managed_launch: dict | None = None) -
             if not discovery.get("pid"):
                 raise BootstrapError("No selected runtime owner to restart; run astrid-runtime up --profile astrid.")
             boundary.prepare_restart(source_profile=source, realm_id=realm_id, realm_root=Path(str(realm["data_root"])), support_root=paths.runtime_support, pid=int(discovery["pid"]))
-            _emit_ready(restart(paths, boundary, config), json_mode=args.json)
+            _emit_ready(restart(paths, boundary, config), json_mode=args.json, hosted_origin=args.hosted_origin)
             return 0
         if args.command == "status":
             _validate_support_paths(paths)

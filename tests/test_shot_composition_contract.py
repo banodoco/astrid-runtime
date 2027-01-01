@@ -227,6 +227,24 @@ def test_materialized_timeline_schema_provenance_and_compatible_raw_field_reuse(
     assert raw_role == {"$ref": "timeline-config.schema.json#/properties/tracks/items/properties/role"}
 
 
+def test_timeline_output_and_asset_entry_preserve_rational_frame_rates() -> None:
+    canonical = json.loads(TIMELINE_SCHEMA_PATH.read_text(encoding="utf-8"))
+
+    def definition(name: str) -> Draft7Validator:
+        return Draft7Validator({"$ref": f"#/definitions/{name}", "definitions": canonical["definitions"]})
+
+    rational = {"numerator": 30000, "denominator": 1001}
+    output = definition("TimelineOutput")
+    assert not list(output.iter_errors({"resolution": "1920x1080", "fps": rational, "file": "output.mov"}))
+    assert not list(output.iter_errors({"resolution": "1920x1080", "fps": 24, "file": "output.mov"}))
+    assert list(output.iter_errors({"resolution": "1920x1080", "fps": True, "file": "output.mov"}))
+
+    asset = definition("AssetEntry")
+    assert not list(asset.iter_errors({"file": "clip.mov", "fps": rational}))
+    assert not list(asset.iter_errors({"file": "clip.mov", "fps": 24}))
+    assert list(asset.iter_errors({"file": "clip.mov", "fps": {"numerator": 30000, "denominator": "1001"}}))
+
+
 def test_meta_is_bounded_opaque_and_available_on_all_v1_locations() -> None:
     schema = _schema()
     publication = copy.deepcopy(_matrix()["composition_shapes"][0]["publication"])

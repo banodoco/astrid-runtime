@@ -80,6 +80,23 @@ def _create_compact_socket_root() -> Path:
     ):
         raise CustodyError("custody socket parent is unsafe")
     root = Path(tempfile.mkdtemp(prefix="runtime-cb-", dir=parent))
+    if process_binding.backend() == "darwin":
+        try:
+            platform.owner_only(root)
+            if len(os.fsencode(str(root / "s"))) > DARWIN_UNIX_SOCKET_PATH_MAX_BYTES:
+                raise CustodyError("custody socket path exceeds AF_UNIX limit")
+        except BaseException as primary:
+            # mkdtemp already transferred this directory to us. Consume the
+            # one removal attempt even if its outcome is uncertain; preserve
+            # the original setup/cancellation rather than masking it.
+            try:
+                root.rmdir()
+            except BaseException as cleanup:
+                if cleanup is not primary:
+                    primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), cleanup)
+                    primary.add_note("Additional Darwin socket-root release failed: " + str(cleanup))
+            raise
+        return root
     platform.owner_only(root)
     if len(os.fsencode(str(root / "s"))) > DARWIN_UNIX_SOCKET_PATH_MAX_BYTES:
         try:
@@ -250,26 +267,12 @@ def current_process_audit_token(pid: int) -> dict[str, object]:
 def signal_audit_token(words: Sequence[int], signum: int, *, authority=None) -> None:
     if isinstance(signum, bool) or not isinstance(signum, int) or signum not in _admitted_signals():
         raise CustodyError("custody signal is outside the admitted set")
-    if process_binding.backend() in ("linux", "windows"):
+    if process_binding.backend() in ("linux", "windows", "darwin"):
         try:
             return process_binding.signal(words, signum, authority=authority)
         except process_binding.ProcessBindingError as exc:
             raise CustodyError(str(exc)) from exc
-    if sys.platform != "darwin":
-        raise CustodyError("Darwin audit-token custody is unavailable")
-    token = _token_from_words(words)
-    library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-    function = library.proc_signal_with_audittoken
-    function.argtypes = [ctypes.POINTER(_AuditToken), ctypes.c_int]
-    function.restype = ctypes.c_int
-    ctypes.set_errno(0)
-    result = int(function(ctypes.byref(token), int(signum)))
-    observed_errno = int(ctypes.get_errno())
-    if result != 0:
-        raise CustodyError(
-            "proc_signal_with_audittoken failed for registered target "
-            f"(returncode={result}, errno={observed_errno})"
-        )
+    raise CustodyError("native process custody is unavailable")
 
 
 def _write_all(descriptor: int, value: bytes) -> None:
@@ -404,25 +407,45 @@ def _open_authority_scope_lock(scope_root: Path) -> int:
         or not platform.is_owner_only(root if sys.platform == "win32" else observed_root)
     ):
         raise CustodyError("custody authority scope is not owner-only")
+    darwin = process_binding.backend() == "darwin"
     descriptor = os.open(
         root / AUTHORITY_SCOPE_LOCK,
         os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600,
     )
-    os.set_inheritable(descriptor, False)
-    observed = os.fstat(descriptor)
-    if (
-        not stat.S_ISREG(observed.st_mode)
-        or not platform.is_owner_only(descriptor if sys.platform == "win32" else observed)
-    ):
-        os.close(descriptor)
-        raise CustodyError("custody authority scope lock is not owner-only")
+    try:
+        os.set_inheritable(descriptor, False)
+        observed = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(observed.st_mode)
+            or not platform.is_owner_only(descriptor if sys.platform == "win32" else observed)
+        ):
+            if not darwin:
+                os.close(descriptor)
+            raise CustodyError("custody authority scope lock is not owner-only")
+    except BaseException as primary:
+        if darwin:
+            # Until successful return this helper owns the fd; neither the
+            # caller nor a scope lock has taken ownership. Consume one close
+            # attempt, even if its native outcome is uncertain.
+            try:
+                os.close(descriptor)
+            except BaseException as cleanup:
+                if cleanup is not primary and not any(
+                        existing is cleanup for existing in getattr(primary, "native_release_errors", ())):
+                    primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), cleanup)
+                    primary.add_note("Additional Darwin scope-open descriptor release failed: " + str(cleanup))
+        raise
     return descriptor
 
 
 def _acquire_scope_admission(scope_root: Path, *, timeout: float) -> int:
+    darwin = process_binding.backend() == "darwin"
     descriptor = _open_authority_scope_lock(scope_root)
-    deadline = time.monotonic() + timeout
+    if not darwin:
+        deadline = time.monotonic() + timeout
     try:
+        if darwin:
+            deadline = time.monotonic() + timeout
         while True:
             try:
                 platform.lock_file(descriptor, exclusive=False, blocking=False)
@@ -434,7 +457,20 @@ def _acquire_scope_admission(scope_root: Path, *, timeout: float) -> int:
         if (Path(scope_root) / AUTHORITY_SCOPE_CLOSED).exists():
             raise CustodyError("custody authority scope is closed")
         return descriptor
-    except BaseException:
+    except BaseException as primary:
+        if darwin:
+            # The descriptor was acquired but never returned. Unlock and
+            # consume close independently, retaining the actual primary and
+            # every secondary failure. Do not retry an uncertain fd number.
+            for release in (platform.unlock_file, os.close):
+                try:
+                    release(descriptor)
+                except BaseException as cleanup:
+                    if cleanup is not primary and not any(
+                            existing is cleanup for existing in getattr(primary, "native_release_errors", ())):
+                        primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), cleanup)
+                        primary.add_note("Additional Darwin admission scope release failed: " + str(cleanup))
+            raise
         try:
             platform.unlock_file(descriptor)
         finally:
@@ -446,10 +482,45 @@ def close_authority_scope(scope_root: Path, *, deadline: float) -> dict[str, obj
     """Deny later admissions and drain every admission begun before the close."""
 
     root = Path(os.path.abspath(scope_root))
+    darwin = process_binding.backend() == "darwin"
+
+    def release_descriptor(fd, primary, *, unlock=False):
+        if not darwin:
+            # Preserve the existing non-Darwin release ordering and error
+            # behavior for the scope, marker and directory descriptors.
+            if unlock:
+                try:
+                    platform.unlock_file(fd)
+                finally:
+                    os.close(fd)
+            else:
+                os.close(fd)
+            return
+        first = primary
+        for release in ((platform.unlock_file, os.close) if unlock else (os.close,)):
+            try:
+                release(fd)
+            except BaseException as cleanup:
+                if first is None:
+                    first = cleanup
+                elif cleanup is not first and not any(
+                        existing is cleanup for existing in getattr(first, "native_release_errors", ())):
+                    first.native_release_errors = (*getattr(first, "native_release_errors", ()), cleanup)
+                    first.add_note("Additional Darwin authority scope release failed: " + str(cleanup))
+        # A successful body cannot return a drained receipt after an
+        # uncertain release. An already failing body retains its primary.
+        if primary is None and first is not None:
+            raise first
+
+    scope_primary = None
     descriptor = _open_authority_scope_lock(root)
-    marker = root / AUTHORITY_SCOPE_CLOSED
-    errors: list[dict[str, object]] = []
+    if not darwin:
+        marker = root / AUTHORITY_SCOPE_CLOSED
+        errors: list[dict[str, object]] = []
     try:
+        if darwin:
+            marker = root / AUTHORITY_SCOPE_CLOSED
+            errors = []
         try:
             marker_descriptor = os.open(
                 marker,
@@ -459,6 +530,7 @@ def close_authority_scope(scope_root: Path, *, deadline: float) -> dict[str, obj
         except FileExistsError:
             marker_descriptor = -1
         if marker_descriptor >= 0:
+            marker_primary = None
             try:
                 payload = _canonical({
                     "version": "astrid.plan-a.authority-scope-close/v1",
@@ -466,13 +538,20 @@ def close_authority_scope(scope_root: Path, *, deadline: float) -> dict[str, obj
                 }) + b"\n"
                 _write_all(marker_descriptor, payload)
                 os.fsync(marker_descriptor)
+            except BaseException as error:
+                marker_primary = error
+                raise
             finally:
-                os.close(marker_descriptor)
+                release_descriptor(marker_descriptor, marker_primary)
+            directory_primary = None
             directory = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             try:
                 os.fsync(directory)
+            except BaseException as error:
+                directory_primary = error
+                raise
             finally:
-                os.close(directory)
+                release_descriptor(directory, directory_primary)
         drained = False
         while time.monotonic() < deadline:
             try:
@@ -491,11 +570,11 @@ def close_authority_scope(scope_root: Path, *, deadline: float) -> dict[str, obj
             "closed": True, "drained": drained, "errors": errors,
             "deadline_monotonic": deadline,
         }
+    except BaseException as error:
+        scope_primary = error
+        raise
     finally:
-        try:
-            platform.unlock_file(descriptor)
-        finally:
-            os.close(descriptor)
+        release_descriptor(descriptor, scope_primary, unlock=True)
 
 
 def _read_owner_file(path: Path) -> tuple[bytes, os.stat_result]:
@@ -570,6 +649,24 @@ class AuthenticatedCleanupActor:
     @classmethod
     def private_peer(cls, channel: socket.socket,
                      *, identity_provider: Callable[[int], Mapping[str, object] | None] | None = None) -> AuthenticatedCleanupActor:
+        if (process_binding.backend() == "darwin"
+                and (identity_provider is None or identity_provider is default_process_identity)):
+            try:
+                authority = process_binding.retain_peer(channel)
+            except process_binding.ProcessBindingError as exc:
+                raise CustodyError(str(exc)) from exc
+            try:
+                actor = cls(lambda: _retained_peer_token(authority), default_process_identity)
+                _retained_peer_token(authority, actor._pinned)
+                actor._close_native = weakref.finalize(actor, authority.close)
+                return actor
+            except BaseException as primary:
+                try:
+                    authority.close()
+                except BaseException as cleanup:
+                    primary.native_release_error = cleanup
+                    primary.add_note("Darwin peer release failed: " + str(cleanup))
+                raise
         if process_binding.backend() in ("linux", "windows"):
             try:
                 authority = process_binding.retain_peer(channel)
@@ -594,9 +691,21 @@ class AuthenticatedCleanupActor:
             raise
 
     def close(self) -> None:
+        previous = getattr(self, "_native_close_error", None)
+        if previous is not None:
+            raise previous
         closer = getattr(self, "_close_native", None)
         if closer is not None:
-            closer()
+            try:
+                closer()
+            except BaseException as exc:
+                if process_binding.backend() != "darwin":
+                    raise
+                if isinstance(exc, process_binding.ProcessBindingError):
+                    self._native_close_error = CustodyError(str(exc))
+                    raise self._native_close_error from exc
+                self._native_close_error = exc
+                raise
 
     def __enter__(self):
         return self
@@ -615,6 +724,25 @@ class AuthenticatedCleanupActor:
         excludes its concurrent waiters while the initial token is captured.
         No arbitrary waitpid or SIGCHLD auto-reaper may own this child.
         """
+        if (process_binding.backend() == "darwin"
+                and (identity_provider is None or identity_provider is default_process_identity)
+                and (token_provider is None or token_provider is current_process_audit_token)):
+            try:
+                authority = process_binding.retain_child(child, reap_guard=reap_guard)
+            except process_binding.ProcessBindingError as exc:
+                raise CustodyError(str(exc)) from exc
+            try:
+                actor = cls(lambda: _retained_peer_token(authority), default_process_identity)
+                _retained_peer_token(authority, actor._pinned)
+                actor._close_native = weakref.finalize(actor, authority.close)
+                return actor
+            except BaseException as primary:
+                try:
+                    authority.close()
+                except BaseException as cleanup:
+                    primary.native_release_error = cleanup
+                    primary.add_note("Darwin child release failed: " + str(cleanup))
+                raise
         if (process_binding.backend() in ("linux", "windows")
                 and identity_provider is None and token_provider is None):
             try:
@@ -727,6 +855,8 @@ class RoleCustodyAuthority:
 
     @contextmanager
     def _guard(self, *, exclusive: bool):
+        darwin = process_binding.backend() == "darwin"
+        primary = None
         descriptor = os.open(self.root / "cleanup.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             observed = os.fstat(descriptor)
@@ -742,9 +872,30 @@ class RoleCustodyAuthority:
                         raise CustodyError("custody cleanup guard timed out; authority unresolved")
                     time.sleep(min(0.005, max(0.0, deadline - time.monotonic())))
             yield
+        except BaseException as error:
+            primary = error
+            raise
         finally:
-            platform.unlock_file(descriptor)
-            os.close(descriptor)
+            if darwin:
+                # The guard owns this fd from open until its one close
+                # attempt. Unlock failure cannot suppress that attempt or
+                # replace the role body's original refusal/cancellation.
+                first = primary
+                for release in (platform.unlock_file, os.close):
+                    try:
+                        release(descriptor)
+                    except BaseException as cleanup:
+                        if first is None:
+                            first = cleanup
+                        elif cleanup is not first and not any(
+                                existing is cleanup for existing in getattr(first, "native_release_errors", ())):
+                            first.native_release_errors = (*getattr(first, "native_release_errors", ()), cleanup)
+                            first.add_note("Additional Darwin role guard release failed: " + str(cleanup))
+                if primary is None and first is not None:
+                    raise first
+            else:
+                platform.unlock_file(descriptor)
+                os.close(descriptor)
 
     def _read(self) -> dict[str, object]:
         raw, _ = _read_owner_file(self.path)
@@ -1113,18 +1264,58 @@ class RoleBoundCustodyBroker:
         self.root = ledger_root
         self.journal_path = ledger_root / "custody.journal.jsonl"
         self.ledger_path = ledger_root / "custody.ledger.json"
-        self.cleanup_actor = AuthenticatedCleanupActor.current()
-        self.launch_parent = launch_parent or self.cleanup_actor
-        self.role_authority = RoleCustodyAuthority(self.authority_scope_root or (ledger_root / "authority"), role, timeout=timeout)
-        self.owner_epoch = owner_epoch or self.run_id
-        self.custody_generation = 1
-        self.role_authority.reserve_before_spawn(actor=self.cleanup_actor, owner_epoch=self.owner_epoch,
-                                                 admission_id=self.run_id)
-        self.socket_root = (Path(tempfile.mkdtemp(prefix="runtime-cb-"))
-                            if sys.platform == "win32" else _create_compact_socket_root())
-        platform.owner_only(self.socket_root)
-        self.socket_path = self.socket_root / "s"
+        self.cleanup_actor = None
+        self.socket_root = None
+        try:
+            self.cleanup_actor = AuthenticatedCleanupActor.current()
+            self.launch_parent = launch_parent or self.cleanup_actor
+            self.role_authority = RoleCustodyAuthority(self.authority_scope_root or (ledger_root / "authority"), role, timeout=timeout)
+            self.owner_epoch = owner_epoch or self.run_id
+            self.custody_generation = 1
+            self.role_authority.reserve_before_spawn(actor=self.cleanup_actor, owner_epoch=self.owner_epoch,
+                                                     admission_id=self.run_id)
+            self.socket_root = (Path(tempfile.mkdtemp(prefix="runtime-cb-"))
+                                if sys.platform == "win32" else _create_compact_socket_root())
+            platform.owner_only(self.socket_root)
+            self.socket_path = self.socket_root / "s"
+        except BaseException as primary:
+            if process_binding.backend() == "darwin":
+                # Keep the durable role reservation. Only resources actually
+                # acquired by this constructor may be released here.
+                for closer in (self.socket_root.rmdir if self.socket_root is not None else None,
+                               self.cleanup_actor.close if self.cleanup_actor is not None else None):
+                    if closer is None:
+                        continue
+                    try:
+                        closer()
+                    except BaseException as error:
+                        if error is not primary:
+                            primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), error)
+                            primary.add_note("Additional Darwin broker setup release failed: " + str(error))
+            raise
         listener: socket.socket | None = None
+
+        def cleanup_darwin_construction(primary, listener):
+            self._darwin_listener_close_attempted = listener is not None
+            self._darwin_actor_close_attempted = True
+            def remove_root():
+                try:
+                    self.socket_root.rmdir()
+                except FileNotFoundError:
+                    pass
+            for closer in (listener.close if listener is not None else None,
+                           lambda: self.socket_path.unlink(missing_ok=True),
+                           remove_root, self._release_authority_scope,
+                           self.cleanup_actor.close):
+                if closer is None:
+                    continue
+                try:
+                    closer()
+                except BaseException as error:
+                    if error is not primary:
+                        primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), error)
+                        primary.add_note("Darwin broker construction release failed: " + str(error))
+
         try:
             listener = platform.handoff_listener(timeout=timeout)
             if listener is None:
@@ -1135,7 +1326,10 @@ class RoleBoundCustodyBroker:
                 listener.settimeout(timeout)
             else:
                 _atomic_owner_json(self.socket_path, {"endpoint": listener.endpoint})
-        except BaseException:
+        except BaseException as primary:
+            if process_binding.backend() == "darwin":
+                cleanup_darwin_construction(primary, listener)
+                raise
             if listener is not None:
                 listener.close()
             self.socket_path.unlink(missing_ok=True)
@@ -1154,7 +1348,10 @@ class RoleBoundCustodyBroker:
                 _acquire_scope_admission(self.authority_scope_root, timeout=timeout)
                 if self.authority_scope_root is not None else None
             )
-        except BaseException:
+        except BaseException as primary:
+            if process_binding.backend() == "darwin":
+                cleanup_darwin_construction(primary, self.listener)
+                raise
             self.listener.close()
             self.socket_path.unlink(missing_ok=True)
             try:
@@ -1171,6 +1368,18 @@ class RoleBoundCustodyBroker:
         self._post_exec_authority_validated = False
         self._native_peer = None
         self._close_native_peer = None
+        self._original_child = None
+        self._original_child_reap_guard = None
+        self._original_child_lock = threading.RLock()
+        self._original_child_ready = threading.Event()
+        self._custody_closed = False
+        self._custody_close_error = None
+        self._post_exec_close_error = None
+        self._scope_release_error = None
+        self._darwin_listener_close_attempted = False
+        self._darwin_pre_release_token = None
+        self._darwin_pre_release_invalidated = False
+        self._darwin_resume_attempted = False
         self._retain_post_exec_connection = bool(retain_post_exec_connection and sys.platform == "darwin")
         self._post_exec_connection: socket.socket | None = None
         self._cleanup_deadline: float | None = None
@@ -1178,7 +1387,10 @@ class RoleBoundCustodyBroker:
         self._thread = threading.Thread(target=self._serve, daemon=True)
         try:
             self._thread.start()
-        except BaseException:
+        except BaseException as primary:
+            if process_binding.backend() == "darwin":
+                cleanup_darwin_construction(primary, self.listener)
+                raise
             self.listener.close()
             self.socket_path.unlink(missing_ok=True)
             try:
@@ -1188,7 +1400,218 @@ class RoleBoundCustodyBroker:
             self._release_authority_scope()
             raise
 
+    def bind_original_child(self, child: subprocess.Popen, *, reap_guard) -> None:
+        """Bind the actual launch and its sole reaper before registration ACK.
+
+        Capture waits for the wrapper's session setup. A PID or a retained
+        socket is never a substitute for this independently owned child.
+        """
+        if process_binding.backend() != "darwin" or reap_guard is None:
+            raise CustodyError("Darwin original child requires its shared reap guard")
+        with self._original_child_lock:
+            if (self._original_child is not None or self.state != "accepting"
+                    or self._ready.is_set() or getattr(self, "_custody_closed", False)):
+                raise CustodyError("Darwin original child handoff is already closed")
+            self._original_child = child
+            self._original_child_reap_guard = reap_guard
+            self._original_child_ready.set()
+
+    def _retain_darwin_registration(self, connection, frame, *, deadline):
+        """Compare independent peer and child rights; keep only the child."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self._original_child_ready.wait(remaining):
+            raise CustodyError("Darwin custody requires the original child and shared reap guard")
+        with self._original_child_lock:
+            child = self._original_child
+            if (getattr(self, "_custody_closed", False) or child is None
+                    or child.pid != frame["pid"] or self._native_peer is not None):
+                raise CustodyError("Darwin registration differs from the original child")
+            peer = native = None
+            try:
+                expected = self.identity_provider(child.pid)
+                if expected is None or expected.get("parent_pid") != self.launch_parent.verify()["pid"]:
+                    raise CustodyError("Darwin original child incarnation is unavailable")
+                peer = process_binding.retain_peer(connection, expected=expected)
+                pre = _retained_peer_token(peer, expected)
+                native = process_binding.retain_child(
+                    child, reap_guard=self._original_child_reap_guard, expected=expected)
+                if (_retained_peer_token(native, expected) != pre
+                        or _retained_peer_token(peer, expected) != pre):
+                    raise CustodyError("Darwin peer and original child native tokens differ")
+                # Consume the peer close even on failure. Never retry a native
+                # release whose outcome is uncertain, and never ACK that case.
+                closing, peer = peer, None
+                try:
+                    closing.close()
+                except BaseException as cleanup:
+                    first = getattr(self, "_custody_close_error", None)
+                    if first is None:
+                        self._custody_close_error = cleanup
+                    elif first is not cleanup and not any(
+                            existing is cleanup for existing in getattr(first, "native_release_errors", ())):
+                        first.native_release_errors = (*getattr(first, "native_release_errors", ()), cleanup)
+                    raise
+                closer = weakref.finalize(self, native.close)
+                self._native_peer, self._close_native_peer = native, closer
+                return native
+            except BaseException as primary:
+                release_error = getattr(primary, "port_release_error", None)
+                if release_error is not None:
+                    first = getattr(self, "_custody_close_error", None)
+                    if first is None:
+                        self._custody_close_error = release_error
+                    elif first is not release_error and not any(
+                            existing is release_error for existing in getattr(first, "native_release_errors", ())):
+                        first.native_release_errors = (*getattr(first, "native_release_errors", ()), release_error)
+                for reference in (peer, native):
+                    if reference is not None:
+                        try:
+                            reference.close()
+                        except BaseException as cleanup:
+                            first = getattr(self, "_custody_close_error", None)
+                            if first is None:
+                                self._custody_close_error = cleanup
+                            elif first is not cleanup and not any(
+                                    existing is cleanup for existing in getattr(first, "native_release_errors", ())):
+                                first.native_release_errors = (*getattr(first, "native_release_errors", ()), cleanup)
+                            errors = getattr(primary, "native_release_errors", ())
+                            primary.native_release_errors = (*errors, cleanup)
+                            primary.add_note("Darwin registration release failed: " + str(cleanup))
+                if isinstance(primary, process_binding.ProcessBindingError):
+                    raise CustodyError(str(primary)) from primary
+                raise
+
+    def _darwin_owned_target(self):
+        from runtime_protocol.darwin_process_binding import OwnedChildHandle
+        native = getattr(self, "_native_peer", None)
+        if (getattr(self, "_custody_closed", False) or not isinstance(native, OwnedChildHandle)
+                or self._original_child is None or self._original_child.returncode is not None
+                or getattr(native, "_child", None) is not self._original_child
+                or getattr(native, "_reap_guard", None) is not self._original_child_reap_guard):
+            raise CustodyError("Darwin target requires retained original-child authority")
+        return native
+
+    def _refresh_darwin_target(self, expected, *, peer_token=None):
+        native = self._darwin_owned_target()
+        was_closed = getattr(native, "_closed", False)
+        try:
+            native.refresh_after_exec()
+        except BaseException as exc:
+            # Refresh can consume an old Mach right before its release fails.
+            # The backend then closes the handle; its no-op close cannot prove
+            # that the previously consumed right was actually released.
+            release_error = getattr(exc, "port_release_error", None)
+            if release_error is None and not was_closed and getattr(native, "_closed", False):
+                release_error = exc
+            if release_error is not None:
+                with self._original_child_lock:
+                    first = getattr(self, "_custody_close_error", None)
+                    if first is None:
+                        self._custody_close_error = release_error
+                    elif first is not release_error and not any(
+                            existing is release_error for existing in getattr(first, "native_release_errors", ())):
+                        first.native_release_errors = (*getattr(first, "native_release_errors", ()), release_error)
+            if isinstance(exc, process_binding.ProcessBindingError):
+                raise CustodyError(str(exc)) from exc
+            raise
+        token = _retained_peer_token(native, expected)
+        if peer_token is not None and token != peer_token:
+            raise CustodyError("Darwin exec peer differs from retained original child")
+        return token
+
+    def _resume_registered_once(self):
+        with self._original_child_lock:
+            native = self._darwin_owned_target()
+            if (self.registration is None or self.registration.get("suspended_release") is not None
+                    or getattr(self, "_darwin_pre_release_invalidated", False)):
+                raise CustodyError("Darwin suspended release is unavailable or already consumed")
+            # A failed write, failed signal, or lost completion never replays
+            # release. The native handle consumes its separate one-shot latch.
+            try:
+                suspended = native.verify_suspended()
+            except process_binding.ProcessBindingError as exc:
+                raise CustodyError(str(exc)) from exc
+            if (suspended.get("words") != self.registration.get("audit_token_words")
+                    or suspended.get("sha256") != self.registration.get("audit_token_sha256")
+                    or suspended.get("pidversion") != self.registration.get("audit_token_pidversion")):
+                raise CustodyError("Darwin suspended launch differs from registered original")
+            self._darwin_pre_release_token = list(suspended["words"])
+            self.registration["suspended_release"] = "intent"
+            self._persist("suspended_release_intent")
+            # Consume BEFORE crossing the provider boundary. Any exception
+            # from that call (including cancellation) is delivery-uncertain.
+            self._darwin_resume_attempted = True
+            try:
+                process_binding.resume_once(native)
+            except process_binding.ProcessBindingError as exc:
+                raise CustodyError(str(exc)) from exc
+            self.registration["suspended_release"] = "completed"
+            self._persist("suspended_release_completed")
+
+    def failed_admission_never_released(self, child, *, reap_guard, invalidate=False) -> bool:
+        """Narrow local witness, never reconstructed from a journal or PID.
+
+        The trusted wrapper entered suspended SETEXEC, independent peer/child
+        tokens matched after exec, the active designation was bound, and the
+        broker verified suspension before release intent. Its serving thread
+        must have finished without crossing the one-shot resume boundary.
+        A caller still needs the role-checked signal path and its own wait.
+        This relies on the trusted wrapper and exclusive release contract,
+        not on an ability to prevent arbitrary external signal delivery.
+        A refused no-ACK cleanup consumes this historical witness permanently.
+        """
+        if process_binding.backend() != "darwin":
+            return False
+        with self._original_child_lock:
+            if self._original_child is not child or self._original_child_reap_guard is not reap_guard:
+                return False
+            if (invalidate or getattr(child, "_runtime_retained_wait_ownership_lost", False)
+                    or (getattr(self, "_darwin_pre_release_token", None) is not None
+                        and (self.registration is None
+                             or self.registration.get("audit_token_words") != self._darwin_pre_release_token))):
+                self._darwin_pre_release_invalidated = True
+            return (
+                not getattr(self, "_darwin_pre_release_invalidated", False)
+                and self.error is not None and self._ready.is_set()
+                and not self._thread.is_alive()
+                and self._post_exec_authority_validated
+                and getattr(self, "_darwin_resume_attempted", None) is False
+                and getattr(self, "_darwin_pre_release_token", None) is not None
+                and self.registration is not None
+                and self.registration.get("suspended_release") == "intent"
+                and self.registration.get("audit_token_words") == self._darwin_pre_release_token
+                and self._original_child is child
+                and self._original_child_reap_guard is reap_guard
+            )
+
+
     def _release_authority_scope(self) -> None:
+        if process_binding.backend() == "darwin":
+            with self._authority_scope_guard:
+                previous = getattr(self, "_scope_release_error", None)
+                if previous is not None:
+                    raise previous
+                descriptor = self._authority_scope_descriptor
+                self._authority_scope_descriptor = None
+                if descriptor is None:
+                    return
+                primary = None
+                try:
+                    platform.unlock_file(descriptor)
+                except BaseException as error:
+                    primary = error
+                try:
+                    os.close(descriptor)
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    elif primary is not error:
+                        primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), error)
+                        primary.add_note("Darwin scope close failed: " + str(error))
+                if primary is not None:
+                    self._scope_release_error = primary
+                    raise primary
+            return
         with self._authority_scope_guard:
             descriptor = self._authority_scope_descriptor
             self._authority_scope_descriptor = None
@@ -1203,6 +1626,56 @@ class RoleBoundCustodyBroker:
 
         if self.registration is not None:
             raise CustodyError("registered custody cannot use pre-spawn abort")
+        if process_binding.backend() == "darwin":
+            with self._original_child_lock:
+                if self._original_child is not None:
+                    raise CustodyError("original child exists; pre-spawn abort refused")
+                if not getattr(self, "_custody_closed", False):
+                    self._custody_closed = True
+                    def finish(callback):
+                        try:
+                            callback()
+                        except BaseException as error:
+                            first = getattr(self, "_custody_close_error", None)
+                            if first is None:
+                                self._custody_close_error = error
+                            elif first is not error and not any(
+                                    existing is error for existing in getattr(first, "native_release_errors", ())):
+                                first.native_release_errors = (*getattr(first, "native_release_errors", ()), error)
+
+                    if not getattr(self, "_darwin_listener_close_attempted", False):
+                        self._darwin_listener_close_attempted = True
+                        finish(self.listener.close)
+                    finish(lambda: self.socket_path.unlink(missing_ok=True))
+                    def remove_root():
+                        try:
+                            self.socket_root.rmdir()
+                        except FileNotFoundError:
+                            pass
+                    finish(remove_root)
+                    finish(self._release_authority_scope)
+                    if not getattr(self, "_darwin_actor_close_attempted", False):
+                        self._darwin_actor_close_attempted = True
+                        finish(self.cleanup_actor.close)
+            # The serving thread may still own a rejected connection. Do not
+            # claim complete pre-spawn cleanup until its finalizer has run.
+            try:
+                self._thread.join(timeout=self.timeout)
+                if self._thread.is_alive():
+                    raise CustodyError("Darwin admission thread did not stop after pre-spawn abort")
+            except BaseException as error:
+                with self._original_child_lock:
+                    first = getattr(self, "_custody_close_error", None)
+                    if first is None:
+                        self._custody_close_error = error
+                    elif first is not error and not any(
+                            existing is error for existing in getattr(first, "native_release_errors", ())):
+                        first.native_release_errors = (*getattr(first, "native_release_errors", ()), error)
+            with self._original_child_lock:
+                previous = getattr(self, "_custody_close_error", None)
+                if previous is not None:
+                    raise previous
+            return
         self.listener.close()
         self.socket_path.unlink(missing_ok=True)
         try:
@@ -1238,10 +1711,20 @@ class RoleBoundCustodyBroker:
 
     def wait_until_sealed(self) -> None:
         if not self._ready.wait(self.timeout):
+            if process_binding.backend() == "darwin" and self.error is not None:
+                raise self.error
             raise CustodyError("custody registration timed out")
         self._thread.join(timeout=self.timeout)
         if self.error is not None:
+            if process_binding.backend() == "darwin":
+                raise self.error
             raise CustodyError(f"custody registration failed: {self.error}") from self.error
+        if process_binding.backend() == "darwin":
+            previous = getattr(self, "_custody_close_error", None)
+            if previous is not None:
+                raise previous
+            if getattr(self, "_custody_closed", False):
+                raise CustodyError("Darwin custody is closed")
         if (
             self._thread.is_alive()
             or self.state not in {"sealed", "ready-bound"}
@@ -1286,23 +1769,44 @@ class RoleBoundCustodyBroker:
         authenticated the post-exec audit token and current process incarnation.
         """
 
-        if int(signum) not in _admitted_signals():
-            raise CustodyError("custody signal is outside the admitted set")
-        if (
-            self.error is None
-            or not self._post_exec_authority_validated
-            or self.registration is None
-        ):
-            raise CustodyError("failed admission has no validated post-exec authority")
-        identity = self.registration.get("identity")
-        if not isinstance(identity, dict) or identity.get("pid") != expected_pid:
-            raise CustodyError("registered custody PID differs from the process handle")
-        self.role_authority.signal(
-            actor=self.cleanup_actor, generation=self.custody_generation,
-            expected_target=self.role_authority.reference()["target"], signum=signum,
-            identity_provider=self._observe_registered_identity,
-            signal_provider=self._signal_registered,
-        )
+        darwin = process_binding.backend() == "darwin"
+        try:
+            if darwin:
+                # The native signal callback takes role guard -> original
+                # child lock -> reap lock. Do not hold the original-child
+                # lock across role_authority.signal (reverse lock order).
+                with self._original_child_lock:
+                    if getattr(self, "_darwin_pre_release_invalidated", False):
+                        raise CustodyError("Darwin never-released witness is invalidated")
+            if int(signum) not in _admitted_signals():
+                raise CustodyError("custody signal is outside the admitted set")
+            if (
+                self.error is None
+                or not self._post_exec_authority_validated
+                or self.registration is None
+            ):
+                raise CustodyError("failed admission has no validated post-exec authority")
+            identity = self.registration.get("identity")
+            if not isinstance(identity, dict) or identity.get("pid") != expected_pid:
+                raise CustodyError("registered custody PID differs from the process handle")
+            self.role_authority.signal(
+                actor=self.cleanup_actor, generation=self.custody_generation,
+                expected_target=self.role_authority.reference()["target"], signum=signum,
+                identity_provider=self._observe_registered_identity,
+                signal_provider=self._signal_registered,
+            )
+        except BaseException:
+            if darwin:
+                # Covers refusals before _signal_registered as well: stale
+                # actor/generation, target observation, malformed request,
+                # cancellation, etc. A later successful root wait cannot
+                # undo this known refusal of the no-ACK cleanup route.
+                with self._original_child_lock:
+                    if (getattr(self, "_darwin_resume_attempted", None) is False
+                            and getattr(self, "_darwin_pre_release_token", None) is not None):
+                        self._darwin_pre_release_invalidated = True
+            raise
+
 
     def signal_from_launch_parent(self, *, requester: AuthenticatedCleanupActor,
                                   generation: int, expected_target: Mapping[str, object], signum: int) -> None:
@@ -1325,6 +1829,41 @@ class RoleBoundCustodyBroker:
                                    request_authorizer=authenticate_request)
 
     def _signal_registered(self, words, signum) -> None:
+        if process_binding.backend() == "darwin":
+            # RoleCustodyAuthority retains its own guard across this delivery.
+            # Serialize the historical witness with the original-child lock;
+            # native delivery then takes reap -> Popen wait -> native locks.
+            with self._original_child_lock:
+                narrow = (self.error is not None
+                          and getattr(self, "_darwin_resume_attempted", None) is False
+                          and getattr(self, "_darwin_pre_release_token", None) is not None)
+                try:
+                    if narrow and getattr(self, "_darwin_pre_release_invalidated", False):
+                        raise CustodyError("Darwin never-released witness is invalidated")
+                    native = self._darwin_owned_target()
+                    if self.registration is None:
+                        raise CustodyError("registered process has no retained native authority")
+                    with self._original_child_reap_guard:
+                        _retained_peer_token(native, self.registration["identity"])
+                        if narrow:
+                            if (list(words) != self._darwin_pre_release_token
+                                    or self.registration.get("audit_token_words") != self._darwin_pre_release_token):
+                                raise CustodyError("Darwin suspended cleanup token differs")
+                            if isinstance(signum, bool) or not isinstance(signum, int) or signum not in _admitted_signals():
+                                raise CustodyError("custody signal is outside the admitted set")
+                            # Verify suspension again inside the same canonical
+                            # owned-handle lock interval as destructive delivery.
+                            try:
+                                return native.signal(signum, words=words, require_suspended=True)
+                            except process_binding.ProcessBindingError as exc:
+                                raise CustodyError(str(exc)) from exc
+                        return signal_audit_token(words, signum, authority=native)
+                except BaseException:
+                    if narrow:
+                        # Absence after a refusal is NOT evidence that the
+                        # original never ran. Preserve graph uncertainty.
+                        self._darwin_pre_release_invalidated = True
+                    raise
         if process_binding.backend() not in ("linux", "windows"):
             return signal_audit_token(words, signum)
         if self._native_peer is None or self.registration is None:
@@ -1334,6 +1873,37 @@ class RoleBoundCustodyBroker:
 
     def close(self) -> None:
         """Release retained native custody after the owner's final operation."""
+        if process_binding.backend() == "darwin":
+            with self._original_child_lock:
+                thread = getattr(self, "_thread", None)
+                if thread is not None and thread.is_alive():
+                    previous = getattr(self, "_custody_close_error", None)
+                    if previous is not None:
+                        raise previous
+                    raise CustodyError("Darwin admission cleanup thread is still unresolved")
+                if getattr(self, "_custody_closed", False):
+                    previous = getattr(self, "_custody_close_error", None)
+                    if previous is not None:
+                        raise previous
+                    return
+                self._custody_closed = True
+                for closer in (self.close_post_exec_channel, self._close_native_peer,
+                               self.cleanup_actor.close):
+                    if closer is None:
+                        continue
+                    try:
+                        closer()
+                    except BaseException as error:
+                        first = getattr(self, "_custody_close_error", None)
+                        if first is None:
+                            self._custody_close_error = error
+                        elif first is not error and not any(
+                                existing is error for existing in getattr(first, "native_release_errors", ())):
+                            first.native_release_errors = (*getattr(first, "native_release_errors", ()), error)
+                previous = getattr(self, "_custody_close_error", None)
+                if previous is not None:
+                    raise previous
+            return
         try:
             self.close_post_exec_channel()
         finally:
@@ -1353,6 +1923,28 @@ class RoleBoundCustodyBroker:
     def close_post_exec_channel(self) -> None:
         """Close the retained authenticated child channel after its last use."""
 
+        if process_binding.backend() == "darwin":
+            # Production has this RLock; old explicit-provider observation
+            # fixtures may construct only the channel fields.
+            with getattr(self, "_original_child_lock", threading.RLock()):
+                previous = getattr(self, "_post_exec_close_error", None)
+                if previous is not None:
+                    raise previous
+                connection = self._post_exec_connection
+                self._post_exec_connection = None
+                if connection is not None:
+                    try:
+                        connection.close()
+                    except BaseException as error:
+                        self._post_exec_close_error = error
+                        first = getattr(self, "_custody_close_error", None)
+                        if first is None:
+                            self._custody_close_error = error
+                        elif first is not error and not any(
+                                existing is error for existing in getattr(first, "native_release_errors", ())):
+                            first.native_release_errors = (*getattr(first, "native_release_errors", ()), error)
+                        raise
+            return
         connection = self._post_exec_connection
         self._post_exec_connection = None
         if connection is not None:
@@ -1367,28 +1959,48 @@ class RoleBoundCustodyBroker:
     ) -> None:
         """Replace the provisional post-exec token with the final ready owner."""
 
-        if self.state != "sealed" or self.registration is None:
-            self.close_post_exec_channel()
-            raise CustodyError("custody admission is not provisionally sealed")
-        pinned = self.registration.get("identity")
-        expected = {key: expected_identity.get(key) for key in ("pid", "birth_id", "uid")}
-        if (
-            not isinstance(pinned, Mapping)
-            or expected_pid != expected.get("pid")
-            or {key: pinned.get(key) for key in expected} != expected
-        ):
-            self.close_post_exec_channel()
-            raise CustodyError("final-ready Runtime identity differs from provisional custody")
+        darwin = process_binding.backend() == "darwin"
+        if not darwin:
+            if self.state != "sealed" or self.registration is None:
+                self.close_post_exec_channel()
+                raise CustodyError("custody admission is not provisionally sealed")
+            pinned = self.registration.get("identity")
+            expected = {key: expected_identity.get(key) for key in ("pid", "birth_id", "uid")}
+            if (
+                not isinstance(pinned, Mapping)
+                or expected_pid != expected.get("pid")
+                or {key: pinned.get(key) for key in expected} != expected
+            ):
+                self.close_post_exec_channel()
+                raise CustodyError("final-ready Runtime identity differs from provisional custody")
         try:
+            if darwin:
+                previous = getattr(self, "_custody_close_error", None)
+                if previous is not None:
+                    raise previous
+                if getattr(self, "_custody_closed", False):
+                    raise CustodyError("Darwin custody is closed")
+                if self.state != "sealed" or self.registration is None:
+                    raise CustodyError("custody admission is not provisionally sealed")
+                pinned = self.registration.get("identity")
+                expected = {key: expected_identity.get(key) for key in ("pid", "birth_id", "uid")}
+                if (
+                    not isinstance(pinned, Mapping)
+                    or expected_pid != expected.get("pid")
+                    or {key: pinned.get(key) for key in expected} != expected
+                ):
+                    raise CustodyError("final-ready Runtime identity differs from provisional custody")
             before = self.identity_provider(expected_pid)
             if before is None or {key: before.get(key) for key in expected} != expected:
                 raise CustodyError("final-ready Runtime incarnation is unavailable")
             try:
-                if (process_binding.backend() in ("linux", "windows")
+                if (process_binding.backend() in ("linux", "windows", "darwin")
                         and token_provider is current_process_audit_token):
                     if getattr(self, "_native_peer", None) is None:
                         raise CustodyError("final-ready process has no retained native authority")
-                    token = dict(_retained_peer_token(self._native_peer, expected))
+                    token = (self._refresh_darwin_target(expected)
+                             if process_binding.backend() == "darwin"
+                             else dict(_retained_peer_token(self._native_peer, expected)))
                 else:
                     # Preserve the explicit provider seam used by native
                     # backend callers/tests. A token alone still cannot signal:
@@ -1426,8 +2038,26 @@ class RoleBoundCustodyBroker:
             self.sequence = 3
             self.state = "ready-bound"
             self._persist("readiness_token_bound")
-        finally:
-            self.close_post_exec_channel()
+        except BaseException as primary:
+            if not darwin:
+                self.close_post_exec_channel()
+                raise
+            if getattr(self, "error", None) is None:
+                self.error = primary
+            try:
+                self.close_post_exec_channel()
+            except BaseException as cleanup:
+                if cleanup is not primary:
+                    primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), cleanup)
+                    primary.add_note("Darwin final-ready channel close failed: " + str(cleanup))
+            raise
+        else:
+            try:
+                self.close_post_exec_channel()
+            except BaseException as cleanup:
+                if darwin and getattr(self, "error", None) is None:
+                    self.error = cleanup
+                raise
 
     def _persist(self, event_name: str) -> None:
         snapshot = {
@@ -1478,6 +2108,7 @@ class RoleBoundCustodyBroker:
                 connection, _ = self.listener.accept()
             except (socket.timeout, TimeoutError) as exc:
                 raise CustodyError("custody registration timed out") from exc
+            native_started = False
             try:
                 native_peer = None
                 frame = _read_frame(connection, deadline=min(deadline, time.monotonic() + 2.0))
@@ -1497,23 +2128,70 @@ class RoleBoundCustodyBroker:
                 if process_binding.LINUX:
                     native_peer = process_binding.retain_peer(connection)
                     pre = _retained_peer_token(native_peer)
+                elif process_binding.backend() == "darwin":
+                    pre = _peer_token(connection)
+                    if pre["pid"] != frame["pid"] or pre["uid"] != platform.current_user():
+                        raise CustodyError("custody registration kernel identity differs")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not self._original_child_ready.wait(remaining):
+                        native_started = True
+                        raise CustodyError("Darwin custody requires the original child and shared reap guard")
+                    if self._original_child.pid != frame["pid"]:
+                        raise CustodyError("Darwin registration differs from the original child")
+                    # Once the actual child reaches native capture, a refusal
+                    # or cleanup failure is fatal, not an ordinary stray peer.
+                    native_started = True
+                    native_peer = self._retain_darwin_registration(connection, frame, deadline=deadline)
+                    pre = _retained_peer_token(native_peer)
                 else:
                     pre = _peer_token(connection)
                 if pre["pid"] != frame["pid"] or pre["uid"] != platform.current_user():
                     raise CustodyError("custody registration kernel identity differs")
-                if native_peer is not None:
+                if native_peer is not None and not native_started:
                     self._native_peer = native_peer
                     self._close_native_peer = weakref.finalize(self, native_peer.close)
                 return connection, frame
             except (CustodyError, OSError, ValueError, UnicodeDecodeError,
-                    process_binding.ProcessBindingError, linux_process_binding.LinuxBindingError):
+                    process_binding.ProcessBindingError, linux_process_binding.LinuxBindingError) as primary:
+                if process_binding.backend() == "darwin":
+                    close_failed = False
+                    try:
+                        connection.close()
+                    except BaseException as cleanup:
+                        close_failed = True
+                        with self._original_child_lock:
+                            first = getattr(self, "_custody_close_error", None)
+                            if first is None:
+                                self._custody_close_error = cleanup
+                            elif first is not cleanup and not any(
+                                    existing is cleanup for existing in getattr(first, "native_release_errors", ())):
+                                first.native_release_errors = (*getattr(first, "native_release_errors", ()), cleanup)
+                        primary.connection_close_error = cleanup
+                        primary.add_note("Darwin registration channel close failed: " + str(cleanup))
+                    if native_started or close_failed:
+                        raise
+                    continue
                 # Expected peer refusals (including a peer that exited before its identity was read)
                 # reject only this connection; the broker keeps accepting until the deadline.
                 connection.close()
                 if native_peer is not None:
                     native_peer.close()
                 continue
-            except BaseException:
+            except BaseException as primary:
+                if process_binding.backend() == "darwin":
+                    try:
+                        connection.close()
+                    except BaseException as cleanup:
+                        with self._original_child_lock:
+                            first = getattr(self, "_custody_close_error", None)
+                            if first is None:
+                                self._custody_close_error = cleanup
+                            elif first is not cleanup and not any(
+                                    existing is cleanup for existing in getattr(first, "native_release_errors", ())):
+                                first.native_release_errors = (*getattr(first, "native_release_errors", ()), cleanup)
+                        primary.connection_close_error = cleanup
+                        primary.add_note("Darwin registration channel close failed: " + str(cleanup))
+                    raise
                 connection.close()
                 if native_peer is not None:
                     native_peer.close()
@@ -1523,7 +2201,7 @@ class RoleBoundCustodyBroker:
         connection: socket.socket | None = None
         try:
             deadline = time.monotonic() + self.timeout
-            if sys.platform == "win32":
+            if process_binding.backend() == "windows":
                 connection, _ = self.listener.accept_child(self.launch_parent.verify(), deadline=deadline)
                 # accept_child pinned a process handle during authentication.
                 # Duplicate that authority before reading the application
@@ -1608,7 +2286,9 @@ class RoleBoundCustodyBroker:
             deadline = time.monotonic() + self.timeout
             post: dict[str, object] | None = None
             while time.monotonic() < deadline:
-                candidate = _retained_peer_token(self._native_peer, before) if self._native_peer is not None else _peer_token(connection)
+                candidate = (_peer_token(connection) if process_binding.backend() == "darwin"
+                             else _retained_peer_token(self._native_peer, before)
+                             if self._native_peer is not None else _peer_token(connection))
                 if candidate["pidversion"] != pre["pidversion"] or sys.platform == "win32" or not process_binding.ROTATES_ON_EXEC:
                     post = candidate
                     break
@@ -1618,6 +2298,8 @@ class RoleBoundCustodyBroker:
             after = self.identity_provider(int(frame["pid"]))
             if after is None or any(after.get(k) != before.get(k) for k in ("pid", "birth_id", "uid")):
                 raise CustodyError("pre/post-exec process incarnation differs")
+            if process_binding.backend() == "darwin":
+                post = self._refresh_darwin_target(after, peer_token=post)
             self.registration.update({
                 "identity": dict(after), "audit_token_words": post["words"],
                 "audit_token_sha256": post["sha256"],
@@ -1656,6 +2338,8 @@ class RoleBoundCustodyBroker:
                 })
             self.sequence = 2
             self._persist("registration_post_exec")
+            if process_binding.backend() == "darwin":
+                self._resume_registered_once()
             self.state = "sealed"
             self._persist("admission_sealed")
             if self._retain_post_exec_connection:
@@ -1663,24 +2347,62 @@ class RoleBoundCustodyBroker:
         except BaseException as exc:
             self.error = exc
         finally:
-            if not self._post_exec_authority_validated and self._close_native_peer is not None:
+            if process_binding.backend() == "darwin":
+                def finish(callback):
+                    try:
+                        callback()
+                    except BaseException as cleanup:
+                        with self._original_child_lock:
+                            first = getattr(self, "_custody_close_error", None)
+                            if first is None:
+                                self._custody_close_error = cleanup
+                            elif first is not cleanup and not any(
+                                    existing is cleanup for existing in getattr(first, "native_release_errors", ())):
+                                first.native_release_errors = (*getattr(first, "native_release_errors", ()), cleanup)
+                            if self.error is None:
+                                self.error = cleanup
+                            elif self.error is not cleanup and not any(
+                                    existing is cleanup for existing in getattr(self.error, "native_release_errors", ())):
+                                errors = getattr(self.error, "native_release_errors", ())
+                                self.error.native_release_errors = (*errors, cleanup)
+                                self.error.add_note("Darwin admission cleanup failed: " + str(cleanup))
+
+                if not self._post_exec_authority_validated and self._close_native_peer is not None:
+                    finish(self._close_native_peer)
+                if connection is not None and connection is not self._post_exec_connection:
+                    finish(connection.close)
+                with self._original_child_lock:
+                    if not getattr(self, "_darwin_listener_close_attempted", False):
+                        self._darwin_listener_close_attempted = True
+                        finish(self.listener.close)
+                    finish(lambda: self.socket_path.unlink(missing_ok=True))
+                    def remove_root():
+                        try:
+                            self.socket_root.rmdir()
+                        except FileNotFoundError:
+                            pass
+                    finish(remove_root)
+                    finish(self._release_authority_scope)
+                    self._ready.set()
+            else:
+                if not self._post_exec_authority_validated and self._close_native_peer is not None:
+                    try:
+                        self._close_native_peer()
+                    except BaseException as exc:
+                        # A native release failure must not strand the channel,
+                        # listener or admission lock, or hide the original refusal.
+                        if self.error is None:
+                            self.error = exc
+                self._ready.set()
+                if connection is not None and connection is not self._post_exec_connection:
+                    connection.close()
+                self.listener.close()
+                self.socket_path.unlink(missing_ok=True)
                 try:
-                    self._close_native_peer()
-                except BaseException as exc:
-                    # A native release failure must not strand the channel,
-                    # listener or admission lock, or hide the original refusal.
-                    if self.error is None:
-                        self.error = exc
-            self._ready.set()
-            if connection is not None and connection is not self._post_exec_connection:
-                connection.close()
-            self.listener.close()
-            self.socket_path.unlink(missing_ok=True)
-            try:
-                self.socket_root.rmdir()
-            except OSError:
-                pass
-            self._release_authority_scope()
+                    self.socket_root.rmdir()
+                except OSError:
+                    pass
+                self._release_authority_scope()
 
 
 def custody_wrapper_argv(executable: str) -> list[str]:
@@ -1747,6 +2469,10 @@ def child_exec_from_environment() -> int:
         return enter_module(argv)
     descriptor = connection.detach()
     os.set_inheritable(descriptor, True)
+    if sys.platform == "darwin":
+        from runtime_protocol.darwin_process_binding import setexec_suspended
+        setexec_suspended(argv, dict(os.environ))
+        raise AssertionError("suspended SETEXEC returned")
     os.execve(argv[0], argv, dict(os.environ))
     raise AssertionError("execve returned")
 
@@ -1904,7 +2630,7 @@ def signal_sealed_capability(
     signum: int,
     identity_provider: Callable[[int], Mapping[str, object] | None] = default_process_identity,
     token_details_provider: Callable[[Sequence[int]], Mapping[str, object]] = audit_token_details,
-    signal_provider: Callable[[Sequence[int], int], None] = signal_audit_token,
+    signal_provider: Callable[[Sequence[int], int], None] | None = None,
     actor: AuthenticatedCleanupActor | None = None,
     generation: int | None = None,
 ) -> dict[str, object]:
@@ -1922,9 +2648,55 @@ def signal_sealed_capability(
     authority = RoleCustodyAuthority(Path(str(role_reference["scope_root"])), "runtime_owner")
     if (actor is None) != (generation is None):
         raise CustodyError("Runtime claimed actor and generation must be supplied together")
-    authority.signal(actor=actor or AuthenticatedCleanupActor.current(), generation=role_reference["generation"] if generation is None else generation,
-                     expected_target=role_reference["target"], signum=signum,
-                     identity_provider=identity_provider, signal_provider=signal_provider)
+    selected_actor = actor or AuthenticatedCleanupActor.current()
+    selected_generation = role_reference["generation"] if generation is None else generation
+
+    def checked_signal(deliver):
+        authority.signal(actor=selected_actor, generation=selected_generation,
+                         expected_target=role_reference["target"], signum=signum,
+                         identity_provider=identity_provider, signal_provider=deliver)
+
+    if signal_provider is None and process_binding.backend() == "darwin":
+        # The CLI/default route has no inherited native handle. The selected
+        # owner-only discovery and lock are only a rendezvous locator; the
+        # retained daemon-origin peer and exact role token grant delivery.
+        from runtime_protocol.native_owner_peer import retain_owner_peer
+
+        def selected_instance():
+            try:
+                discovery = json.loads(_read_owner_file(sidecar_path.parent / "discovery.json")[0])
+                marker = json.loads(_read_owner_file(sidecar_path.parent / "instance.lock")[0])
+            except (OSError, ValueError, UnicodeDecodeError) as exc:
+                raise CustodyError("Runtime Darwin owner rendezvous metadata is unavailable") from exc
+            if not isinstance(discovery, dict) or not isinstance(marker, dict):
+                raise CustodyError("Runtime Darwin owner rendezvous metadata is invalid")
+            instance = discovery.get("runtime_instance_id")
+            if (not isinstance(instance, str) or not instance
+                    or marker.get("runtime_instance_id") != instance
+                    or any(record.get("pid") != expected_identity.get("pid")
+                           or record.get("process_birth_id") != expected_identity.get("birth_id")
+                           for record in (discovery, marker))
+                    or not isinstance(discovery.get("realm_root"), str)
+                    or not discovery["realm_root"]
+                    or discovery["realm_root"] != marker.get("realm_root")
+                    or not isinstance(discovery.get("active_realm"), str)
+                    or not discovery["active_realm"]
+                    or discovery["active_realm"] != marker.get("realm_id")):
+                raise CustodyError("Runtime Darwin owner rendezvous differs from selected owner")
+            return instance
+
+        instance = selected_instance()
+        with retain_owner_peer(instance, expected=expected_identity) as native:
+            def deliver(words, requested_signal):
+                if selected_instance() != instance:
+                    raise CustodyError("Runtime Darwin owner rendezvous changed during signal")
+                token = _retained_peer_token(native, expected_identity)
+                if token["words"] != list(words):
+                    raise CustodyError("Runtime sealed token differs from retained Darwin owner peer")
+                signal_audit_token(words, requested_signal, authority=native)
+            checked_signal(deliver)
+    else:
+        checked_signal(signal_audit_token if signal_provider is None else signal_provider)
     sidecar_raw, _ = _read_owner_file(sidecar_path)
     ledger_raw, _ = _read_owner_file(Path(str(loaded["reference"]["ledger_path"])))  # type: ignore[index]
     journal_raw, _ = _read_owner_file(Path(str(loaded["reference"]["journal_path"])))  # type: ignore[index]
@@ -2047,6 +2819,13 @@ class NativeProcessCustody:
                     if native.identity != self.identity:
                         raise CustodyError(f"native Runtime incarnation changed: {exc}") from exc
                     raise CustodyError(str(exc)) from exc
+            elif sys.platform == "darwin":
+                from runtime_protocol.darwin_process_binding import PeerHandle
+                if not isinstance(native, PeerHandle):
+                    raise CustodyError("native Darwin cleanup requires retained original peer or owned child authority")
+                token = _retained_peer_token(native, self.identity)
+                if token["words"] != record.get("audit_token_words"):
+                    raise CustodyError("native Runtime token differs from retained authority")
             record["controller"], record["state"] = actor, "owned"
             _atomic_owner_json(self.path, record)
             if process_binding.LINUX or sys.platform == "darwin":
@@ -2059,7 +2838,7 @@ class NativeProcessCustody:
                         signal_audit_token(words, signum, authority=native)
                     else:
                         words = record["audit_token_words"]
-                        signal_audit_token(words, signum)
+                        signal_audit_token(words, signum, authority=native)
                 except (linux_process_binding.LinuxBindingError, OSError, KeyError, TypeError) as exc:
                     raise CustodyError(str(exc)) from exc
             else:

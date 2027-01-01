@@ -104,7 +104,23 @@ class HeadBusyError(ProtocolError):
 
 
 class BodyTooLargeError(ProtocolError):
-    """A request body over its byte limit; the browser door answers it as 413."""
+    """A request body over its byte limit, refused before anything is read.
+
+    Nothing was applied. The JSON server answers it as ``413 payload_too_large``
+    with ``details.limit_bytes`` (and ``details.size_bytes`` when the declared
+    length is known) so clients can report a definite, non-retryable refusal;
+    the browser door answers it as a bare 413.
+    """
+    code = "payload_too_large"
+    status = 413
+
+    def __init__(self, message: str, *, limit=None, size=None):
+        details = {}
+        if limit is not None:
+            details["limit_bytes"] = limit
+        if size is not None:
+            details["size_bytes"] = size
+        super().__init__(message, details=details or None)
 
 
 class InvalidRequestError(RuntimeErrorBase):
@@ -112,3 +128,55 @@ class InvalidRequestError(RuntimeErrorBase):
 
     code = "invalid_request"
     status = 400
+
+
+class CloneUnsupportedError(RuntimeErrorBase):
+    """No descriptor clone call exists here (Windows, or a Linux volume).
+
+    The clone route refuses rather than falling back to copying: the caller
+    streams instead. Nothing was read and nothing was recorded.
+    """
+
+    code = "clone-unsupported"
+    status = 409
+
+
+class SourceUnreadableError(RuntimeErrorBase):
+    """The named source is not an accessible regular file.
+
+    A symlink, directory, FIFO, missing path, a permission failure or a macOS
+    privacy (TCC) refusal all arrive here. The caller streams instead.
+    """
+
+    code = "source-unreadable"
+    status = 422
+
+
+class SourceChangedError(RuntimeErrorBase):
+    """The source is not the file the caller observed (dev, ino, size, mtime).
+
+    Either the declared identity was already stale, or the name was swapped
+    while this request held it open. Nothing was recorded.
+    """
+
+    code = "source-changed"
+    status = 409
+
+
+class SourceTooLargeError(RuntimeErrorBase):
+    """The source is larger than this Runtime's object limit.
+
+    The limit is named in ``details.limit_bytes`` so the caller can report a
+    definite refusal instead of retrying, and no copy is made.
+    """
+
+    code = "too-large"
+    status = 413
+
+    def __init__(self, message: str, *, limit=None, size=None):
+        details = {}
+        if limit is not None:
+            details["limit_bytes"] = limit
+        if size is not None:
+            details["size_bytes"] = size
+        super().__init__(message, details=details or None)

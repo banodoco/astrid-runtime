@@ -100,3 +100,60 @@ def test_normal_finish_emits_nonzero_runtime_wall_and_exclusive_stages():
         root.setLevel(previous_root_level)
         logger.setLevel(previous_logger_level)
         handler.close()
+
+
+def test_commit_stage_records_runtime_owned_inner_stages():
+    timing = execution.CommitTiming()
+    timing.begin("total")
+    token = execution._COMMIT_TIMING.set(timing)
+    try:
+        with execution.commit_stage("base_load"):
+            pass
+        with execution.commit_stage("runtime_checks"):
+            pass
+        with execution.commit_stage("store_write"):
+            pass
+    finally:
+        execution._COMMIT_TIMING.reset(token)
+    timing.end("total")
+
+    assert {"base_load", "runtime_checks", "store_write"} <= set(execution._TIMING_FIELDS)
+    assert {"base_load", "runtime_checks", "store_write"} <= set(timing.spans)
+    for name in ("base_load", "runtime_checks", "store_write"):
+        assert timing.spans[name]["duration_ms"] == timing.stages[name]
+
+
+PROVIDER_STAGES = ("delta_gate", "compile_evaluate", "document_build", "reader_check", "records")
+
+
+def test_commit_stage_records_provider_owned_inner_stages_narrowest_first():
+    """The Agent provider's five stages share the one timing field set."""
+    timing, token = execution.start_commit_timing()
+    try:
+        with execution.commit_stage("handler"):
+            with execution.commit_stage("provider_commit"):
+                with execution.commit_stage("delta_gate"):
+                    time.sleep(0.002)
+                for name in PROVIDER_STAGES[1:]:
+                    with execution.commit_stage(name):
+                        time.sleep(0.002)
+    finally:
+        execution.finish_commit_timing(timing, token)
+
+    assert set(PROVIDER_STAGES) <= set(execution._TIMING_FIELDS)
+    for name in PROVIDER_STAGES:
+        assert timing.spans[name]["duration_ms"] == timing.stages[name]
+    exclusive = timing._exclusive_timings()
+    # The provider's stages are the narrowest active stages inside provider_commit,
+    # so the partition attributes their wall time to them and to nothing wider.
+    assert sum(exclusive[name] for name in PROVIDER_STAGES) >= 5
+    assert exclusive.get("provider_commit", 0) <= 1
+    assert set(exclusive) <= {*PROVIDER_STAGES, "provider_commit", "handler", "unattributed"}
+    assert timing.stages["delta_gate"] >= 2
+
+
+def test_commit_stage_is_a_noop_without_active_timing():
+    with execution.commit_stage("store_write"):
+        pass
+    with execution.commit_stage("not_a_timing_field"):
+        pass

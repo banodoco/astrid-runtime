@@ -1,4 +1,4 @@
-"""Real retained custody spawn of the Agent host with installed packs (B1, darwin lane).
+"""Real retained custody spawn of the Agent host with installed packs (E1, installed host-spawn matrix).
 
 The Runtime is started for real (``runtime_protocol start --worker-profile``), its
 local worker start spawns the real Agent generic host under retained custody, and
@@ -10,11 +10,8 @@ was edited after install. The evidence is the assertions:
 * the granted pack's executor registers and a task on it runs to ``succeeded``;
 * the ungranted pack is named in discovery.json with its reason and never registers.
 
-Lane: ``darwin_native`` (run by the ``darwin-native`` CI job, deselected and skipped
-elsewhere; tests/lanes.py). The host-only custody spawn is a Darwin path; on a darwin
-lane a broken spawn fails this test, it never skips. It needs the Astrid Agent
-installed as a distribution in the test interpreter (the release digest is taken
-from its RECORD) and ``git`` on PATH; a missing prerequisite is a failure.
+The automatic host-spawn matrix installs both distributions into the same interpreter.
+A missing installed RECORD or git prerequisite is a failure on every OS.
 """
 from __future__ import annotations
 
@@ -27,9 +24,11 @@ import sys
 import sysconfig
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -73,8 +72,56 @@ def _installed_record(name, site):
     raise AssertionError(f"{name} has no installed RECORD beneath {site}")
 
 
-def _worker_profile(base, support, python):
+def _framework_python_image():
+    """Locate the configured framework image without observing a process."""
+    if sys.platform == "darwin" and sysconfig.get_config_var("PYTHONFRAMEWORK"):
+        framework = sysconfig.get_config_var("PYTHONFRAMEWORK")
+        return Path(sys.base_prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / framework
+    return None
+
+
+def _spawn_python():
+    """Select the real installed interpreter, not a second-exec framework stub."""
+    image = _framework_python_image()
+    if image is not None:
+        from runtime_protocol import platform as runtime_platform
+
+        assert image.is_file(), "framework interpreter is unavailable"
+        assert image.resolve(strict=True) == Path(runtime_platform.process_executable(os.getpid())).resolve(strict=True)
+        return image
+    return Path(os.path.abspath(sys.executable))
+
+
+def _selected_interpreter_identity(python):
+    """Pin the selected launcher and its live kernel image before host spawn.
+
+    A macOS framework launcher execs Python.app; resolving its filesystem
+    aliases does not identify that image. This fixture selects its own
+    installed interpreter, so query that process independently of the host.
+    """
+    from runtime_protocol import platform as runtime_platform
+
+    launcher = Path(os.path.abspath(sys.executable))
+    framework_image = _framework_python_image()
+    assert python == launcher or (framework_image is not None and python == framework_image), \
+        "fixture must select its installed interpreter"
+    observed = Path(runtime_platform.process_executable(os.getpid()))
+    assert observed.is_absolute(), "selected interpreter kernel image is not absolute"
+    kernel = observed.resolve(strict=True)
+    assert kernel.is_file(), "selected interpreter kernel image is not a file"
+    if python != launcher:
+        assert python.resolve(strict=True) == kernel, "selected framework image differs from live interpreter"
+    return {
+        "host_executable": str(python),
+        "host_artifact_digest": "sha256:" + hashlib.sha256(python.read_bytes()).hexdigest(),
+        "host_os_executable": str(kernel),
+        "host_os_artifact_digest": "sha256:" + hashlib.sha256(kernel.read_bytes()).hexdigest(),
+    }
+
+
+def _worker_profile(base, support, python, *, include_granted_pack=False):
     from astrid.core.gateway.dispatch import compose_profile_handoff
+    from runtime_protocol import platform as runtime_platform
     from runtime_protocol.local_worker import _digest
     from runtime_protocol.local_worker_composition import _owner_machine_id
     from runtime_protocol.verified_host_launch import raw_digest, source_checkout_closure
@@ -82,16 +129,31 @@ def _worker_profile(base, support, python):
     site = Path(sysconfig.get_paths()["purelib"]).resolve()
     records = {name: hashlib.sha256(_installed_record(name, site).encode()).hexdigest()
         for name in ("astrid", "astrid-runtime")}
-    kernel = python.resolve()
-    kernel_digest = "sha256:" + hashlib.sha256(kernel.read_bytes()).hexdigest()
+    interpreter = _selected_interpreter_identity(python)
+    print(json.dumps({"installed_profile_interpreter": interpreter}, sort_keys=True))
+    runtime_platform.private_directory(support)
+    assert runtime_platform.is_owner_only(support, directory=True), support
     boot = support / "astrid-host" / "boot-manifest.json"
     handoff = compose_profile_handoff(boot, support_root=support)  # its "sha256" is the stamped pin the host verifies
+    capability_matrix = None
+    if include_granted_pack:
+        packaged_matrix = site / "astrid" / "resources" / "astrid-beta-capabilities.json"
+        matrix = json.loads(packaged_matrix.read_text(encoding="utf-8"))
+        matrix["capabilities"].append({
+            "id": "granted.echo",
+            "disposition": "optional",
+            "evidence_reason": "Granted installed-pack custody fixture.",
+            "adapter_family": "cpu",
+            "resource_keys": ["cpu"],
+        })
+        matrix_path = support / "custody-capability-matrix.json"
+        matrix_path.write_text(json.dumps(matrix), encoding="utf-8")
+        capability_matrix = str(matrix_path)
     launch = {"source_checkout": str(site), "pack_root": str(site / "astrid" / "packs"), "boot_manifest_path": str(boot),
-        "boot_manifest_hash": "sha256:" + handoff["sha256"], "capability_matrix": None,
+        "boot_manifest_hash": "sha256:" + handoff["sha256"], "capability_matrix": capability_matrix,
         "environment": {}, "max_concurrency": 2}
     profile = {"execution_mode": "host_only_cpu", "profile_id": "astrid", "machine_id": _owner_machine_id(),
-        "host_executable": str(python), "host_artifact_digest": kernel_digest, "host_os_executable": str(kernel),
-        "host_os_artifact_digest": kernel_digest, "session_config_digest": _digest(launch), "profile_revision": "1",
+        **interpreter, "session_config_digest": _digest(launch), "profile_revision": "1",
         "profile_digest": "sha256:" + "1" * 64, "release_digest": "sha256:" + raw_digest(records),
         "host_protocol": {"version": "runtime.local-execution-current-roles/v1", "module": "astrid.core.execution.generic_host",
             "source_closure_digest": source_checkout_closure(site)["digest"]},
@@ -99,6 +161,47 @@ def _worker_profile(base, support, python):
     path = base / "worker-profile.json"
     path.write_text(json.dumps(profile))
     return path
+
+
+def _capability_catalog(call, *, deadline, log_tail):
+    """Read the canonical page envelope, including every refusal candidate."""
+    capabilities = {}
+    cursor = None
+    seen = set()
+    while True:
+        path = "/v1/capabilities"
+        if cursor is not None:
+            path += "?" + urllib.parse.urlencode({"cursor": cursor})
+        status, listing = call("GET", path)
+        assert status == 200, (listing, log_tail())
+        for item in listing["items"]:
+            capability_id = item["capability_id"]
+            assert capability_id not in capabilities, (listing, log_tail())
+            capabilities[capability_id] = item
+        cursor = listing["next_cursor"]
+        if cursor is None:
+            return capabilities
+        assert isinstance(cursor, str) and cursor and cursor not in seen, (listing, log_tail())
+        seen.add(cursor)
+        assert time.monotonic() < deadline, (capabilities, log_tail())
+
+
+SETTLE_INSTALLED_PACKS = """
+import sys
+from pathlib import Path
+
+from astrid.core.execution.generic_host import GenericPackHost
+from astrid.core.pack.transaction import refresh_pending
+from astrid.personal_packs_root import resolve_personal_packs_root
+
+collection = Path(sys.argv[1]).resolve()
+assert resolve_personal_packs_root() == collection
+assert refresh_pending(packs_root=collection)
+host = GenericPackHost(pack_roots=[], personal_collection=True)
+assert host.acknowledge_pack_refresh(), host._pack_refresh_reason
+assert {"granted.echo", "ungranted.echo"} <= host.capabilities.keys()
+assert not refresh_pending(packs_root=collection)
+"""
 
 
 # Records the exact argv the Runtime's custody build hands the verified launcher (the
@@ -118,44 +221,95 @@ runpy.run_module("runtime_protocol", run_name="__main__", alter_sys=True)
 """
 
 
-class KnownSourceClosureMismatch(AssertionError):
-    """The one remaining product mismatch: Agent and Runtime measure different source closures for an installed pair."""
+def _isolated_environment(home):
+    environment = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    environment["HOME"] = str(home)
+    if os.name == "nt":
+        environment["USERPROFILE"] = str(home)
+    return environment
 
 
-@pytest.mark.darwin_native
-@pytest.mark.xfail(
-    strict=True, raises=KnownSourceClosureMismatch,
-    reason=(
-        "[declared-xfail:installed-pair-source-closure] "
-        "the Agent and Runtime measure different source-closure digests for an installed pair, so "
-        "the darwin custody spawn is refused as 'differs from original launch'; proven by CI run "
-        "42602337622 (darwin-native job 129109610936 at 49a062c raised KnownSourceClosureMismatch "
-        "under the strict xfail); fixed by astrid-dev Plan 38"
-    ),
-)
+def _create_spawn_realm(python, realm, realm_id, *, environment, cwd):
+    subprocess.run([str(python), "-m", "runtime_protocol", "create", "--root", str(realm), "--realm-id", realm_id],
+        check=True, env=environment, cwd=str(cwd))
+    if sys.platform == "win32":
+        from runtime_protocol import platform as runtime_platform
+
+        database = realm / "realm.sqlite3"
+        assert database.is_file(), database
+        runtime_platform.owner_only(database)
+        assert runtime_platform.is_owner_only(database), database
+
+
+@pytest.mark.host_spawn
+def test_core_hivemind_custody_requires_the_measured_installed_root(tmp_path):
+    from astrid.core.execution.generic_host import HostError, _RuntimeSourceCustody
+    from runtime_protocol import platform as runtime_platform
+    from runtime_protocol.external_pack_sources import _state_path
+    from runtime_protocol.local_execution_handoff import write_protected
+    from runtime_protocol.verified_host_launch import _RuntimeExternalSources, canonical, raw_digest, source_checkout_closure
+
+    site = Path(sysconfig.get_paths()["purelib"]).resolve()
+    assert _installed_record("astrid", site) and _installed_record("astrid-runtime", site)
+    closure = source_checkout_closure(site)
+    support = tmp_path.resolve() / "support"
+    scope = {"operation_id": "operation", "channel_id": "channel", "owner_epoch": "owner", "custody_scope": "scope"}
+    profile = {"execution_mode": "host_only_cpu", "workspace_uuid": str(uuid.uuid4()), "support_root": str(support),
+        "host_launch": {"source_checkout": str(site), "pack_root": str(site / "astrid" / "packs")},
+        "host_protocol": {"source_closure_digest": closure["digest"]}}
+    state = _state_path(support)
+    runtime_platform.private_directory(state.parent)
+    write_protected(state, {"workspace_uuid": profile["workspace_uuid"], "grants": []})
+
+    def bind(selected_profile):
+        capture = canonical({"scope": scope, "selected_profile_digest": raw_digest(selected_profile), "sources": []})
+        custody = _RuntimeSourceCustody(_RuntimeExternalSources(capture))
+        custody.bind({**scope, "profile": selected_profile})
+        return custody
+
+    def record(root, capability_id="hivemind.search"):
+        return SimpleNamespace(id=capability_id, source_root=root, manifest_path=root / "pack.yaml")
+
+    core_hivemind = record(site / "astrid" / "core" / "hivemind")
+    installed = bind(profile)
+    assert installed.select(core_hivemind) is None
+    outside = tmp_path.resolve() / "other" / "astrid" / "core" / "hivemind"
+    outside.mkdir(parents=True)
+    (outside / "pack.yaml").write_bytes(core_hivemind.manifest_path.read_bytes())
+    with pytest.raises(HostError, match="^external source has no Runtime owner grant$"):
+        installed.select(record(outside))
+
+    editable = bind({**profile, "execution_mode": "worker_engine"})
+    assert editable.select(record(site / "astrid" / "packs" / "rendering", "rendering.timeline_prepare_import")) is None
+    with pytest.raises(HostError, match="^external source has no Runtime owner grant$"):
+        editable.select(core_hivemind)
+
+
+@pytest.mark.host_spawn
 def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungranted(tmp_path, owned_process_groups):
     base = tmp_path.resolve()
     home, realm, support = base / "home", base / "realm", base / "support"
-    home.mkdir(); support.mkdir(mode=0o700)
-    python = Path(os.path.abspath(sys.executable))
-    environment = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
-    environment["HOME"] = str(home)
+    home.mkdir()
+    python = _spawn_python()
+    environment = _isolated_environment(home)
     source = _source_repository(base / "source")
     for pack in ("granted", "ungranted"):
         subprocess.run([str(python), "-c", "import sys; from astrid.core.pack.cli import main; sys.exit(main(sys.argv[1:]))",
             "add", "--pack-id", pack, "--subpath", "packs/" + pack, "--revision", "main", "--yes", str(source)],
-            check=True, env=environment, capture_output=True)
+            check=True, env=environment, capture_output=True, cwd=str(base))
     collection = home / "Astrid" / "packs"
+    # Settle the intact install through normal refresh before the custody refusal.
+    subprocess.run([str(python), "-c", SETTLE_INSTALLED_PACKS, str(collection)],
+        check=True, env=environment, cwd=str(base), timeout=120)
     granted, ungranted = collection / "granted", collection / "ungranted"
     record_path = ungranted / ".build" / "definitions.json"
     record = json.loads(record_path.read_text())
     record["definitions"][0]["capability_id"] = "ungranted.forged"
     record_path.write_text(json.dumps(record))
-    profile = _worker_profile(base, support, python)
+    profile = _worker_profile(base, support, python, include_granted_pack=True)
 
     realm_id = str(uuid.uuid4())
-    subprocess.run([str(python), "-m", "runtime_protocol", "create", "--root", str(realm), "--realm-id", realm_id],
-        check=True, env=environment)
+    _create_spawn_realm(python, realm, realm_id, environment=environment, cwd=base)
     argv_record = base / "host-argv.jsonl"
     log_path = base / "runtime.log"
     with log_path.open("w") as log:
@@ -205,15 +359,7 @@ def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungrante
 
     status, started = call("POST", "/v1/control/local-worker/start",
         {"profile_id": "astrid", "expected_workspace_uuid": realm_id})
-    # Only the known product mismatch is excused: the start is refused with the host's "response differs"
-    # (it rejected the profile's closure pin) while the Agent and the Runtime really do measure different
-    # closures for this installed pair. Every earlier fixture layer and any other failure stays a failure.
-    if status == 409 and "differs from original launch" in str(started):
-        from astrid.core.source_identity import source_checkout_closure as agent_closure
-        from runtime_protocol.verified_host_launch import source_checkout_closure as runtime_closure
-        site = Path(sysconfig.get_paths()["purelib"]).resolve()
-        if agent_closure(site)["digest"] != runtime_closure(site)["digest"]:
-            raise KnownSourceClosureMismatch(started)
+    assert status == 200, (started, log_tail())
 
     # (1) The verified host argv carries the granted installed root, never the refused one.
     launches = [json.loads(line) for line in argv_record.read_text().splitlines()]
@@ -232,13 +378,10 @@ def test_real_custody_spawn_launches_granted_installed_pack_and_refuses_ungrante
 
     # (3) The real spawn succeeded; the granted executor registers (the ungranted one
     # never does) and runs.
-    assert status == 200, (started, log_tail())
     deadline = time.monotonic() + 60
     while True:
-        status, listing = call("GET", "/v1/capabilities")
-        assert status == 200, (listing, log_tail())
-        capabilities = {item["capability_id"]: item for item in listing["data"]}
-        if capabilities.get("granted.echo", {}).get("status") == "ready":
+        capabilities = _capability_catalog(call, deadline=deadline, log_tail=log_tail)
+        if capabilities.get("granted.echo", {}).get("status") == "ready" and "hivemind.search" in capabilities:
             break
         assert runtime.poll() is None, "Runtime exited before registration:\n" + log_tail()
         assert time.monotonic() < deadline, (capabilities, log_tail())

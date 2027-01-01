@@ -934,12 +934,21 @@ class RetainedProcess:
         return self.actor
 
     def poll(self):
+        def lose_wait_ownership():
+            self.wait_ownership_lost = True
+            if runtime_platform.sys.platform == "darwin":
+                # Publish the same irreversible loss on the exact child held
+                # by the native owned-child reference, under its shared guard.
+                self.child._runtime_retained_wait_ownership_lost = True
+
         with self.guard:
             if self.exit_code is not None:
                 return self.exit_code
             if self.wait_ownership_lost:
                 raise RelayError("retained child wait ownership is unknown")
             if self.child.returncode is not None:
+                if runtime_platform.sys.platform == "darwin":
+                    lose_wait_ownership()
                 raise RelayError("child was reaped outside retained launch ownership")
             try:
                 internal_poll = getattr(self.child, "_internal_poll", None)
@@ -951,7 +960,7 @@ class RetainedProcess:
                     unavailable = object()
                     result = self.child._internal_poll(_deadstate=unavailable)
                     if result is unavailable:
-                        self.wait_ownership_lost = True
+                        lose_wait_ownership()
                         # Keep diagnostic returncode serializable. The latch
                         # above permanently forbids another retained wait.
                         self.child.returncode = None
@@ -959,12 +968,12 @@ class RetainedProcess:
                 else:
                     result = self.child.poll()
             except (ChildProcessError, OSError) as exc:
-                self.wait_ownership_lost = True
+                lose_wait_ownership()
                 raise RelayError("retained child wait ownership is unknown") from exc
             if result is None:
                 return None
             if isinstance(result, bool) or not isinstance(result, int):
-                self.wait_ownership_lost = True
+                lose_wait_ownership()
                 raise RelayError("retained child exit status is unknown")
             self.exit_code = result
             return self.exit_code
@@ -985,6 +994,14 @@ class RetainedProcess:
             if time.monotonic() >= deadline:
                 raise RetainedWaitTimeout("retained child exit remains unresolved")
             time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+
+    def close(self):
+        """Release the actor only after this sole waiter proved the child's exit."""
+        with self.guard:
+            if self.wait_ownership_lost or self.exit_code is None:
+                raise RelayError("retained child exit remains unresolved")
+            if self.actor is not None:
+                self.actor.close()
 
 
 def selected_host_argv(config, preparation, *, activation_fd, host_control_fd, timeout):
@@ -1014,6 +1031,7 @@ class NativeHostSession:
     """Park one GenericHost and retain its capability before any RPC."""
 
     def __init__(self, preparation, config, *, timeout=120.0, launch_verifier=None):
+        import sys
         if os.name == "nt":
             raise RelayError("local execution descriptor transport is unavailable on Windows")
         import subprocess
@@ -1030,16 +1048,45 @@ class NativeHostSession:
         self.config = dict(config)
         self.retained = None
         self.observer_read_fd = None
-        self.control, control_child = socket.socketpair()
-        self.activation, activation_child = socket.socketpair()
-        self.control.settimeout(timeout)
-        self.activation.settimeout(timeout)
+        self._darwin_admission_failed = sys.platform == "darwin"
+        released = set()
+        release_errors = []
+
+        def release_once(key, callback):
+            if sys.platform == "darwin":
+                if key in released:
+                    return
+                released.add(key)
+            try:
+                callback()
+            except BaseException as error:
+                if sys.platform == "darwin":
+                    release_errors.append(error)
+                raise
+
+        self.control = control_child = self.activation = activation_child = None
         observer_read_fd = observer_write_fd = None
-        self.broker = RoleBoundCustodyBroker(role="host", identity_provider=default_process_identity,
-            ledger_root=Path(preparation["custody_scope"]) / "host-admission",
-            authority_scope_root=Path(preparation["custody_scope"]),
-            authority_journal=Path(preparation["custody_scope"]) / "admissions.jsonl",
-            owner_epoch=preparation["owner_epoch"], timeout=min(timeout, 60.0))
+        try:
+            self.control, control_child = socket.socketpair()
+            self.activation, activation_child = socket.socketpair()
+            self.control.settimeout(timeout)
+            self.activation.settimeout(timeout)
+            self.broker = RoleBoundCustodyBroker(role="host", identity_provider=default_process_identity,
+                ledger_root=Path(preparation["custody_scope"]) / "host-admission",
+                authority_scope_root=Path(preparation["custody_scope"]),
+                authority_journal=Path(preparation["custody_scope"]) / "admissions.jsonl",
+                owner_epoch=preparation["owner_epoch"], timeout=min(timeout, 60.0))
+        except BaseException as primary:
+            if sys.platform == "darwin":
+                for channel in (self.control, control_child, self.activation, activation_child):
+                    if channel is not None:
+                        try:
+                            channel.close()
+                        except BaseException as cleanup:
+                            if cleanup is not primary:
+                                primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), cleanup)
+                                primary.add_note("Additional host setup channel close failed")
+            raise
         try:
             observer_read_fd, observer_write_fd = open_host_observer()
             argv = selected_host_argv(config, preparation, activation_fd=activation_child.fileno(), host_control_fd=control_child.fileno(), timeout=timeout)
@@ -1073,15 +1120,18 @@ class NativeHostSession:
                 pass_fds=(control_child.fileno(), activation_child.fileno(), *((self.binding_file.fileno(),) if self.binding_file is not None else ()), observer_write_fd))
             # Publish the exact owned child before fallible sealing/binding.
             self.retained = RetainedProcess(child)
+            if sys.platform == "darwin":
+                self.broker.bind_original_child(child, reap_guard=self.retained.guard)
             self.observer_read_fd = observer_read_fd
             observer_read_fd = None
-            close_observer(observer_write_fd)
+            release_once("observer-write", lambda: close_observer(observer_write_fd))
             observer_write_fd = None
             if self.binding_file is not None:
-                self.binding_file.close()
-            control_child.close()
-            activation_child.close()
+                release_once("binding", self.binding_file.close)
+            release_once("control-child", control_child.close)
+            release_once("activation-child", activation_child.close)
             self.broker.wait_until_sealed()
+            self._darwin_admission_failed = False
             self.retained.bind_actor()
             identity = self.retained.verify()
             protocol = None
@@ -1090,7 +1140,32 @@ class NativeHostSession:
             self.bridge = LocalExecutionRelay(host_pid=child.pid, host_birth_id=identity["birth_id"],
                 exchange=self.exchange, verify_host=self._verify_launch_host,
                 host_current_roles_version=protocol)
-        except BaseException:
+        except BaseException as primary:
+            if sys.platform == "darwin":
+                def finish(callback):
+                    try:
+                        callback()
+                    except BaseException as cleanup:
+                        if cleanup is not primary:
+                            primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), cleanup)
+                            primary.add_note("Additional host preparation cleanup failed: " + str(cleanup))
+                finish(lambda: release_once("observer-write", lambda: close_observer(observer_write_fd)))
+                finish(lambda: release_once("observer-read", lambda: close_observer(observer_read_fd)))
+                if self.binding_file is not None:
+                    finish(lambda: release_once("binding", self.binding_file.close))
+                finish(lambda: release_once("control-child", control_child.close))
+                finish(lambda: release_once("activation-child", activation_child.close))
+                if self.retained is None:
+                    finish(self.broker.abort_before_spawn)
+                    finish(self.control.close)
+                    finish(self.activation.close)
+                else:
+                    self._darwin_preparation_close_errors = tuple(release_errors)
+                    if self._darwin_admission_failed:
+                        # No bridge/RPC exists yet. The narrow never-released
+                        # witness is checked by the actual retained reap path.
+                        finish(self.reap_host)
+                raise
             close_observer(observer_write_fd)
             close_observer(observer_read_fd)
             if self.binding_file is not None:
@@ -1170,6 +1245,63 @@ class NativeHostSession:
     def reap_host(self):
         if self.retained is None:
             return None
+        if runtime_platform.sys.platform == "darwin":
+            previous = getattr(self, "_darwin_cleanup_close_error", None)
+            if previous is not None:
+                raise previous
+            if getattr(self, "_darwin_cleanup_closed", False):
+                return self._darwin_cleanup_exit
+            failed = (getattr(self, "_darwin_admission_failed", False)
+                      or getattr(self.broker, "error", None) is not None)
+            if failed and not self.broker.failed_admission_never_released(
+                    self.retained.child, reap_guard=self.retained.guard):
+                raise RelayError("host failed admission may have released user code; cleanup unresolved")
+            if failed:
+                try:
+                    result = self.retained.poll()
+                    if result is None:
+                        # No user code release was attempted. Do not resume a
+                        # suspended child merely to arrange graceful termination.
+                        self.broker.signal_failed_admission(runtime_platform.KILL, expected_pid=self.retained.child.pid)
+                        result = self.retained.wait(min(self.timeout, 5.0))
+                except BaseException:
+                    self.broker.failed_admission_never_released(
+                        self.retained.child, reap_guard=self.retained.guard, invalidate=True)
+                    raise
+                if not self.broker.failed_admission_never_released(
+                        self.retained.child, reap_guard=self.retained.guard):
+                    raise RelayError("host failed admission may have released user code; cleanup unresolved")
+            else:
+                result = self.retained.poll()
+                if result is None:
+                    self.broker.signal(runtime_platform.TERM, expected_pid=self.retained.child.pid)
+                    try:
+                        result = self.retained.wait(min(self.timeout, 5.0))
+                    except RetainedWaitTimeout:
+                        self.broker.signal(runtime_platform.KILL, expected_pid=self.retained.child.pid)
+                        result = self.retained.wait(min(self.timeout, 5.0))
+            from .render_observer import close_observer
+            descriptor, self.observer_read_fd = self.observer_read_fd, None
+            prior_releases = getattr(self, "_darwin_preparation_close_errors", ())
+            primary = prior_releases[0] if prior_releases else None
+            if primary is not None and len(prior_releases) > 1:
+                primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), *prior_releases[1:])
+            for closer in (self.retained.close, self.broker.close, self.control.close,
+                           self.activation.close, lambda: close_observer(descriptor)):
+                try:
+                    closer()
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    elif error is not primary:
+                        primary.native_release_errors = (*getattr(primary, "native_release_errors", ()), error)
+                        primary.add_note("Additional host custody release failed: " + str(error))
+            if primary is not None:
+                self._darwin_cleanup_close_error = primary
+                raise primary
+            self._darwin_cleanup_exit = result
+            self._darwin_cleanup_closed = True
+            return result
         result = self.retained.poll()
         if result is None:
             self.broker.signal(runtime_platform.TERM, expected_pid=self.retained.child.pid)

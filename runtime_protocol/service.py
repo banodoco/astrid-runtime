@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from . import platform, store as runtime_store
+from . import cancellation, platform, store as runtime_store
 
 from .cas import ContentAddressedStore, StagedObject, DEFAULT_MAX_OBJECT_BYTES, file_identity
 from .canonical_schema import generation_tag_expression
 from .backup import create_backup, restore_backup, structured_export
 from .store import (
+    MAX_OUTPUT_RETENTION_SECONDS,
     GENERATION_INTENT_STORAGE_KEY,
     OBJECT_ID_RE,
     RealmStore,
@@ -24,6 +25,7 @@ from .store import (
     IDEMPOTENCY_RESULT_MARKER,
     IDEMPOTENCY_RESULT_WINDOW_SECONDS,
 )
+from .startup_timing import current_timing
 from .util import atomic_json_write
 from .util import canonical_json, durable_json_bytes, new_id, now, sha256_bytes
 from .render_observer import admitted_run_id
@@ -42,6 +44,7 @@ import subprocess
 import uuid
 import stat
 import math
+import threading
 from collections.abc import Mapping
 from functools import wraps
 from datetime import datetime, timedelta, timezone
@@ -50,6 +53,8 @@ from types import SimpleNamespace
 from urllib.parse import quote
 from .errors import RuntimeErrorBase, AuthorizationError, ForbiddenError, ConflictError, HeadBusyError, NotFoundError, ValidationError, LeaseError, InvalidRequestError, RealmAdmissionError, RetiredRouteError
 from .errors import VerificationReceiptMissingError, CandidateNotVerifiedError, VerificationDigestMismatchError
+from .errors import CloneUnsupportedError, SourceUnreadableError, SourceChangedError, SourceTooLargeError
+from .fsclone import clone_descriptor, descriptor_clone_supported, normalize_clone
 from .contract_metadata import PROTOCOL, SCHEMA_DIGEST
 from .dirfd import close_pinned as _close_pinned, mkdir_chain_at as _mkdir_chain_at, open_directory_chain as _open_directory_chain, pin_directory as _pin_directory, write_bytes_at as _write_bytes_at
 from .timeline_commit_store import timeline_scope_is_empty
@@ -67,6 +72,11 @@ MEDIA_IMPORT_EXECUTOR = "runtime-host-media-import"
 MEDIA_IMPORT_CAPABILITY_DIGEST = "sha256:" + hashlib.sha256(MEDIA_IMPORT_CAPABILITY.encode()).hexdigest()
 TARGETED_EXECUTION_BINDING_CAPABILITY = "execution_binding.targeted.v1"
 VERIFIED_TIMELINE_HEAD_CAPABILITY = "timeline.verified_head.v1"
+# How long a support report waits for a check that is already running. The App
+# asks again every 30 seconds and never takes a request back, and a browser
+# gives a page six connections to this Runtime. Requests that waited as long as
+# a check of a large library takes would use them up, and saves could not be sent.
+SUPPORT_CHECK_JOIN_SECONDS = 10
 QUALIFIED_REMOTE_CAPABILITY = "h3_av.transform"
 PLACEMENT_RECOVERY_SCHEMA_VERSION = 1
 PLACEMENT_LOSS_EVIDENCE_MAX_AGE_SECONDS = 15 * 60
@@ -695,6 +705,10 @@ class RuntimeService:
             if not math.isfinite(admission_timeout) or admission_timeout <= 0:
                 raise ValidationError("admission_timeout must be a finite positive number")
             store_kwargs["admission_timeout"] = admission_timeout
+        self._support_check_lock = threading.Lock()
+        self._support_check_stop = threading.Event()
+        self._support_checks_finished = 0
+        self._support_check_report = None
         self.store = RealmStore(root_path, _start_history_verification=False, **store_kwargs)
         self._verified = False
         self._admission_failure = None
@@ -704,6 +718,8 @@ class RuntimeService:
         self._timeline_commit_started = False
         self._timeline_commit_store = None
         self._timeline_commit_coordinator = None
+        timing = current_timing()
+        timing.begin("realm_session")
         try:
             if (not self.store.admission_report.get("ok")
                     and self.store.history_verification_status() is None):
@@ -736,6 +752,8 @@ class RuntimeService:
         except Exception:
             self.store.close()
             raise
+        timing.end("realm_session")
+        timing.begin("startup_recovery")
         self.support_root = Path(support_root).expanduser().resolve() if support_root else None
         # Reconstruct before any admission/replay. An unreadable existing fence
         # is uncertainty, never an unfenced generation. The daemon installs the
@@ -771,9 +789,15 @@ class RuntimeService:
                 os.fsync(fd)
             finally:
                 os.close(fd)
+        timing.end("startup_recovery")
         self.store.start_history_verification()
 
     def close(self):
+        # A running support check holds a snapshot of the realm open. Cancel it
+        # and let it leave before the store closes.
+        self._support_check_stop.set()
+        if self._support_check_lock.acquire(timeout=2):
+            self._support_check_lock.release()
         for _record, fd in self._pack_leases.values():
             os.close(fd)
         self._pack_leases.clear()
@@ -891,7 +915,13 @@ class RuntimeService:
     def backup(self, destination, *, binding=None, destination_identity=None):
         self.store.assert_history_write_admitted()
         key_path = (self.support_root / "backup-auth.key") if self.support_root else (self.store.root / ".operator-backup-key")
-        return create_backup(self.store, destination, binding=binding, key_path=key_path, destination_identity=destination_identity)
+        with self.store._mutex:
+            journal = None
+            if self.support_root is not None:
+                snapshot = self._seed_grant_revocation_journal(initialize=True)
+                journal = {field: snapshot[field] for field in ("sequence", "key_id")}
+            return create_backup(self.store, destination, binding=binding, key_path=key_path,
+                                 destination_identity=destination_identity, revocation_journal=journal)
 
     def restore(self, backup_dir, destination, *, destination_identity=None, source_identity=None):
         self.store.assert_history_write_admitted()
@@ -900,7 +930,10 @@ class RuntimeService:
         # may have been signed by the destination realm's key while the
         # active service is restoring it. ``restore_backup`` resolves the
         # manifest key through descriptor-pinned I/O and checks its key id.
-        return restore_backup(backup_dir, destination, destination_identity=destination_identity, source_identity=source_identity)
+        with self.store._mutex:
+            self._seed_grant_revocation_journal()
+            return restore_backup(backup_dir, destination, destination_identity=destination_identity,
+                                  source_identity=source_identity, revocation_support_root=self.support_root)
 
     def export_structured(self, destination=None):
         value = structured_export(self.store)
@@ -936,6 +969,49 @@ class RuntimeService:
                     except Exception:
                         pass
             return report
+
+    def support_report(self):
+        """``doctor()``'s report for the support diagnostics, without saves and reads waiting for it.
+
+        Settings asks for this twice each time it opens, and every 30 seconds
+        while it stays open. One check runs at a time. A request that finds one
+        running shares its report, or says not checked if that takes too long.
+        """
+        finished = self._support_checks_finished
+        if self._support_check_lock.acquire(timeout=SUPPORT_CHECK_JOIN_SECONDS):
+            try:
+                if self._support_checks_finished == finished:
+                    with cancellation.startup_scope(self._support_check_stop):
+                        self._support_check_report = self._check_support()
+                    self._support_checks_finished += 1
+                report = self._support_check_report
+            finally:
+                self._support_check_lock.release()
+        else:
+            report = self.store._integrity_not_checked(SUPPORT_CHECK_JOIN_SECONDS, "a check is still running")
+        # The report describes a snapshot. If the live realm has lost write
+        # admission by now, that verdict wins for everyone who asked. It stands
+        # until a fresh start verifies the repair, as in doctor().
+        with self.store._mutex:
+            if self._verified:
+                return report
+            failure = self._admission_failure or {}
+            return {"state": "unhealthy", "issues": [failure.get("reason", "write_admission")], **failure, "ok": False}
+
+    def _check_support(self):
+        catalog = (self.support_root / "catalog.json") if self.support_root else None
+        try:
+            report = self.store.snapshot_doctor(catalog_path=catalog)
+        except (OSError, sqlite3.Error):
+            # No snapshot could be opened. That is for the live check to judge.
+            return self.doctor()
+        # Running out of time is not evidence of damage. If nothing was found
+        # until then, say not checked and leave write admission as it is.
+        if report.get("ok") or (report.get("state") == "not_checked" and not report.get("damage_seen")):
+            return report
+        # Anything else is decided on the live realm, under the mutex, where
+        # real damage revokes write admission.
+        return self.doctor()
 
     @_verified_mutation
     def tombstone(self, body=None):
@@ -1666,6 +1742,27 @@ class RuntimeService:
             "project": self._project_resource(value["project"]),
             "updated_at": value["updated_at"],
         }
+
+    @_verified_mutation
+    def clear_project_selection(self, actor_id, *, idempotency_key):
+        require_idempotency_key(idempotency_key)
+        kind = "project.selection.clear"
+        request_hash = hashlib.sha256(canonical_json({
+            "actor_id": actor_id, "scopes": ["user", "workspace"],
+        }).encode()).hexdigest()
+        with self.store._transaction():
+            replayed, result = self._command_replay_state(
+                kind, actor_id, idempotency_key, request_hash,
+            )
+            if replayed:
+                return result
+            self.store.clear_project_selection(actor_id)
+            # A completed empty clear still fences retries after a later select.
+            # This actor command has no single project or project sequence.
+            return self._command_record(
+                kind, actor_id, idempotency_key, request_hash,
+                result=None, project_id=None,
+            )
 
     def current_project(self, actor_id):
         value = self.store.current_project(actor_id)
@@ -3359,7 +3456,6 @@ class RuntimeService:
             check()
         return check
 
-    @_clear_replay_on_refusal
     @timed_timeline_commit
     def commit_timeline(self, project_id, timeline_id, body, *, idempotency_key,
                         publisher, invocation_path, authorize, public_request_id=None):
@@ -3377,7 +3473,6 @@ class RuntimeService:
             public_request_id=public_request_id,
         )
 
-    @_clear_replay_on_refusal
     def _execute_timeline_commit(self, project_id, timeline_id, request, original_body, *,
                                  operation, idempotency_key, publisher, invocation_path, authorize,
                                  public_request_id=None):
@@ -5085,18 +5180,56 @@ class RuntimeService:
             "updated_at": row["updated_at"] if row else None,
         }
 
-    def get_app_state(self, key, *, identity):
+    def _app_state_value(self, key, actor):
         # Absent state reads as version zero and writes nothing.
+        row = self.store.conn.execute("SELECT * FROM user_app_state WHERE actor_id=? AND key=?", (actor, key)).fetchone()
+        return self._app_state_resource(key, actor, row)
+
+    def get_app_state(self, key, *, identity, expected_authority=None, _listener=None):
+        # A supplied condition is verified before disclosure; an actor's own
+        # ordinary authenticated read of their own choices stays available.
         with self.store._mutex:
             actor = self._app_state_target(key, identity)
-            row = self.store.conn.execute("SELECT * FROM user_app_state WHERE actor_id=? AND key=?", (actor, key)).fetchone()
-            return self._app_state_resource(key, actor, row)
+            if expected_authority is not None:
+                self._assert_app_state_authority(actor, expected_authority, _listener)
+            return self._app_state_value(key, actor)
+
+    def _assert_app_state_authority(self, actor, expected, listener):
+        fields = {"actor_id", "realm_id", "runtime_instance_id", "runtime_session_id"}
+        if (not isinstance(expected, dict) or set(expected) != fields
+                or any(not isinstance(value, str) or not value.strip() for value in expected.values())):
+            raise ValidationError("expected_authority requires exactly four nonempty identity strings")
+
+        # The route supplies its actual server, never a request-supplied
+        # instance. Check ownership here, under the durable mutation fence,
+        # rather than treating an earlier health/handshake as write authority.
+        daemon = getattr(listener, "daemon_runtime", None)
+        instance = getattr(daemon, "startup_identity_instance_id", None)
+        realm = self.store.realm
+        boot = self.store.conn.execute("SELECT boot_id FROM runtime_lifecycle WHERE id=1").fetchone()
+        if (daemon is None or getattr(listener, "runtime", None) is not self
+                or getattr(daemon, "service", None) is not self
+                or not (listener is getattr(daemon, "httpd", None)
+                        or listener is getattr(daemon, "door_httpd", None))
+                or not getattr(listener, "accepting_authenticated_requests", False)
+                or not isinstance(instance, str) or not instance
+                or instance != getattr(daemon, "instance_id", None)
+                or realm is None or realm["id"] != self.realm["id"]
+                or boot is None or boot[0] != self.runtime_session_id
+                or expected != {"actor_id": actor, "realm_id": realm["id"],
+                                "runtime_instance_id": instance,
+                                "runtime_session_id": self.runtime_session_id}):
+            raise ConflictError("app-state authority mismatch",
+                                details={"reason": "app_state_authority_mismatch"})
 
     @_durable_mutation
-    def update_app_state(self, key, content, expected_version, idempotency_key, *, identity):
+    def update_app_state(self, key, content, expected_version, idempotency_key, *,
+                         identity, expected_authority=None, _listener=None):
         actor = self._app_state_target(key, identity)
         if key.startswith(self.GRANT_KEY_PREFIX):
             raise ValidationError("app-state keys starting with 'grants.' belong to the grant ledger")
+        if key.startswith("ext.") or expected_authority is not None:
+            self._assert_app_state_authority(actor, expected_authority, _listener)
         require_idempotency_key(idempotency_key)
         if not isinstance(content, dict):
             raise ValidationError("app-state content must be a JSON object")
@@ -5110,7 +5243,7 @@ class RuntimeService:
         replay = self._command_replay("app_state.update", aggregate_id, idempotency_key, request_hash)
         if replay is not None:
             return replay
-        current = self.get_app_state(key, identity=identity)
+        current = self._app_state_value(key, actor)
         if current["version"] != expected_version:
             raise ConflictError("app-state version conflict", details={"expected": expected_version, "actual": current["version"]})
         timestamp = now()
@@ -5118,7 +5251,7 @@ class RuntimeService:
             self.store.conn.execute("INSERT INTO user_app_state(actor_id, key, content_json, version, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)", (actor, key, encoded, timestamp, timestamp))
         else:
             self.store.conn.execute("UPDATE user_app_state SET content_json=?, version=?, updated_at=? WHERE actor_id=? AND key=?", (encoded, expected_version + 1, timestamp, actor, key))
-        result = self.get_app_state(key, identity=identity)
+        result = self._app_state_value(key, actor)
         return self._command_record("app_state.update", aggregate_id, idempotency_key, request_hash, {"data": result, "receipt": None})
 
     def _grant_kind(self, kind):
@@ -5140,7 +5273,7 @@ class RuntimeService:
 
     def _grant_document(self, kind, identity):
         key = self.GRANT_KEY_PREFIX + self._grant_kind(kind)
-        current = self.get_app_state(key, identity=identity)
+        current = self._app_state_value(key, self._app_state_target(key, identity))
         document = current["content"]
         if document is None:
             document = {"schema": "astrid.grants.v1", "kind": kind, "grants": {}}
@@ -5187,8 +5320,134 @@ class RuntimeService:
                 return kind
         raise NotFoundError("grant not found")
 
+    @staticmethod
+    def _revocation_entry(entry):
+        return {field: entry[field] for field in ("grant_id", "kind", "subject", "digest", "generation")}
+
+    def _journal_floor(self):
+        floor = getattr(self, "_grant_revocation_journal_floor", None)
+        return ({"required_sequence": floor["sequence"], "required_key_id": floor["key_id"]}
+                if floor is not None else {})
+
+    def _observe_grant_journal(self, snapshot):
+        if snapshot is not None:
+            self._grant_revocation_journal_floor = {
+                field: snapshot[field] for field in ("sequence", "key_id")}
+        return snapshot
+
+    def _record_grant_revocations(self, actor, entries):
+        if self.support_root is not None and entries:
+            from .revocation_journal import record_revocations
+            self._observe_grant_journal(record_revocations(
+                self.support_root, self.realm["id"], {actor: entries}, **self._journal_floor()))
+
+    def _record_grant_reapproval(self, actor, kind, grant_id, idempotency_key, *,
+                                 prior_revocation=None, require_new):
+        if self.support_root is not None:
+            from .revocation_journal import record_revocations
+            retry_digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
+            self._observe_grant_journal(record_revocations(
+                self.support_root, self.realm["id"],
+                {actor: [prior_revocation]} if prior_revocation is not None else {},
+                reapproval=(actor, kind, retry_digest, grant_id, require_new),
+                **self._journal_floor()))
+
+    def _seed_grant_revocation_journal(self, *, initialize=False):
+        """Retain known pre-journal revocations before a managed backup/restore."""
+        if self.support_root is None:
+            return None
+        from .revocation_journal import read_revocations, record_revocations
+        with self.store._mutex:
+            self.store.assert_history_write_admitted()
+            actors = {}
+            for row in self.store.conn.execute(
+                "SELECT DISTINCT actor_id FROM user_app_state WHERE key IN (?, ?, ?)",
+                tuple(self.GRANT_KEY_PREFIX + kind for kind in self.GRANT_KINDS),
+            ).fetchall():
+                actor = row["actor_id"]
+                entries = []
+                for kind in self.GRANT_KINDS:
+                    _, document = self._grant_document(kind, {"actor": actor})
+                    for grant_id, entry in document["grants"].items():
+                        if entry["state"] == "revoked":
+                            entries.append(self._revocation_entry({"grant_id": grant_id, "kind": kind, **entry}))
+                        elif entry["generation"] > 1:
+                            # Reapproval can only follow revocation; preserve
+                            # the prior floor, never the approved generation.
+                            entries.append(self._revocation_entry({
+                                "grant_id": grant_id, "kind": kind, **entry,
+                                "generation": entry["generation"] - 1}))
+                if entries:
+                    actors[actor] = entries
+            if initialize or actors:
+                snapshot = record_revocations(
+                    self.support_root, self.realm["id"], actors, **self._journal_floor())
+            else:
+                snapshot = read_revocations(
+                    self.support_root, self.realm["id"], **self._journal_floor())
+            return self._observe_grant_journal(snapshot)
+
+    @staticmethod
+    def _revocation_pending(stored, entry):
+        return (stored is None or stored["generation"] < entry["generation"]
+                or (stored["generation"] == entry["generation"] and stored["state"] != "revoked"))
+
+    def _require_current_grant_journal(self, identity):
+        # The support journal is authoritative even if SQLite failed to commit
+        # after a durable journal write or a second restored realm advanced it.
+        # A stale/unreadable ledger must never report an authorized grant.
+        actor = self._app_state_target(self.GRANT_KEY_PREFIX + "pack", identity)
+        if self.support_root is None:
+            return
+        from .revocation_journal import read_revocations
+        snapshot = self._observe_grant_journal(read_revocations(
+            self.support_root, self.realm["id"], **self._journal_floor()))
+        if snapshot is None:
+            return
+        documents = {}
+        for entry in snapshot["actors"].get(actor, {}).values():
+            kind = entry["kind"]
+            if kind not in documents:
+                documents[kind] = self._grant_document(kind, identity)[1]
+            stored = documents[kind]["grants"].get(entry["grant_id"])
+            if self._revocation_pending(stored, entry):
+                raise ConflictError("grant ledger requires revocation journal replay before authorization")
+
+    @classmethod
+    def _replay_grant_revocations(cls, connection, actors):
+        """Use the apply_revocations transaction body on a private SQLite copy.
+
+        The caller owns an unpublished database and its single encompassing
+        transaction. No live service boot, CAS, support-root writes or owner
+        admission occurs here; the same ledger validation and command receipts
+        are used as on the public service. Fresh keys avoid historical receipt
+        replay when a backup predates a later revocation.
+        """
+        from threading import RLock
+        replay = object.__new__(cls)
+        replay.store = SimpleNamespace(conn=connection, _mutex=RLock())
+        replay.support_root = None
+        changed = False
+        for actor, grants in sorted(actors.items()):
+            identity = {"actor": actor}
+            documents = {}
+            pending = []
+            for entry in grants.values():
+                kind = entry["kind"]
+                if kind not in documents:
+                    documents[kind] = replay._grant_document(kind, identity)[1]
+                stored = documents[kind]["grants"].get(entry["grant_id"])
+                if replay._revocation_pending(stored, entry):
+                    pending.append(entry)
+            if pending:
+                replay._apply_revocations(pending, "restore-revocations-" + uuid.uuid4().hex,
+                                          identity=identity)
+                changed = True
+        return changed
+
     def list_grants(self, kind=None, *, identity):
         with self.store._mutex:
+            self._require_current_grant_journal(identity)
             kinds = self.GRANT_KINDS if kind is None else (self._grant_kind(kind),)
             grants = []
             for grant_kind in kinds:
@@ -5200,6 +5459,7 @@ class RuntimeService:
     def grant_status(self, kind, subject, digest, *, identity):
         grant_id = self._grant_identity(kind, subject, digest)
         with self.store._mutex:
+            self._require_current_grant_journal(identity)
             _, document = self._grant_document(kind, identity)
             entry = document["grants"].get(grant_id)
             state = entry["state"] if entry else "absent"
@@ -5210,6 +5470,7 @@ class RuntimeService:
     def approve_grant(self, kind, subject, digest, idempotency_key, *, identity, credential_ref=None):
         grant_id = self._grant_identity(kind, subject, digest)
         actor = self._app_state_target(self.GRANT_KEY_PREFIX + kind, identity)
+        self._require_current_grant_journal(identity)
         require_idempotency_key(idempotency_key)
         if credential_ref is not None and (
             not isinstance(credential_ref, str) or not self.GRANT_REF.fullmatch(credential_ref)
@@ -5252,25 +5513,41 @@ class RuntimeService:
     def _change_grant_state(self, grant_id, idempotency_key, identity, *, reapprove):
         kind = self._grant_id_kind(grant_id, identity)
         actor = self._app_state_target(self.GRANT_KEY_PREFIX + kind, identity)
+        self._require_current_grant_journal(identity)
         require_idempotency_key(idempotency_key)
         command = "grant.reapprove" if reapprove else "grant.revoke"
         aggregate_id = f"grants:{actor}:{kind}"
         request_hash = hashlib.sha256(canonical_json({"owner": actor, "grant_id": grant_id}).encode()).hexdigest()
         replay = self._command_replay(command, aggregate_id, idempotency_key, request_hash)
         if replay is not None:
+            if reapprove:
+                self._record_grant_reapproval(actor, kind, grant_id, idempotency_key, require_new=False)
+            else:
+                self._record_grant_revocations(actor, [self._revocation_entry(replay)])
             return replay
         current, document = self._grant_document(kind, identity)
         entry = document["grants"].get(grant_id)
         if entry is None:
             raise NotFoundError("grant not found")
+        prior_revocation = None
         if reapprove and entry["state"] == "revoked":
+            prior_revocation = self._revocation_entry({"grant_id": grant_id, "kind": kind, **entry})
             entry.update(state="approved", generation=entry["generation"] + 1, approved_at=now(), revoked_at=None)
             self._write_grant_document(current, document, reserve_reapproval=False)
         elif not reapprove and entry["state"] == "approved":
             entry.update(state="revoked", revoked_at=now())
             self._write_grant_document(current, document, reserve_reapproval=False)
         result = {"grant_id": grant_id, "kind": kind, **entry}
-        return self._command_record(command, aggregate_id, idempotency_key, request_hash, result)
+        receipt = self._command_record(command, aggregate_id, idempotency_key, request_hash, result)
+        if not reapprove:
+            self._record_grant_revocations(actor, [self._revocation_entry(result)])
+        else:
+            # The journal lock fences the retry identity even when SQLite's
+            # original receipt was not present in the restored database.
+            # Refusal here rolls back the ledger change and its new receipt.
+            self._record_grant_reapproval(actor, kind, grant_id, idempotency_key,
+                                          prior_revocation=prior_revocation, require_new=True)
+        return receipt
 
     def export_revocations(self, *, identity):
         return [{field: entry[field] for field in ("grant_id", "kind", "subject", "digest", "generation")}
@@ -5278,6 +5555,9 @@ class RuntimeService:
 
     @_durable_mutation
     def apply_revocations(self, entries, idempotency_key, *, identity):
+        return self._apply_revocations(entries, idempotency_key, identity=identity)
+
+    def _apply_revocations(self, entries, idempotency_key, *, identity):
         actor = self._app_state_target(self.GRANT_KEY_PREFIX + "pack", identity)
         require_idempotency_key(idempotency_key)
         if not isinstance(entries, list):
@@ -5298,6 +5578,7 @@ class RuntimeService:
             raise ValidationError("revocation generation is too large to serialize") from exc
         replay = self._command_replay("grant.apply_revocations", aggregate_id, idempotency_key, request_hash)
         if replay is not None:
+            self._record_grant_revocations(actor, entries)
             return replay
         applied = ignored_newer = 0
         documents = {}
@@ -5315,7 +5596,7 @@ class RuntimeService:
                     "generation": generation, "approved_at": None, "revoked_at": now(),
                 }
                 growing.add(kind)
-            elif stored["state"] == "revoked":
+            elif stored["state"] == "revoked" and stored["generation"] >= generation:
                 continue
             elif stored["generation"] > generation:
                 ignored_newer += 1
@@ -5332,7 +5613,9 @@ class RuntimeService:
             if kind in changed:
                 self._write_grant_document(*documents[kind], reserve_reapproval=kind in growing)
         result = {"applied": applied, "ignored_newer": ignored_newer}
-        return self._command_record("grant.apply_revocations", aggregate_id, idempotency_key, request_hash, result)
+        receipt = self._command_record("grant.apply_revocations", aggregate_id, idempotency_key, request_hash, result)
+        self._record_grant_revocations(actor, entries)
+        return receipt
 
     @staticmethod
     def _transcript_document_id(project_id, media_id, source_id):
@@ -5456,9 +5739,85 @@ class RuntimeService:
         if carries_timeline_id or str(document_id).startswith("timeline:") or kind == "timeline.composition":
             RuntimeService._require_timeline_command()
 
+    _PRIVATE_DOCUMENT_KINDS = (
+        "ui.hidden-shots", "media.stroke-draft", "editor.effect-drafts", "join.pending-clips",
+    )
+    _DOCUMENT_AUTHORITY_FIELDS = frozenset({
+        "actor", "actor_id", "owner", "owner_actor", "owner_actor_id",
+        "owner_id", "realm", "realm_id", "owner_realm_id", "authenticated_actor", "identity",
+    })
+
+    @classmethod
+    def _reject_document_authority_fields(cls, fields):
+        if cls._DOCUMENT_AUTHORITY_FIELDS.intersection(fields):
+            raise InvalidRequestError("document ownership is Runtime-owned")
+
+    def _document_actor(self, project, identity):
+        # The project's realm is resolved from the admitted Runtime, not the
+        # request or credential metadata. Internal shared-document callers may
+        # omit identity, but never gain a private-document authority that way.
+        if project["realm_id"] != self.realm["id"]:
+            raise NotFoundError("document not found")
+        actor = identity.get("actor") if isinstance(identity, dict) else None
+        return actor if isinstance(actor, str) and actor else None
+
+    def _read_with_history_authority(self, identity, expected, listener, reader):
+        """Check the receiving authenticated authority before lookup or projection."""
+        actor = identity.get("actor") if isinstance(identity, dict) else None
+        with self.store._mutex:
+            try:
+                self._assert_app_state_authority(actor, expected, listener)
+            except ConflictError as exc:
+                raise ConflictError("generation-history authority mismatch",
+                                    details={"reason": "generation_history_authority_mismatch"}) from exc
+            return reader()
+
+    def _assert_document_expected_authority(self, identity, expected, listener):
+        actor = identity.get("actor") if isinstance(identity, dict) else None
+        # Reuse the live-listener/realm/boot check, not caller-supplied ownership.
+        # Run before project/document lookup or receipt replay under the store fence.
+        try:
+            self._assert_app_state_authority(actor, expected, listener)
+        except ConflictError as exc:
+            raise ConflictError("project-document authority mismatch",
+                                details={"reason": "project_document_authority_mismatch"}) from exc
+
+    def _document_mutation_authority(self, body, identity, listener):
+        if "expected_authority" not in body:
+            return body
+        self._assert_document_expected_authority(identity, body["expected_authority"], listener)
+        # A verified epoch is an admission condition, not logical command content.
+        # A freshly verified epoch may replay the same owner/key/content.
+        return {key: value for key, value in body.items() if key != "expected_authority"}
+
+    def _visible_document_rows(self, project, actor, *, document_id=None, kind=None):
+        # Filter before exposing content, ordering keys or pagination. A missing
+        # private owner (or an owner attached to a shared row) is not visible.
+        private = self._PRIVATE_DOCUMENT_KINDS
+        slots = ",".join("?" for _ in private)
+        sql = (
+            "SELECT d.* FROM project_documents d "
+            "LEFT JOIN project_document_owners o ON o.document_id=d.id "
+            "WHERE d.project_id=? AND "
+            f"((d.kind NOT IN ({slots}) AND o.document_id IS NULL) OR "
+            f"(d.kind IN ({slots}) AND o.project_id=d.project_id AND o.realm_id=? AND o.actor_id=?))"
+        )
+        args = [project["id"], *private, *private, project["realm_id"], actor]
+        if document_id is not None:
+            sql += " AND d.id=?"
+            args.append(document_id)
+        else:
+            sql += " AND d.id NOT LIKE 'timeline:%'"
+            if kind is not None:
+                sql += " AND d.kind=?"
+                args.append(kind)
+        return self.store.conn.execute(sql + " ORDER BY d.created_at, d.id", args).fetchall()
+
     @_durable_mutation
-    def create_document(self, project_id, body, *, idempotency_key=None):
+    def create_document(self, project_id, body, *, idempotency_key=None, identity=None, _listener=None):
         self._require_object_body(body)
+        self._reject_document_authority_fields(body)
+        body = self._document_mutation_authority(body, identity, _listener)
         project = self.store.get_project(project_id)
         document_id = str(body.get("document_id") or "")
         kind = str(body.get("kind") or "")
@@ -5467,12 +5826,26 @@ class RuntimeService:
         self._reject_canonical_document_write(
             document_id, kind, carries_timeline_id="timeline_id" in body,
         )
-        existing = self.store.conn.execute("SELECT * FROM project_documents WHERE project_id=? AND id=?", (project["id"], document_id)).fetchone()
+        actor = self._document_actor(project, identity)
+        private = kind in self._PRIVATE_DOCUMENT_KINDS
+        existing = self.store.conn.execute("SELECT * FROM project_documents WHERE id=?", (document_id,)).fetchone()
         if existing:
-            self._reject_canonical_document_write(existing["id"], existing["kind"])
+            if existing["project_id"] != project["id"]:
+                if private or existing["kind"] in self._PRIVATE_DOCUMENT_KINDS:
+                    raise NotFoundError("document not found")
+                existing = None
+            else:
+                if not self._visible_document_rows(project, actor, document_id=document_id):
+                    raise NotFoundError("document not found")
+                self._reject_canonical_document_write(existing["id"], existing["kind"])
+        if private and actor is None:
+            raise AuthorizationError("authenticated actor is required")
         content = body["content"]
         self._validate_project_document(project["id"], document_id, kind, content)
-        request_hash = hashlib.sha256(canonical_json({"project_id": project["id"], "document_id": document_id, "kind": kind, "content": content}).encode()).hexdigest()
+        request = {"project_id": project["id"], "document_id": document_id, "kind": kind, "content": content}
+        if private:
+            request["owner"] = [project["realm_id"], actor]
+        request_hash = hashlib.sha256(canonical_json(request).encode()).hexdigest()
         replay = self._command_replay("document.create", document_id, idempotency_key, request_hash, project_id=project["id"])
         if replay is not None:
             return replay
@@ -5482,34 +5855,52 @@ class RuntimeService:
             raise ConflictError("document already exists", details={"document_id": document_id})
         timestamp = now()
         self.store.conn.execute("INSERT INTO project_documents VALUES (?, ?, ?, ?, 1, ?, ?)", (document_id, project["id"], kind, canonical_json(content), timestamp, timestamp))
+        if private:
+            self.store.conn.execute(
+                "INSERT INTO project_document_owners(document_id, project_id, realm_id, actor_id) VALUES (?, ?, ?, ?)",
+                (document_id, project["id"], project["realm_id"], actor),
+            )
         result = self._document_resource(self.store.conn.execute("SELECT * FROM project_documents WHERE id=?", (document_id,)).fetchone())
         return self._command_record("document.create", document_id, idempotency_key, request_hash, result, project_id=project["id"])
 
-    def list_documents(self, project_id, *, cursor=None, limit=PAGE_DEFAULT_LIMIT, kind=None):
-        project = self.store.get_project(project_id)
-        # Timeline composition documents are immutable recovery material, not
-        # a public document authority. Keep ordinary project documents
-        # listable while forcing timeline callers through inspectTimeline.
-        rows = self.store.conn.execute(
-            "SELECT * FROM project_documents WHERE project_id=? AND id NOT LIKE 'timeline:%' AND (? IS NULL OR kind=?) ORDER BY created_at, id",
-            (project["id"], kind, kind),
-        ).fetchall()
-        return _page_rows(rows, scope=f"documents:{project['id']}" if kind is None else canonical_json({"documents": project["id"], "kind": kind}), cursor=cursor, limit=limit,
-                          key_fn=lambda row: (str(row["created_at"]), str(row["id"])),
-                          resource_fn=self._document_resource)
+    def list_documents(self, project_id, *, cursor=None, limit=PAGE_DEFAULT_LIMIT, kind=None, identity=None,
+                       expected_authority=None, _listener=None):
+        with self.store._mutex:
+            if expected_authority is not None:
+                self._assert_document_expected_authority(identity, expected_authority, _listener)
+            project = self.store.get_project(project_id)
+            actor = self._document_actor(project, identity)
+            # Timeline composition documents are immutable recovery material,
+            # not public document authority. Preserve the existing exclusion.
+            rows = self._visible_document_rows(project, actor, kind=kind)
+            scope = f"documents:{project['id']}" if kind is None else canonical_json({"documents": project["id"], "kind": kind})
+            if kind is None or kind in self._PRIVATE_DOCUMENT_KINDS:
+                scope = canonical_json({"collection": scope, "realm": project["realm_id"], "actor": actor})
+            return _page_rows(rows, scope=scope, cursor=cursor, limit=limit,
+                              key_fn=lambda row: (str(row["created_at"]), str(row["id"])),
+                              resource_fn=self._document_resource)
 
-    def get_document(self, project_id, document_id):
-        project = self.store.get_project(project_id)
-        row = self.store.conn.execute("SELECT * FROM project_documents WHERE project_id=? AND id=?", (project["id"], document_id)).fetchone()
-        if not row:
-            raise NotFoundError("document not found")
-        return self._document_resource(row)
+    def get_document(self, project_id, document_id, *, identity=None, expected_authority=None, _listener=None):
+        with self.store._mutex:
+            if expected_authority is not None:
+                self._assert_document_expected_authority(identity, expected_authority, _listener)
+            if document_id is None:
+                raise NotFoundError("document not found")
+            project = self.store.get_project(project_id)
+            actor = self._document_actor(project, identity)
+            rows = self._visible_document_rows(project, actor, document_id=document_id)
+            if not rows:
+                raise NotFoundError("document not found")
+            return self._document_resource(rows[0])
 
     @_durable_mutation
-    def update_document(self, project_id, document_id, body, *, idempotency_key=None):
+    def update_document(self, project_id, document_id, body, *, idempotency_key=None, identity=None, _listener=None):
         self._require_object_body(body)
+        self._reject_document_authority_fields(body)
+        body = self._document_mutation_authority(body, identity, _listener)
         expected = self._expected_version(body)
         project = self.store.get_project(project_id)
+        actor = self._document_actor(project, identity)
         carries_timeline_id = "timeline_id" in body
         self._reject_canonical_document_write(
             document_id, body.get("kind"), carries_timeline_id=carries_timeline_id,
@@ -5518,21 +5909,31 @@ class RuntimeService:
             body.get("document_id", document_id), body.get("kind"),
             carries_timeline_id=carries_timeline_id,
         )
-        row = self.store.conn.execute("SELECT * FROM project_documents WHERE project_id=? AND id=?", (project["id"], document_id)).fetchone()
-        if row:
-            self._reject_canonical_document_write(row["id"], row["kind"])
-        request_hash = hashlib.sha256(canonical_json({"project_id": project["id"], "document_id": document_id, "body": body}).encode()).hexdigest()
+        if document_id is None:
+            raise NotFoundError("document not found")
+        rows = self._visible_document_rows(project, actor, document_id=document_id)
+        if not rows:
+            raise NotFoundError("document not found")
+        row = rows[0]
+        self._reject_canonical_document_write(row["id"], row["kind"])
+        private = row["kind"] in self._PRIVATE_DOCUMENT_KINDS
+        request = {"project_id": project["id"], "document_id": document_id, "body": body}
+        if private:
+            request["owner"] = [project["realm_id"], actor]
+        request_hash = hashlib.sha256(canonical_json(request).encode()).hexdigest()
         replay = self._command_replay("document.update", document_id, idempotency_key, request_hash, project_id=project["id"])
         if replay is not None:
             return replay
-        if not row:
-            raise NotFoundError("document not found")
         if int(row["version"]) != expected:
             raise ConflictError("document version conflict", details={"expected": expected, "actual": int(row["version"])})
         kind = str(body.get("kind", row["kind"]))
         content = body.get("content", json.loads(row["content_json"]))
         if not kind:
             raise ValidationError("document kind is required")
+        # A CAS update must neither publish a private draft nor seize an
+        # existing shared document as private state.
+        if private != (kind in self._PRIVATE_DOCUMENT_KINDS):
+            raise ValidationError("document ownership class is immutable")
         previous_content = json.loads(row["content_json"])
         self._validate_project_document(project["id"], document_id, row["kind"], previous_content)
         self._validate_project_document(project["id"], document_id, kind, content)
@@ -6046,7 +6447,7 @@ class RuntimeService:
         }
 
     @_durable_mutation
-    def _settle_media_import_catalog(self, prepared, object_resource, verified_objects):
+    def _settle_media_import_catalog(self, prepared, object_resource, verified_objects, transfer=None):
         """Atomically settle the host-owned task and publish one catalog pair."""
         project = prepared["project"]
         operation_id = prepared["operation_id"]
@@ -6156,6 +6557,10 @@ class RuntimeService:
             "actor_id": prepared["request"]["actor_id"],
             **details,
         }
+        if transfer is not None:
+            # Record the transfer marker as part of the durable result so the
+            # recovery read (GET .../media-imports/{key}) agrees with the POST.
+            result["transfer"] = transfer
         return self._command_record(
             "media.import",
             self._media_import_aggregate_id(project["id"], operation_id),
@@ -6206,7 +6611,7 @@ class RuntimeService:
 
     def import_media(self, project, data, *, media_type, original_name=None,
                      expected_digest=None, actor_id, width=None, height=None,
-                     duration_seconds=None, idempotency_key=None):
+                     duration_seconds=None, idempotency_key=None, transfer=None):
         """Transfer/decode outside SQLite, then reuse fenced host settlement."""
         owned_stage = not isinstance(data, StagedObject)
         if owned_stage:
@@ -6230,10 +6635,107 @@ class RuntimeService:
             verified = self.cas.existing_identity(data.digest, data.size)
             if verified is None:
                 raise ConflictError("imported CAS object is missing")
-            return self._settle_media_import_catalog(prepared, ingested["data"], {data.digest: verified})
+            return self._settle_media_import_catalog(
+                prepared, ingested["data"], {data.digest: verified}, transfer=transfer)
         finally:
             if owned_stage:
                 data.discard()
+
+    def import_media_clone(self, project, *, path, identity, media_type, original_name=None,
+                           expected_digest=None, actor_id, width=None, height=None,
+                           duration_seconds=None, idempotency_key=None):
+        """Clone one local file into staging, then run the ordinary media import.
+
+        The source is opened once with ``O_NOFOLLOW`` and every check reads that
+        descriptor, so a rename under a path cannot redirect the clone and no
+        copy fallback exists.  A refusal is typed and leaves no catalog row, no
+        idempotency record and no staging file.
+        """
+        if not descriptor_clone_supported():
+            raise CloneUnsupportedError("this host has no filesystem clone call; stream the file instead")
+        if not isinstance(path, str) or not path or not os.path.isabs(path):
+            raise ValidationError("clone source must be an absolute path")
+        if expected_digest is not None and not isinstance(expected_digest, str):
+            raise ValidationError("clone expected_digest must be a sha256 string or null")
+        declared = self._media_clone_identity(identity)
+        source_fd = self._open_clone_source(path)
+        uploads_fd = staging_fd = -1
+        name = uuid.uuid4().hex + ".upload"
+        staged_path = self.store.staging_root / "uploads" / name
+        staged = None
+        try:
+            opened = os.fstat(source_fd)
+            if not stat.S_ISREG(opened.st_mode):
+                raise SourceUnreadableError("clone source must be a regular file")
+            observed = (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns)
+            if observed != declared:
+                raise SourceChangedError("clone source changed since it was observed")
+            if opened.st_size > self.max_object_bytes:
+                raise SourceTooLargeError(
+                    f"clone source exceeds {self.max_object_bytes} byte limit",
+                    limit=self.max_object_bytes, size=opened.st_size)
+            staging_fd = _open_directory_chain(self.store.staging_root)
+            uploads_fd = _mkdir_chain_at(staging_fd, "uploads")
+            if not clone_descriptor(source_fd, uploads_fd, name):
+                raise CloneUnsupportedError("this volume cannot clone the source; stream the file instead")
+            # The descriptor is the authority: confirm the name still resolves
+            # to the file we opened before trusting the clone.
+            try:
+                still = os.stat(path, follow_symlinks=False)
+            except OSError as exc:
+                raise SourceChangedError("clone source disappeared while it was read") from exc
+            if file_identity(still)[:4] != observed:
+                raise SourceChangedError("clone source was swapped while it was read")
+            clone_fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=uploads_fd)
+            try:
+                normalize_clone(clone_fd, staged_path)
+            finally:
+                os.close(clone_fd)
+            staged = self.cas.stage_existing_file(
+                staged_path, max_bytes=self.max_object_bytes, expected_digest=expected_digest)
+            return self.import_media(
+                project, staged, media_type=media_type, original_name=original_name,
+                expected_digest=expected_digest, actor_id=actor_id, width=width, height=height,
+                duration_seconds=duration_seconds, idempotency_key=idempotency_key,
+                transfer="cloned")
+        finally:
+            os.close(source_fd)
+            if staged is not None:
+                staged.discard()
+            else:
+                staged_path.unlink(missing_ok=True)
+            if uploads_fd >= 0:
+                os.close(uploads_fd)
+            if staging_fd >= 0:
+                os.close(staging_fd)
+
+    @staticmethod
+    def _media_clone_identity(identity):
+        """The Agent-observed ``(dev, ino, size, mtime_ns)`` tuple, validated."""
+        fields = ("dev", "ino", "size", "mtime_ns")
+        if not isinstance(identity, Mapping) or set(identity) != set(fields):
+            raise ValidationError("clone identity must carry exactly dev, ino, size and mtime_ns")
+        values = []
+        for name in fields:
+            value = identity[name]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValidationError(f"clone identity {name} must be a non-negative integer")
+            values.append(value)
+        return tuple(values)
+
+    @staticmethod
+    def _open_clone_source(path):
+        """Open the named source once, without following a final symlink."""
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(path, flags)
+        except (OSError, ValueError) as exc:
+            # A JSON path can carry an embedded NUL (ValueError) or an unpaired
+            # surrogate (UnicodeEncodeError, a ValueError subclass); both are
+            # caller input and must refuse typed, never escape as a 500.
+            detail = getattr(exc, "strerror", None) or str(exc)
+            raise SourceUnreadableError(f"clone source is unreadable: {detail}") from exc
+        return fd
 
     def get_media_import(self, project, operation_id):
         """Recover a completed import or its durable pre-settlement ingest."""
@@ -6441,10 +6943,11 @@ class RuntimeService:
         return {"version": 1, "revision": revision, "packs": packs}
 
     def _project_pack_elements(self, project_id):
-        """The project's admitted elements that name compiled bytes, plus the admissions that do not, re-read now.
+        """The project's admitted elements that name servable compiled bytes, plus the rest, re-read now.
 
-        Returns (entries, legacy). `legacy` lists `{packId, kind, id}` for each admission recorded before
-        compiled bytes existed: it cannot be served, and the editor tells the user to re-admit it.
+        Returns (entries, legacy). `legacy` lists `{packId, kind, id}` for each admission the Runtime
+        cannot serve: one recorded before compiled bytes existed, or a compiled admission whose
+        portable snapshot was dropped. The editor tells the user to re-admit it.
 
         The project-pack Documents are the only authority. Copy the admitted
         metadata under the store mutex, without reading any snapshot bytes.
@@ -6479,7 +6982,7 @@ class RuntimeService:
                 if counts[ref] != 1:
                     continue
                 compiled = admission.get("compiled")
-                if compiled is None:
+                if compiled is None or "snapshot_object" not in admission:
                     legacy.append({"packId": owner, "kind": admission["kind"], "id": admission["id"]})
                     continue
                 entries.append({"packId": owner, "descriptor": admission["descriptor"],
@@ -9778,7 +10281,7 @@ class RuntimeService:
                 allowed = {
                     "name", "filename", "output_port", "selector", "group_key", "variant_key", "generation_id",
                     "kind", "digest", "media_type", "size", "data_base64", "ordinal", "role",
-                    "is_primary", "duration_seconds", "durability", "producer", "provenance",
+                    "is_primary", "duration_seconds", "durability", "retention_seconds", "producer", "provenance",
                     "regeneration", "coverage",
                 }
                 unknown = sorted(set(output) - allowed)
@@ -9923,6 +10426,20 @@ class RuntimeService:
                     raise ValidationError("output durability is invalid")
                 if durability == "temporary" and is_primary is True:
                     raise ValidationError("primary outputs must be durable")
+                retention_seconds = output.get("retention_seconds")
+                if retention_seconds is not None:
+                    if (
+                        isinstance(retention_seconds, bool)
+                        or not isinstance(retention_seconds, int)
+                        or retention_seconds <= 0
+                        or retention_seconds > MAX_OUTPUT_RETENTION_SECONDS
+                    ):
+                        raise ValidationError(
+                            f"output retention_seconds must be a positive integer no greater than {MAX_OUTPUT_RETENTION_SECONDS}",
+                            details={"field": "retention_seconds", "maximum": MAX_OUTPUT_RETENTION_SECONDS},
+                        )
+                    if durability != "temporary":
+                        raise ValidationError("only temporary outputs can carry retention_seconds", details={"field": "retention_seconds"})
                 producer = output.get("producer", {})
                 provenance = output.get("provenance", {})
                 if not isinstance(producer, dict) or not isinstance(provenance, dict):
@@ -9999,6 +10516,8 @@ class RuntimeService:
                     )] = duration_seconds
                 if durability != "durable":
                     normalized["durability"] = durability
+                if retention_seconds is not None:
+                    normalized["retention_seconds"] = retention_seconds
                 if producer:
                     normalized["producer"] = producer
                 if provenance:
@@ -10410,7 +10929,7 @@ class RuntimeService:
         if not allow_expired and row["lease_expires_at"]:
             try:
                 if datetime.fromisoformat(row["lease_expires_at"]) <= datetime.now(timezone.utc):
-                    raise LeaseError("attempt lease has expired")
+                    raise LeaseError("attempt lease has expired", details={"lease_expires_at": row["lease_expires_at"]})
             except ValueError as exc:
                 raise LeaseError("attempt lease deadline is invalid") from exc
     @_verified_mutation
@@ -10780,7 +11299,9 @@ class RuntimeService:
                     self.store._append_event(task["run_id"], row["task_id"], "task.progress", progress)
                 result = {"attempt_id": attempt_id, "task_id": row["task_id"], "lease_id": row["lease_id"], "fence": row["fence"], "lease_expires_at": expires, "runtime_epoch": self.store._current_runtime_epoch()}
                 recorded = self._command_record("attempt.heartbeat", attempt_id, idempotency_key, request_hash, result, project_id=project_id or "unscoped")
-            self.store.heartbeat_task(row["task_id"], row["lease_id"], fence=row["fence"], lease_seconds=body.get("lease_seconds", runtime_store.LEASE_SECONDS), record=record)
+            # The Runtime declares the lease once; a client-supplied
+            # lease_seconds value has no effect on the renewal length.
+            self.store.heartbeat_task(row["task_id"], row["lease_id"], fence=row["fence"], lease_seconds=runtime_store.LEASE_SECONDS, record=record)
             return recorded
 
     @_verified_mutation
@@ -10869,12 +11390,10 @@ class RuntimeService:
             if after > 2**63 - 1:
                 raise InvalidRequestError("cursor is invalid")
         polling = decoded is not None and decoded.get("numeric") is True
+        # Event ids are integers, so the numeric id > ? filter also applies to
+        # old string cursors; text order would drop ids across digit boundaries.
         where = " WHERE id > ?" + (" AND (task_id = ? OR run_id = ?)" if aggregate_id else "")
         args = (after, *filter_args)
-        if decoded is not None and not polling:
-            # Old cursors used string keys; preserve their historical page bytes.
-            where += " AND CAST(id AS TEXT) > ?"
-            args += (key[0],)
         rows = self.store.conn.execute(
             "SELECT * FROM events" + where + " ORDER BY id LIMIT ?",
             (*args, limit + 1),

@@ -31,7 +31,7 @@ _FINGERPRINTS = {
     "H31": "30234262d5ccc9f13cfb086234e9f33b6e97670825ddfbda826863802ccc84c0",
     "M32": "2fbfee0b6c85f60eca2412192b8d518c9e178c457af39649c86881e1904d0f7b",
     "TL32": "1bda1a5cd7f3051a23ed84d5ad5ac97edcd9385cf34fa4dbeb6baea84b21220d",
-    "U33": "6ed4d1f145aa5fd8d9691b8b7d072f4e176ad857d4dda586f72b4a64c0e09ff3",
+    "U33": "44b8048f8eb4e71707aa64bafc4f01d28636737bfa672369b1f35dfb69081a7d",
 }
 _TOKEN = re.compile(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|<>|!=|<=|>=|[^\s]")
 

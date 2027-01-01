@@ -204,6 +204,12 @@ HTTP boundary, project CRUD, managed object ingest and authenticated byte
 reads (`ETag`/`Range`), deterministic worker claim/settlement, restart
 reconnect, hash verification, path safety, and sole-owner refusal.
 
+Startup verifies the realm before it publishes readiness. Set
+`ASTRID_RUNTIME_STARTUP_DIAGNOSTICS=1` to get one `runtime.startup.timing`
+receipt with named stage durations in the Runtime log, and see
+[cold-start cost measurement](docs/cold-start-measurement.md) for the
+hosted-runner harness that reproduces and attributes that cost.
+
 The HTTP binding in this slice is the canonical Stage 1 runtime transport
 boundary used by the daemon and product integrations. OpenAPI and generated
 product bindings consume this same protocol contract in the

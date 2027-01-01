@@ -42,7 +42,9 @@ from runtime_protocol.util import canonical_json
 from runtime_protocol.v33_manifest import canonical_manifest
 from test_runtime_upgrade import _canonical_fixture, _legacy_realm
 
-U33_FINGERPRINT = "6ed4d1f145aa5fd8d9691b8b7d072f4e176ad857d4dda586f72b4a64c0e09ff3"
+# The pinned v33 fingerprint of the merged schema: U33 with the owner relation, with the verified
+# additive index layer ignored, so installing or removing that layer never moves this value.
+U33_FINGERPRINT = "44b8048f8eb4e71707aa64bafc4f01d28636737bfa672369b1f35dfb69081a7d"
 REVISION_COUNT = 32
 PAYLOAD_PADDING_BYTES = 64 * 1024
 # Every revision shares one timestamp: the secondary id key must carry the page.

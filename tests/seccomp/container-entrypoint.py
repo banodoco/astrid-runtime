@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import pwd
 import shutil
 import subprocess
 import sys
@@ -22,7 +21,18 @@ def chown_tree(root: Path, uid: int, gid: int) -> None:
         os.chown(path, uid, gid, follow_symlinks=False)
 
 
+def _pytest_source_options(checkout: str | None) -> list[str]:
+    # Set pytest's path before collection on every worker, not just when a
+    # native timeline fixture first inserts the checkout into sys.path.
+    # Keep the wheel installed and do not export PYTHONPATH to child processes.
+    if checkout:
+        return ["-o", f'pythonpath=tests packages/python "{Path(checkout).as_posix()}"']
+    return []
+
+
 def main() -> int:
+    import pwd
+
     if os.geteuid() != 0:
         raise SystemExit("sandbox container entrypoint must start as root")
 
@@ -71,6 +81,7 @@ def main() -> int:
     command = [
         str(python), "-m", "pytest", "-q", "-n", "2", "--process-control=sandbox",
         "-m", "not integration and not darwin_native and not live and not needs_real_pidfd",
+        *_pytest_source_options(env.get("ASTRID_CHECKOUT")),
         *sys.argv[1:],
     ]
     env["PATH"] = f"{workspace / 'packages/typescript/node_modules/.bin'}{os.pathsep}{env.get('PATH', '')}"
