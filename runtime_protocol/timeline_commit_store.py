@@ -2085,6 +2085,9 @@ class TimelineCommitStore:
                     execution = {"capture": sequential["retained_capture"], "prepared": prepared}
         elif any("physical_ref" in binding for record in commands for binding in record["bindings"]):
             reject("invalid_records", "physical bindings require authoritative steps", status=422)
+        for record in commands:
+            if any(write["cause"] >= len(commands) for write in record["derived_writes"]):
+                reject("invalid_records", status=422)
         undo_seqs = [self.history_entry(request["project_id"], request["timeline_id"], publication_id)["receipt"]["project_seq"][0]
                      for publication_id in records["undo_of"]]
         if undo_seqs != sorted(set(undo_seqs)):

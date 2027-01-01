@@ -342,6 +342,29 @@ def test_recorder_digest_preserves_main_event_ids_and_stream_sequence(realm):
     assert commits.integrity_errors() == []
 
 
+@pytest.mark.parametrize("cause", [1, 5])
+def test_derived_write_cause_must_name_an_accepted_command(realm, cause):
+    """A derived write may only point at a command this acceptance executed.
+
+    The bound is not schema-checked: a live ABI-1 acceptance must refuse an
+    out-of-range ``cause`` itself, or the row is stored and every later reader
+    that resolves the write fails on undo instead of at commit time.
+    """
+    service, commits, project, head, _ = realm
+    ctx = context(service, project, head, "derived-cause")
+    value = prepared(commits, ctx)
+    value["records"]["commands"][0]["derived_writes"] = [
+        {"ref": "parent/clip:clip", "path": ["compiled_start"], "before": {"state": "absent"},
+         "after": {"state": "present", "value": 2}, "cause": cause}]
+    before = counts(service)
+    with pytest.raises(CommitRejected) as error:
+        accept(commits, ctx, value)
+    assert error.value.failure["http_status"] == 422
+    assert error.value.failure["details"]["reason"] == "invalid_records"
+    assert counts(service) == before
+    assert commits.head(project, "main") == head
+
+
 def test_changed_payload_and_publication_only_cas_refuse_without_writes(realm):
     service, commits, project, head, _ = realm
     ctx = context(service, project, head)
