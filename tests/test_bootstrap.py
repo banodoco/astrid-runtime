@@ -355,7 +355,7 @@ class BootstrapTests(unittest.TestCase):
                     bad_marker["data_root"] = str(self.paths.app_support)
                 selection_path.write_text(json.dumps(bad_selection))
                 marker_path.write_text(json.dumps(bad_marker))
-                with self.subTest(field=field), self.assertRaises(BootstrapError):
+                with self.assertRaises(BootstrapError):
                     bootstrap_module._pinokio_stop_binding(self.paths, {"realm_id": "configured-realm", "data_root": str(root)})
 
     def test_pinokio_completed_stop_rejects_missing_evidence_and_reused_pid(self):
@@ -1042,17 +1042,15 @@ class BootstrapTests(unittest.TestCase):
         )
         for path in ("up", "connect"):
             for name, observed in cases:
-                with self.subTest(path=path, field=name):
-                    self._assert_identity_refusal_preserves_state(
-                        case_name=f"{path}-{name}", path=path, source_profile=PROFILE,
-                        expected_identity=expected, observed_identity=observed,
-                    )
-            with self.subTest(path=path, field="owner-binding"):
                 self._assert_identity_refusal_preserves_state(
-                    case_name=f"{path}-owner-binding", path=path, source_profile=PROFILE,
-                    expected_identity=expected, observed_identity=expected,
-                    bad_instance_id="different-owner",
+                    case_name=f"{path}-{name}", path=path, source_profile=PROFILE,
+                    expected_identity=expected, observed_identity=observed,
                 )
+            self._assert_identity_refusal_preserves_state(
+                case_name=f"{path}-owner-binding", path=path, source_profile=PROFILE,
+                expected_identity=expected, observed_identity=expected,
+                bad_instance_id="different-owner",
+            )
 
     def test_start_and_reconnect_validate_identity_once_after_successful_health(self):
         self._configure()
@@ -1062,12 +1060,11 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(self.boundary.identity_observations, ["health", "identity"])
             self.assertEqual(validate.call_count, 1)
             for caller in (bootstrap, connect):
-                with self.subTest(caller=caller.__name__):
-                    validate.reset_mock()
-                    self.boundary.identity_observations.clear()
-                    caller(self.paths, self.boundary, self.config)
-                    self.assertEqual(self.boundary.identity_observations, ["health", "identity"])
-                    self.assertEqual(validate.call_count, 1)
+                validate.reset_mock()
+                self.boundary.identity_observations.clear()
+                caller(self.paths, self.boundary, self.config)
+                self.assertEqual(self.boundary.identity_observations, ["health", "identity"])
+                self.assertEqual(validate.call_count, 1)
 
     def test_unhealthy_owner_refuses_before_identity_read_or_writes(self):
         self._configure()
@@ -1082,18 +1079,17 @@ class BootstrapTests(unittest.TestCase):
         self.boundary.healthy = False
         self.boundary.live_identity = None  # Health refusal has precedence over identity refusal.
         for caller in (bootstrap, connect):
-            with self.subTest(caller=caller.__name__):
-                self.boundary.identity_observations.clear()
-                with patch.object(bootstrap_module, "validate_live_owner_identity") as validate:
-                    with self.assertRaisesRegex(BootstrapError, "unhealthy") as caught:
-                        caller(self.paths, self.boundary, self.config)
-                    validate.assert_not_called()
-                self.assertIsNone(caught.exception.details)
-                self.assertEqual(self.boundary.identity_observations, ["health"])
-                self.assertEqual(before, {file: file.read_bytes() for file in files})
-                self.assertEqual(counts, (len(self.boundary.starts), len(self.boundary.connects),
-                                         len(self.boundary.provisions), len(self.boundary.handshakes),
-                                         self.boundary.restart_calls))
+            self.boundary.identity_observations.clear()
+            with patch.object(bootstrap_module, "validate_live_owner_identity") as validate:
+                with self.assertRaisesRegex(BootstrapError, "unhealthy") as caught:
+                    caller(self.paths, self.boundary, self.config)
+                validate.assert_not_called()
+            self.assertIsNone(caught.exception.details)
+            self.assertEqual(self.boundary.identity_observations, ["health"])
+            self.assertEqual(before, {file: file.read_bytes() for file in files})
+            self.assertEqual(counts, (len(self.boundary.starts), len(self.boundary.connects),
+                                     len(self.boundary.provisions), len(self.boundary.handshakes),
+                                     self.boundary.restart_calls))
 
     def _source_identity_manifest_fixture(self):
         import hashlib
@@ -1125,16 +1121,15 @@ class BootstrapTests(unittest.TestCase):
             )
             for path in ("up", "connect"):
                 for index, observed in enumerate(drifted):
-                    with self.subTest(path=path, drift=index):
-                        self.paths = RuntimePaths.sandbox(Path(self.temp.name) / f"drift-{path}-{index}")
-                        self.boundary = FakeBoundary()
-                        self.boundary.live_identity = dict(expected)
-                        self.boundary.live_manifest = manifest
-                        self.config = BootstrapConfig(source_profile=source_profile)
-                        self._configure()
-                        bootstrap(self.paths, self.boundary, self.config)
-                        self.boundary.live_identity = observed
-                        {"up": bootstrap, "connect": connect}[path](self.paths, self.boundary, self.config)
+                    self.paths = RuntimePaths.sandbox(Path(self.temp.name) / f"drift-{path}-{index}")
+                    self.boundary = FakeBoundary()
+                    self.boundary.live_identity = dict(expected)
+                    self.boundary.live_manifest = manifest
+                    self.config = BootstrapConfig(source_profile=source_profile)
+                    self._configure()
+                    bootstrap(self.paths, self.boundary, self.config)
+                    self.boundary.live_identity = observed
+                    {"up": bootstrap, "connect": connect}[path](self.paths, self.boundary, self.config)
 
     def test_source_identity_fields_are_compared_for_up_and_connect(self):
         # Preserve the baseline test ID for the refusal half of the source identity
@@ -1149,13 +1144,12 @@ class BootstrapTests(unittest.TestCase):
             )
             for path in ("up", "connect"):
                 for name, observed_manifest in cases:
-                    with self.subTest(path=path, manifest=name):
-                        self._assert_identity_refusal_preserves_state(
-                            case_name=f"source-{path}-{name}", path=path,
-                            source_profile=source_profile, expected_identity=expected,
-                            observed_identity=expected, live_manifest=manifest,
-                            observed_manifest=observed_manifest,
-                        )
+                    self._assert_identity_refusal_preserves_state(
+                        case_name=f"source-{path}-{name}", path=path,
+                        source_profile=source_profile, expected_identity=expected,
+                        observed_identity=expected, live_manifest=manifest,
+                        observed_manifest=observed_manifest,
+                    )
 
     def test_first_launch_writes_catalog_discovery_without_synthesizing_activation(self):
         self._configure()
@@ -1435,110 +1429,108 @@ class BootstrapTests(unittest.TestCase):
             "foreign_realm", "selection_link", "journal_link", "backup_catalog_link",
             "realm_root_link",
         )):
-            with self.subTest(mutation=mutation):
-                fixture = self._restore_selection_fixture(
-                    realm_id=f"restore-realm-{index}",
-                    missing_catalog=mutation not in {"live_catalog", "bad_live_catalog", "live_catalog_link"},
-                )
-                selection = fixture["selection"]
-                if mutation == "journal":
-                    fixture["journal_path"].write_text("{")
-                elif mutation == "selection":
-                    fixture["selection_path"].write_text("not-json")
-                elif mutation == "wrong_data_root":
-                    value = json.loads(fixture["selection_path"].read_text())
-                    value["data_root"] = str(Path(self.temp.name) / "other-data")
-                    fixture["selection_path"].write_text(json.dumps(value))
-                elif mutation == "wrong_realm_root":
-                    value = json.loads(fixture["selection_path"].read_text())
-                    value["realm_root"] = str(fixture["realm_root"].parent)
-                    fixture["selection_path"].write_text(json.dumps(value))
-                elif mutation == "retained_catalog":
-                    value = json.loads(fixture["backup_catalog"].read_text())
-                    value["selected_realm_id"] = "foreign-realm"
-                    fixture["backup_catalog"].write_text(json.dumps(value))
-                elif mutation == "live_catalog":
-                    value = json.loads(self.paths.catalog_path.read_text())
-                    value["selected_realm_id"] = "foreign-realm"
-                    self.paths.catalog_path.write_text(json.dumps(value))
-                elif mutation == "bad_backup_catalog":
-                    fixture["backup_catalog"].write_text("not-json")
-                elif mutation == "bad_live_catalog":
-                    self.paths.catalog_path.write_text("not-json")
-                elif mutation == "live_catalog_link":
-                    self.paths.catalog_path.unlink()
-                    self.paths.catalog_path.symlink_to(fixture["backup_catalog"])
-                elif mutation == "missing_realm":
-                    import shutil
-                    shutil.rmtree(fixture["realm_root"])
-                elif mutation == "foreign_realm":
-                    value = json.loads(fixture["selection_path"].read_text())
-                    value["realm_id"] = "foreign-realm"
-                    fixture["selection_path"].write_text(json.dumps(value))
-                    value = json.loads(fixture["journal_path"].read_text())
-                    value["realm"]["realm_id"] = "foreign-realm"
-                    fixture["journal_path"].write_text(json.dumps(value))
-                    value = json.loads(fixture["backup_catalog"].read_text())
-                    value["selected_realm_id"] = "foreign-realm"
-                    value["realms"][0]["realm_id"] = "foreign-realm"
-                    fixture["backup_catalog"].write_text(json.dumps(value))
-                elif mutation == "selection_link":
-                    fixture["selection_path"].unlink()
-                    fixture["selection_path"].symlink_to(fixture["journal_path"])
-                elif mutation == "journal_link":
-                    fixture["journal_path"].unlink()
-                    fixture["journal_path"].symlink_to(fixture["backup_catalog"])
-                elif mutation == "backup_catalog_link":
-                    fixture["backup_catalog"].unlink()
-                    fixture["backup_catalog"].symlink_to(fixture["journal_path"])
-                elif mutation == "realm_root_link":
-                    link = Path(self.temp.name) / "realm-root-link"
-                    link.symlink_to(fixture["realm_root"], target_is_directory=True)
-                    value = json.loads(fixture["selection_path"].read_text())
-                    value["realm_root"] = str(link)
-                    fixture["selection_path"].write_text(json.dumps(value))
+            fixture = self._restore_selection_fixture(
+                realm_id=f"restore-realm-{index}",
+                missing_catalog=mutation not in {"live_catalog", "bad_live_catalog", "live_catalog_link"},
+            )
+            selection = fixture["selection"]
+            if mutation == "journal":
+                fixture["journal_path"].write_text("{")
+            elif mutation == "selection":
+                fixture["selection_path"].write_text("not-json")
+            elif mutation == "wrong_data_root":
+                value = json.loads(fixture["selection_path"].read_text())
+                value["data_root"] = str(Path(self.temp.name) / "other-data")
+                fixture["selection_path"].write_text(json.dumps(value))
+            elif mutation == "wrong_realm_root":
+                value = json.loads(fixture["selection_path"].read_text())
+                value["realm_root"] = str(fixture["realm_root"].parent)
+                fixture["selection_path"].write_text(json.dumps(value))
+            elif mutation == "retained_catalog":
+                value = json.loads(fixture["backup_catalog"].read_text())
+                value["selected_realm_id"] = "foreign-realm"
+                fixture["backup_catalog"].write_text(json.dumps(value))
+            elif mutation == "live_catalog":
+                value = json.loads(self.paths.catalog_path.read_text())
+                value["selected_realm_id"] = "foreign-realm"
+                self.paths.catalog_path.write_text(json.dumps(value))
+            elif mutation == "bad_backup_catalog":
+                fixture["backup_catalog"].write_text("not-json")
+            elif mutation == "bad_live_catalog":
+                self.paths.catalog_path.write_text("not-json")
+            elif mutation == "live_catalog_link":
+                self.paths.catalog_path.unlink()
+                self.paths.catalog_path.symlink_to(fixture["backup_catalog"])
+            elif mutation == "missing_realm":
+                import shutil
+                shutil.rmtree(fixture["realm_root"])
+            elif mutation == "foreign_realm":
+                value = json.loads(fixture["selection_path"].read_text())
+                value["realm_id"] = "foreign-realm"
+                fixture["selection_path"].write_text(json.dumps(value))
+                value = json.loads(fixture["journal_path"].read_text())
+                value["realm"]["realm_id"] = "foreign-realm"
+                fixture["journal_path"].write_text(json.dumps(value))
+                value = json.loads(fixture["backup_catalog"].read_text())
+                value["selected_realm_id"] = "foreign-realm"
+                value["realms"][0]["realm_id"] = "foreign-realm"
+                fixture["backup_catalog"].write_text(json.dumps(value))
+            elif mutation == "selection_link":
+                fixture["selection_path"].unlink()
+                fixture["selection_path"].symlink_to(fixture["journal_path"])
+            elif mutation == "journal_link":
+                fixture["journal_path"].unlink()
+                fixture["journal_path"].symlink_to(fixture["backup_catalog"])
+            elif mutation == "backup_catalog_link":
+                fixture["backup_catalog"].unlink()
+                fixture["backup_catalog"].symlink_to(fixture["journal_path"])
+            elif mutation == "realm_root_link":
+                link = Path(self.temp.name) / "realm-root-link"
+                link.symlink_to(fixture["realm_root"], target_is_directory=True)
+                value = json.loads(fixture["selection_path"].read_text())
+                value["realm_root"] = str(link)
+                fixture["selection_path"].write_text(json.dumps(value))
 
-                watched = (fixture["journal_path"], fixture["selection_path"],
-                           fixture["backup_catalog"], self.paths.catalog_path)
-                before = {path: path.read_bytes() for path in watched
-                          if path.exists() and not path.is_symlink()}
-                manager_calls = []
-                if mutation == "missing_realm":
-                    result = down(self.paths, self.boundary, restore_selection=selection,
-                                  stop_manager=lambda: manager_calls.append(True))
-                    self.assertEqual(manager_calls, [True])
-                    self.assertTrue(result["catalog_restored"])
-                    self.assertTrue(self.paths.catalog_path.is_file())
-                    self.assertEqual(before[fixture["journal_path"]],
-                                     fixture["journal_path"].read_bytes())
-                    self.assertEqual(before[fixture["selection_path"]],
-                                     fixture["selection_path"].read_bytes())
-                    continue
-                with self.assertRaises(BootstrapError):
-                    down(self.paths, self.boundary, restore_selection=selection,
-                         stop_manager=lambda: manager_calls.append(True))
-                self.assertEqual(manager_calls, [])
-                self.assertEqual(before, {path: path.read_bytes() for path in watched
-                                          if path.exists() and not path.is_symlink()})
-                if self.paths.catalog_path.is_symlink():
-                    self.paths.catalog_path.unlink()
+            watched = (fixture["journal_path"], fixture["selection_path"],
+                       fixture["backup_catalog"], self.paths.catalog_path)
+            before = {path: path.read_bytes() for path in watched
+                      if path.exists() and not path.is_symlink()}
+            manager_calls = []
+            if mutation == "missing_realm":
+                result = down(self.paths, self.boundary, restore_selection=selection,
+                              stop_manager=lambda: manager_calls.append(True))
+                self.assertEqual(manager_calls, [True])
+                self.assertTrue(result["catalog_restored"])
+                self.assertTrue(self.paths.catalog_path.is_file())
+                self.assertEqual(before[fixture["journal_path"]],
+                                 fixture["journal_path"].read_bytes())
+                self.assertEqual(before[fixture["selection_path"]],
+                                 fixture["selection_path"].read_bytes())
+                continue
+            with self.assertRaises(BootstrapError):
+                down(self.paths, self.boundary, restore_selection=selection,
+                     stop_manager=lambda: manager_calls.append(True))
+            self.assertEqual(manager_calls, [])
+            self.assertEqual(before, {path: path.read_bytes() for path in watched
+                                      if path.exists() and not path.is_symlink()})
+            if self.paths.catalog_path.is_symlink():
+                self.paths.catalog_path.unlink()
 
     def test_restore_selection_refuses_any_publication_and_fence_race(self):
         for index, publication in enumerate(("discovery", "instance_lock")):
-            with self.subTest(publication=publication):
-                fixture = self._restore_selection_fixture(realm_id=f"restore-pub-{index}")
-                path = getattr(self.paths, "discovery_path" if publication == "discovery"
-                               else "instance_lock_path")
-                path.write_text(json.dumps({"pid": 99999999, "runtime_instance_id": "unknown"}))
-                before = (fixture["journal_path"].read_bytes(), fixture["backup_catalog"].read_bytes())
-                manager_calls = []
-                with self.assertRaisesRegex(BootstrapError, "publications are present"):
-                    down(self.paths, self.boundary, restore_selection=fixture["selection"],
-                         stop_manager=lambda: manager_calls.append(True))
-                self.assertEqual(manager_calls, [])
-                self.assertFalse(self.paths.catalog_path.exists())
-                self.assertEqual(before, (fixture["journal_path"].read_bytes(),
-                                          fixture["backup_catalog"].read_bytes()))
+            fixture = self._restore_selection_fixture(realm_id=f"restore-pub-{index}")
+            path = getattr(self.paths, "discovery_path" if publication == "discovery"
+                           else "instance_lock_path")
+            path.write_text(json.dumps({"pid": 99999999, "runtime_instance_id": "unknown"}))
+            before = (fixture["journal_path"].read_bytes(), fixture["backup_catalog"].read_bytes())
+            manager_calls = []
+            with self.assertRaisesRegex(BootstrapError, "publications are present"):
+                down(self.paths, self.boundary, restore_selection=fixture["selection"],
+                     stop_manager=lambda: manager_calls.append(True))
+            self.assertEqual(manager_calls, [])
+            self.assertFalse(self.paths.catalog_path.exists())
+            self.assertEqual(before, (fixture["journal_path"].read_bytes(),
+                                      fixture["backup_catalog"].read_bytes()))
 
         fixture = self._restore_selection_fixture(realm_id="restore-fence-race")
         manager_calls = []
@@ -1793,36 +1785,35 @@ class BootstrapTests(unittest.TestCase):
         manager_calls = []
         starts = len(self.boundary.starts)
         for case, marker in (("missing", None), *malformed.items()):
-            with self.subTest(case=case):
-                if marker is None:
-                    self.paths.instance_lock_path.unlink()
-                else:
-                    self.paths.instance_lock_path.write_text(json.dumps(marker))
-                watched = (
-                    self.paths.catalog_path,
-                    self.paths.discovery_path,
-                    self.paths.instance_lock_path,
-                    self.paths.credentials_dir / "astrid.json",
-                    realm_root / "realm.sqlite3",
-                )
-                before = {path: path.read_bytes() for path in watched if path.exists()}
-                for command in (
-                    lambda: down(
-                        self.paths, self.boundary,
-                        stop_manager=lambda: manager_calls.append("down manager"),
-                    ),
-                    lambda: restart(self.paths, self.boundary, self.config),
-                ):
-                    with self.assertRaisesRegex(BootstrapError, "owner lock"):
-                        command()
-                self.assertEqual(manager_calls, [])
-                self.assertEqual(self.boundary.restart_calls, 0)
-                self.assertEqual(len(self.boundary.starts), starts)
-                self.assertEqual(before, {path: path.read_bytes() for path in watched if path.exists()})
-                # Restore the starting publication so each subcase begins
-                # with the same valid owner identity.
-                self.paths.discovery_path.write_text(json.dumps(discovery))
-                self.paths.instance_lock_path.write_text(json.dumps(valid_marker))
+            if marker is None:
+                self.paths.instance_lock_path.unlink()
+            else:
+                self.paths.instance_lock_path.write_text(json.dumps(marker))
+            watched = (
+                self.paths.catalog_path,
+                self.paths.discovery_path,
+                self.paths.instance_lock_path,
+                self.paths.credentials_dir / "astrid.json",
+                realm_root / "realm.sqlite3",
+            )
+            before = {path: path.read_bytes() for path in watched if path.exists()}
+            for command in (
+                lambda: down(
+                    self.paths, self.boundary,
+                    stop_manager=lambda: manager_calls.append("down manager"),
+                ),
+                lambda: restart(self.paths, self.boundary, self.config),
+            ):
+                with self.assertRaisesRegex(BootstrapError, "owner lock"):
+                    command()
+            self.assertEqual(manager_calls, [])
+            self.assertEqual(self.boundary.restart_calls, 0)
+            self.assertEqual(len(self.boundary.starts), starts)
+            self.assertEqual(before, {path: path.read_bytes() for path in watched if path.exists()})
+            # Restore the starting publication so each subcase begins
+            # with the same valid owner identity.
+            self.paths.discovery_path.write_text(json.dumps(discovery))
+            self.paths.instance_lock_path.write_text(json.dumps(valid_marker))
 
     def test_down_holds_bootstrap_mutex_through_stop_owner(self):
         self._configure()
@@ -2457,25 +2448,24 @@ class BootstrapTests(unittest.TestCase):
             self.assertTrue(Path(str(database) + "-shm").exists())
             committed_before = tuple(owner_connection.iterdump())
             for force_collection in (False, True):
-                with self.subTest(force_collection=force_collection):
-                    def observe(root, **kwargs):
-                        if force_collection:
-                            gc.collect()
-                        return inspect_interruption_state(root, **kwargs)
+                def observe(root, **kwargs):
+                    if force_collection:
+                        gc.collect()
+                    return inspect_interruption_state(root, **kwargs)
 
-                    with patch("astrid_runtime.bootstrap.inspect_interruption_state", side_effect=observe):
-                        with self.assertRaisesRegex(BootstrapError, "Astrid is busy") as caught:
-                            down(self.paths, self.boundary)
-                    self.assertEqual(caught.exception.details["task_count"], 1)
-                    self.assertEqual(stop_calls, self.boundary.restart_calls)
-                    self.assertFalse(self.paths.bootstrap_lock_path.exists())
-                    # WAL/SHM bookkeeping is allowed; realm data and owner
-                    # publications must remain unchanged on refusal.
-                    self.assertEqual(committed_before, tuple(owner_connection.iterdump()))
-                    after = {path: path.read_bytes() for path in watched if path.exists()}
-                    self.assertEqual(before.keys(), after.keys())
-                    for path, contents in before.items():
-                        self.assertEqual(contents, after[path], str(path))
+                with patch("astrid_runtime.bootstrap.inspect_interruption_state", side_effect=observe):
+                    with self.assertRaisesRegex(BootstrapError, "Astrid is busy") as caught:
+                        down(self.paths, self.boundary)
+                self.assertEqual(caught.exception.details["task_count"], 1)
+                self.assertEqual(stop_calls, self.boundary.restart_calls)
+                self.assertFalse(self.paths.bootstrap_lock_path.exists())
+                # WAL/SHM bookkeeping is allowed; realm data and owner
+                # publications must remain unchanged on refusal.
+                self.assertEqual(committed_before, tuple(owner_connection.iterdump()))
+                after = {path: path.read_bytes() for path in watched if path.exists()}
+                self.assertEqual(before.keys(), after.keys())
+                for path, contents in before.items():
+                    self.assertEqual(contents, after[path], str(path))
 
     def test_installer_final_fence_catches_work_after_read_only_preflight(self):
         root = self._configure()
@@ -3119,18 +3109,17 @@ class StaleOwnerTests(unittest.TestCase):
 
     def test_unknown_or_matching_owner_is_preserved(self):
         for observation in ("unknown", "same"):
-            with self.subTest(observation=observation):
-                if self.paths.catalog_path.exists():
-                    self.tearDown()
-                    self.setUp()
-                self._occupied_pid(observation=observation)
-                before = {p: p.read_bytes() for p in (self.paths.discovery_path, self.paths.instance_lock_path)}
-                with self.assertRaises(DuplicateOwnerError):
-                    bootstrap(self.paths, self.boundary, self.config)
-                with self.assertRaises(BootstrapError):
-                    down(self.paths, self.boundary)
-                self.assertEqual({p: p.read_bytes() for p in before}, before)
-                self.assertEqual(self.boundary.restart_calls, 0)
+            if self.paths.catalog_path.exists():
+                self.tearDown()
+                self.setUp()
+            self._occupied_pid(observation=observation)
+            before = {p: p.read_bytes() for p in (self.paths.discovery_path, self.paths.instance_lock_path)}
+            with self.assertRaises(DuplicateOwnerError):
+                bootstrap(self.paths, self.boundary, self.config)
+            with self.assertRaises(BootstrapError):
+                down(self.paths, self.boundary)
+            self.assertEqual({p: p.read_bytes() for p in before}, before)
+            self.assertEqual(self.boundary.restart_calls, 0)
 
     def test_live_lock_protects_owner_despite_stale_discovery(self):
         self._occupied_pid()
