@@ -54,6 +54,24 @@ def _capture(context, port, prepared):
     }
 
 
+def _pin_required_proof(monkeypatch):
+    """Drive the Runtime's own retention gate instead of re-deriving it.
+
+    ``sequential_proof_required`` names a physical input that lies outside the
+    evaluated source image, and no accepted batch can be built that way:
+    ``validate_bindings`` authenticates every input binding against exactly
+    ``images(source)`` (the retained capture's landing projection must equal
+    that same image), so a genuinely predicate-true batch is refused with
+    ``sequential_proof_unavailable`` when it carries no capture and at binding
+    authentication when it carries one.  These fixtures pin the gate itself,
+    as ``tests/test_timeline_commit_preview.py`` already does, so the retained
+    proof row and its replay revalidation stay covered.
+    """
+    from runtime_protocol import timeline_commit_auth
+
+    monkeypatch.setattr(timeline_commit_auth, "sequential_proof_required", lambda *_, **__: True)
+
+
 def _provider_with_capture(service, mutate=None):
     def execute(context, port):
         prepared = auth.candidate(context, port)
@@ -66,15 +84,23 @@ def _provider_with_capture(service, mutate=None):
     service.test_provider.action = execute
 
 
-def test_private_sequential_carrier_accepts_authenticated_candidate(service):
+def test_private_sequential_carrier_accepts_authenticated_candidate(service, monkeypatch):
+    _pin_required_proof(monkeypatch)
     _provider_with_capture(service)
-    result = auth.commit(service, auth.body(service), key="sequential-private-positive")
+    submitted = auth.body(service)
+    result = auth.commit(service, submitted, key="sequential-private-positive")
     assert result["data"]["status"] == "accepted"
+    retained = json.loads(service.store.conn.execute(
+        "SELECT metadata_json FROM timeline_commit_history WHERE publication_id=?",
+        (result["receipt"]["receipt_id"],),
+    ).fetchone()[0])["_sequential_execution"]
+    assert retained["capture"]["context"]["request"] == submitted
 
 
-def test_private_sequential_history_survives_restart_and_exact_retry(service):
+def test_private_sequential_history_survives_restart_and_exact_retry(service, monkeypatch):
     from runtime_protocol.service import RuntimeService
 
+    _pin_required_proof(monkeypatch)
     _provider_with_capture(service)
     submitted = auth.body(service)
     result = auth.commit(service, submitted)
@@ -104,10 +130,11 @@ def test_private_sequential_history_survives_restart_and_exact_retry(service):
     "realm_id", "publisher", "idempotency_key", "request_hash", "invocation", "request",
     "prepared", "original_input", "original_effect", "landing", "replay_map",
 ])
-def test_private_sequential_history_revalidates_retained_facts(service, damage):
+def test_private_sequential_history_revalidates_retained_facts(service, monkeypatch, damage):
     from runtime_protocol.errors import ProtocolError
     from runtime_protocol.util import canonical_json
 
+    _pin_required_proof(monkeypatch)
     _provider_with_capture(service)
     submitted = auth.body(service)
     result = auth.commit(service, submitted)
