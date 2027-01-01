@@ -20,7 +20,7 @@ from runtime_protocol.upgrade import inspect_realm_schema, migrate_canonical_to_
 from runtime_protocol.service import RuntimeService
 from runtime_protocol.timeline_commit_baseline import verify_baseline
 
-from precut_realm_fixture import FIXTURE_BACKUP_KEY, _extract_archive, clear_pending_activation
+from precut_realm_fixture import FIXTURE_BACKUP_KEY, _extract_archive
 
 ARCHIVE = Path(__file__).with_name("fixtures") / "precut-restore-history-v31.tar.gz"
 
@@ -48,7 +48,6 @@ def load_restore_history_fixture(tmp_path: Path) -> RestoreHistoryFixture:
     restore_backup(backup, root, key=FIXTURE_BACKUP_KEY, older_schema=True)
     identity = inspect_realm_schema(root)
     migrate_canonical_to_current(root, confirmation=f"MIGRATE CANONICAL {identity['realm_id']}")
-    clear_pending_activation(root)
     service = RuntimeService(root)
     try:
         project_id = service.get_project("composition")["id"]

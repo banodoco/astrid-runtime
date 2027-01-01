@@ -21,7 +21,7 @@ import json
 import tarfile
 from pathlib import Path
 
-from precut_realm_fixture import FIXTURE_BACKUP_KEY, clear_pending_activation
+from precut_realm_fixture import FIXTURE_BACKUP_KEY
 from restore_history_fixture import load_restore_history_fixture
 from runtime_protocol.backup import restore_backup, verify_backup
 from runtime_protocol.upgrade import inspect_realm_schema, migrate_canonical_to_current
@@ -76,7 +76,6 @@ def load_baseline_fixture(tmp_path, variant="single"):
     restore_backup(backup, root, key=FIXTURE_BACKUP_KEY, older_schema=True)
     identity = inspect_realm_schema(root)
     migrate_canonical_to_current(root, confirmation=f"MIGRATE CANONICAL {identity['realm_id']}")
-    clear_pending_activation(root)
     publications = json.loads((extracted / f"{name}-publications.json").read_text())
     service = RuntimeService(root)
     project_selector = "cutover" if variant == "cutover" else "composition"
