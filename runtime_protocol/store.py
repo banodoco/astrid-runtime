@@ -2470,7 +2470,10 @@ class RealmStore:
                     raise ValidationError("prepared scene entry must not be empty")
                 verified[package_id] = (package_body, html, entry, len(package_bytes))
             package_body, html, entry, package_size = verified[package_id]
-            if scene.get("packageBody") != package_body or scene.get("html") != html:
+            # A scene is a reference to the immutable package; an inline copy
+            # is optional legacy. Whatever copy is present must be the exact
+            # immutable bytes, and an absent copy is never read as empty.
+            if ("packageBody" in scene and scene["packageBody"] != package_body) or ("html" in scene and scene["html"] != html):
                 raise ConflictError("prepared scene inline envelope disagrees with immutable package or entry bytes")
             for object_id in (package_id, entry["object_id"]):
                 if object_id not in ordered_input_ids:

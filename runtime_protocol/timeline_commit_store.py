@@ -38,6 +38,7 @@ _PRIVATE_EXECUTION = "_sequential_execution"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _TEXT_BINDING_REF = re.compile(r"occurrence:([^/]+)/text-binding:(prompt|voiceover_script|transcript)(?::([a-z][a-z0-9-]{0,63}))?\Z")
 _LOGGER = logging.getLogger(__name__)
+CLIP_BYTE_CAP = 64 * 1024
 
 
 def reject(reason, message=None, *, status=409, diagnostic_reason=None, safe_details=None):
@@ -2312,6 +2313,38 @@ class TimelineCommitStore:
                             "WHERE COALESCE(json_extract(i.value, '$.item_id'), json_extract(i.value, '$.id'))=? LIMIT 1", (ref,)).fetchone()):
                     reject("identity_collision")
 
+    def _check_clip_byte_cap(self, context, prepared):
+        """Bound newly authored clip bytes; legacy inline clips stay editable.
+
+        A clip over the cap is admitted only when it already exceeded the cap
+        at the same id in the base revision (so moving, editing and deleting
+        legacy inline clips keep working) or when the commit restores earlier
+        accepted state (undo/restore). Anything else must be a reference.
+        """
+        payload = prepared["canonical_document"]["parent_revision"]["payload"]
+        candidates = {}
+        for clips in (payload.get("clips"), (payload.get("config") or {}).get("clips")):
+            for clip in clips if isinstance(clips, list) else ():
+                if isinstance(clip, dict) and len(canonical_json(clip).encode()) > CLIP_BYTE_CAP:
+                    candidates[clip.get("id")] = clip
+        records = prepared["records"]
+        if not candidates or records["undo_of"] or records["restored_from"] is not None:
+            return
+        request = context["request"]
+        base = self.revision_closure(
+            request["project_id"], request["timeline_id"], prepared["expected_head"]["revision_id"],
+        )["parent_revision"]["payload"]
+        legacy = set()
+        for clips in (base.get("clips"), (base.get("config") or {}).get("clips")):
+            for clip in clips if isinstance(clips, list) else ():
+                if isinstance(clip, dict) and len(canonical_json(clip).encode()) > CLIP_BYTE_CAP:
+                    legacy.add(clip.get("id"))
+        for clip_id in candidates:
+            if clip_id is None or clip_id not in legacy:
+                reject("clip_byte_cap",
+                       f"clip {clip_id!r} exceeds the {CLIP_BYTE_CAP} byte cap for newly authored content; "
+                       "reference the immutable object instead of inlining its bytes", status=422)
+
     @_evaluation
     def preview(self, context, prepared, *, authorize, inputs=None):
         context, prepared = detached(context), detached(prepared)
@@ -2322,6 +2355,7 @@ class TimelineCommitStore:
             self._check_context(context)
             self._check_head(context, prepared["expected_head"])
             self._check_shot_destinations(context, prepared, inputs)
+            self._check_clip_byte_cap(context, prepared)
             candidate, _ = self._validate(context, prepared, inputs)
             request = context["request"]
             candidate["merge_mode"] = _effective_merge_mode(request)
@@ -2372,6 +2406,7 @@ class TimelineCommitStore:
                     self._check_context(context)
                     self._check_head(context, prepared["expected_head"])
                     self._check_shot_destinations(context, prepared, inputs)
+                    self._check_clip_byte_cap(context, prepared)
                     candidate, execution = self._validate(context, prepared, inputs)
                 # Validation has accepted these exact records. Physical bindings
                 # identify the v2 recorder; native coverage completeness is not

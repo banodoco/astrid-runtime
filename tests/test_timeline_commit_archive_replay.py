@@ -311,3 +311,149 @@ def test_archive_then_recover_keeps_history_verified_and_accepts_a_new_commit(se
     third = _commit(service, revise("third", "revised"), key="recover-history-3")
     assert third["data"]["status"] == "accepted"
     assert commits.integrity_errors() == []
+
+
+# --- Ref-only scenes: readers, renderer and archive accept them before any writer emits one ---
+
+from test_canonical_render_admission import (  # noqa: E402
+    _accept_publication,
+    _assert_rejected,
+    _publication,
+    _publish,
+    _request as _scene_request,
+    _snapshot as _scene_snapshot,
+    _stored_state,
+    canonical_scene,  # noqa: F401  (fixture)
+)
+
+from runtime_protocol import timeline_commit_store as commit_store  # noqa: E402
+from runtime_protocol.timeline_commit import CommitRejected  # noqa: E402
+
+
+def _ref_only(fixture):
+    for key in ("packageBody", "html"):
+        del fixture["envelope"][key]
+
+
+def _archive_scene(fixture):
+    with fixture["service"].store._transaction():
+        fixture["service"].store.conn.execute(
+            "UPDATE timelines SET archived_at=? WHERE id=? AND project_id=?",
+            ("2026-10-23T00:00:00Z", "main", fixture["project"]),
+        )
+
+
+def test_ref_only_scene_renders_with_the_same_frozen_objects_as_legacy_inline(canonical_scene):
+    f = canonical_scene
+    _publish(f)
+    inline = f["service"].create_task(_scene_request(f, key="inline"))["task"]["spec"]
+    inline_snapshot = _scene_snapshot(f["service"], inline)
+    # The legacy inline envelope is carried byte for byte through the render snapshot.
+    assert inline_snapshot["config"]["clips"][0]["app"]["liveScene"] == f["envelope"]
+
+    _ref_only(f)
+    _publish(f, revision="parent-ref")
+    ref = f["service"].create_task(_scene_request(f, head="parent-ref", key="ref"))["task"]["spec"]
+    ref_snapshot = _scene_snapshot(f["service"], ref)
+    scene = ref_snapshot["config"]["clips"][0]["app"]["liveScene"]
+    assert set(scene) == {"revision", "source"}
+    authority, legacy = ref["spec"]["inputs"]["timeline_authority"], inline["spec"]["inputs"]["timeline_authority"]
+    assert authority["scene_objects"] == legacy["scene_objects"]
+    assert authority["input_object_ids"] == legacy["input_object_ids"]
+    assert set(ref["input_object_ids"][:-1]) == set(inline["input_object_ids"][:-1])
+
+
+def test_ref_only_scene_archived_replay_is_immutable(canonical_scene):
+    f = canonical_scene
+    _ref_only(f)
+    _publish(f)
+    request = _scene_request(f)
+    first = f["service"].create_task(request)
+    _archive_scene(f)
+    before = _stored_state(f["service"])
+    assert f["service"].create_task(copy.deepcopy(request)) == first
+    assert _stored_state(f["service"]) == before
+
+
+@pytest.mark.parametrize("object_name", ["package", "entry"])
+@pytest.mark.parametrize("damage", ["unowned", "missing", "corrupt"])
+def test_ref_only_scene_object_defects_are_explicit_refusals(canonical_scene, object_name, damage):
+    f = canonical_scene
+    _ref_only(f)
+    _publish(f)
+    digest = f[object_name]["object_id"].removeprefix("sha256:")
+    path = f["service"].cas.path_for(digest)
+    if damage == "unowned":
+        other = f["service"].create_project({"slug": "other", "name": "Other"}, idempotency_key="other")
+        f["service"].ingest(other["id"], path.read_bytes(), idempotency_key="other-object")
+        f["service"].store.conn.execute(
+            "DELETE FROM project_objects WHERE project_id=? AND digest=?", (f["project"], digest)
+        )
+    elif damage == "missing":
+        path.unlink()
+    else:
+        data = path.read_bytes()
+        path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+    _assert_rejected(f, _scene_request(f), ConflictError)
+
+
+def test_inline_copy_that_disagrees_with_the_reference_is_still_refused(canonical_scene):
+    f = canonical_scene
+    del f["envelope"]["html"]
+    f["envelope"]["packageBody"] = "{}"
+    _publish(f)
+    _assert_rejected(f, _scene_request(f), ConflictError, "disagrees")
+
+
+SMALL_CAP = 4096  # keeps fixture commits fast; the cap logic does not depend on its value
+
+
+def _clip_cap_publication(fixture, revision, *, big, at=0):
+    publication = _publication(fixture, revision=revision)
+    clip = publication["parent_composition"]["clips"][0]
+    clip["at"] = at
+    if big:
+        clip["app"]["opaque"] = {"inline": "x" * (SMALL_CAP + 1)}
+    return publication
+
+
+def _install(fixture, publication, key):
+    return _accept_publication(fixture, publication, idempotency_key=key)
+
+
+def test_clip_byte_cap_refuses_new_content_but_legacy_inline_clips_stay_movable_and_deletable(
+    canonical_scene, monkeypatch,
+):
+    f = canonical_scene
+    monkeypatch.setattr(commit_store, "CLIP_BYTE_CAP", SMALL_CAP)
+    # Authoring a new oversized clip is refused and writes nothing.
+    before = _stored_state(f["service"])
+    with pytest.raises(CommitRejected) as refused:
+        _install(f, _clip_cap_publication(f, "new-big", big=True), "new-big")
+    assert refused.value.failure["details"]["reason"] == "clip_byte_cap"
+    assert _stored_state(f["service"]) == before
+
+    # A legacy inline clip (admitted before the cap existed) is already in history.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(commit_store, "CLIP_BYTE_CAP", 1 << 30)
+        _install(f, _clip_cap_publication(f, "legacy", big=True), "legacy")
+    # Moving it, then deleting it, still commit under the real cap.
+    _install(f, _clip_cap_publication(f, "moved", big=True, at=3), "moved")
+    deleted = _clip_cap_publication(f, "deleted", big=False)
+    deleted["parent_composition"]["clips"].pop(0)
+    _install(f, deleted, "deleted")
+    # Re-adding the oversized clip is new authoring again.
+    with pytest.raises(CommitRejected) as again:
+        _install(f, _clip_cap_publication(f, "readded", big=True), "readded")
+    assert again.value.failure["details"]["reason"] == "clip_byte_cap"
+
+
+def test_clip_byte_cap_never_blocks_undo_or_restore_of_accepted_state(canonical_scene, monkeypatch):
+    f = canonical_scene
+    monkeypatch.setattr(commit_store, "CLIP_BYTE_CAP", SMALL_CAP)
+    store = commit_store.TimelineCommitStore(f["service"].store, validate_prepared=lambda value: value)
+    big = {"id": "legacy", "app": {"inline": "x" * (SMALL_CAP + 1)}}
+    for records in ({"undo_of": ["pub"], "restored_from": None},
+                    {"undo_of": [], "restored_from": {"revision_id": "r"}}):
+        prepared = {"canonical_document": {"parent_revision": {"payload": {"clips": [big]}}}, "records": records}
+        store._check_clip_byte_cap({"request": {}}, prepared)
