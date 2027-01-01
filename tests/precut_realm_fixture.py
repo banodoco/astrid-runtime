@@ -18,6 +18,7 @@ from pathlib import Path
 
 from runtime_protocol.backup import restore_backup, verify_backup
 from runtime_protocol.upgrade import inspect_realm_schema, migrate_canonical_to_current
+from runtime_protocol.v33_lifecycle import MARKER as V33_ACTIVATION_MARKER
 
 
 ARCHIVE = Path(__file__).with_name("fixtures") / "precut-v31.tar.gz"
@@ -146,6 +147,21 @@ def _read_pins(backup_root: Path) -> dict:
         connection.close()
 
 
+def clear_pending_activation(root: Path) -> None:
+    """Keep a migrated fixture realm an ordinary current-schema realm.
+
+    ``migrate_canonical_to_current`` deliberately leaves ``.v33-activation.json``
+    pending (``state == "backfill_complete"``) so a real deployment's selected
+    Timeline provider verifies the migrated baseline before any request is
+    admitted; ``RuntimeService`` refuses every write while that marker exists.
+    These committed fixtures seed tests that open a plain ``RuntimeService``, or
+    a daemon without the ``astrid`` authoring profile, so the pending activation
+    is cleared here. The fence itself keeps its dedicated coverage in
+    ``tests/test_v33_protected_acceptance.py``, which migrates its own realms.
+    """
+    (Path(root) / V33_ACTIVATION_MARKER).unlink(missing_ok=True)
+
+
 def load_precut_realm_fixture(tmp_path: Path, *, variant: str | None = None) -> PrecutRealmFixture:
     """Extract and restore two independent copies of the committed realm.
 
@@ -171,9 +187,11 @@ def load_precut_realm_fixture(tmp_path: Path, *, variant: str | None = None) -> 
     restore_backup(backup_root, copy_a, key=FIXTURE_BACKUP_KEY, older_schema=True)
     identity = inspect_realm_schema(copy_a)
     migrate_canonical_to_current(copy_a, confirmation=f"MIGRATE CANONICAL {identity['realm_id']}")
+    clear_pending_activation(copy_a)
     restore_backup(backup_root, copy_b, key=FIXTURE_BACKUP_KEY, older_schema=True)
     identity = inspect_realm_schema(copy_b)
     migrate_canonical_to_current(copy_b, confirmation=f"MIGRATE CANONICAL {identity['realm_id']}")
+    clear_pending_activation(copy_b)
     return PrecutRealmFixture(
         backup_root=backup_root,
         copy_roots=(copy_a, copy_b),
