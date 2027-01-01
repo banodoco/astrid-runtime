@@ -27,7 +27,9 @@ def test_inverse_sequential_scope_round_trip(runtime, restore, v2):
              "args": {key: initial["parent_revision"][key] for key in ("revision_id", "content_digest")}}
             if restore else inverse)
     emptied = commit(runtime, body(runtime, call, v2=v2), key="empty")
-    assert emptied["data"]["canonical_document"]["parent_revision"]["payload"]["config"]["tracks"] == []
+    # Undoing the create must land on the exact pre-create document: the seeded
+    # default content (v33 bootstraps a V1/A1 track pair), never an empty list.
+    assert emptied["data"]["canonical_document"] == initial
     inverse["args"]["publications"] = [emptied["receipt"]["receipt_id"]]
     request = body(runtime, inverse, v2=v2)
     if restore:
